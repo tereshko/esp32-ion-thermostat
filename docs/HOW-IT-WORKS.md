@@ -166,8 +166,12 @@ cycle. The production rules the node firmware enforces:
   guards are the complete set in firmware-history/PHASE5 §2.
 - Always read-modify-write the full 35-byte image; never write a
   partial table.
-- Guard the pair: cool ≥ heat + 3 °F; equal values are a no-op; the
-  cached image must be ≤10 min old; a global 10 s write rate limit.
+- Guard the pair: cool ≥ heat + 3 °F (checked when a write changes
+  the pair; a fan-only write skips it); equal values are a no-op;
+  the cached image must be ≤90 s old (a dedicated poll re-reads
+  the row every 45 s); a global 10 s write rate limit; and the
+  queued row is verified against the next real 400A reply — this
+  dialect has no write ACK, so a mismatch is logged, not hidden.
 - All writes go through a single write-core, and only while the bus is
   demonstrably healthy (a real thermostat reply seen within 60 s).
 

@@ -3,11 +3,32 @@ This repository contains and builds upon the following third-party works:
 InfinitESP — ESPHome System Access Module implementation for the
 Carrier/Bryant Infinity RS-485 bus.
   Copyright (c) 2022 nebulous
-  License: MIT (full text vendored at firmware/phase5-components/infinitesp/LICENSE
-  and firmware/control-components/infinitesp/LICENSE)
+  License: MIT (full text vendored at firmware/components/infinitesp/LICENSE)
   Source: https://github.com/nebulous/infinitesp
-  The ESPHome component sets under firmware/*-components/ are derived from
-  InfinitESP; the infinitesp component itself is vendored from upstream.
+  The component set under firmware/components/ is a MODIFIED FORK of
+  InfinitESP, not a verbatim vendored copy. It is based on upstream
+  main as of 2026-10-22 (the 2026.10.11 version lineage; the local
+  version.h carries this project's own stamp). Local modifications,
+  all marked in the sources with PHASE 3/4/5 comments:
+    - a guarded single write-core for the thermostat comfort row
+      (400A) with a bus-health gate, a global write rate limit, a
+      90-second read-modify-write cache ceiling backed by a
+      dedicated 45-second comfort-row poll, a pair-change-scoped
+      deadband guard, and post-write verification against the next
+      real 400A reply (this bus dialect has no write ACK);
+    - the stock climate entity and the stock SAM write paths are
+      disabled (the sam_ascii write verbs return NAK DISABLED).
+  Separately, firmware/thermostat.yaml scrubs unit serial numbers
+  from the bus-capture stream at the YAML level.
+  Upstream fixes merged into the fork since the base (upstream
+  commit -> date): the signed temperature-word reads (f40e8ec,
+  2026-11-05, upstream issue #62 — sub-0 °F outdoor readings no
+  longer decode as ~250 °F), odu_stage fed from ODU replies only
+  (e088043, 2026-10-23), and the 4202 fault-history decoding fixes
+  (658d795 and 8c36236, 2026-11-24). Upstream features for the
+  stock entity surface (extra sensors, the scan/reg workbench,
+  NIM emulation) are NOT merged; the fork tracks upstream fixes,
+  not the stock feature set.
 
 infinitive — SAM register layout documentation/code.
   Copyright (c) 2016 Andrew Danforth

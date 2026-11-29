@@ -33,9 +33,11 @@ Home Assistant package. Background and protocol details:
   Manual; the thermostat re-seeds the manual slot from the active
   profile at every mode/profile change.
 - All writes go through the single write-core: full-table
-  read-modify-write, cool ≥ heat + 3 °F, cached image ≤ 10 min old,
+  read-modify-write, cool ≥ heat + 3 °F (when the write changes
+  the pair), cached image ≤ 90 s old (dedicated 45 s row poll),
   bus healthy (a thermostat reply within 60 s), 10 s global rate
-  limit.
+  limit, and post-write verification against the next real reply
+  (no write ACK exists in this dialect; mismatches are logged).
 - There is deliberately **no climate entity**. The stock climate
   component's extra write paths into the (dead) SAM mirror caused a
   furnace communication fault in this installation; plain number

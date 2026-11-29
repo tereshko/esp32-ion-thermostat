@@ -276,9 +276,14 @@ Design rules and how each is met:
    it; `write_activity_heat/cool/pair/fan` call it directly.
    Guards, in order: (1) SAM on; (2) activity/value ranges
    (setpoints 40–99 °F backstop, fan 0–3); (3) row cached;
-   (4) row cache ≤ 10 min (phase-3 freshness); (5) equality
-   no-op (returns success, no frame, no rate-limit cost);
-   (6) deadband cool ≥ heat + 3 on the **resulting** pair;
+   (4) row cache ≤ 90 s (tightened 2026-11-29 from the
+   phase-3/5 10 min: the write replaces all 35 bytes, so a stale
+   base silently reverts wall-side edits; a dedicated 45 s
+   comfort-row poll keeps the base inside the ceiling);
+   (5) equality no-op (returns success, no frame, no rate-limit
+   cost); (6) deadband cool ≥ heat + 3 on the **resulting**
+   pair — only when the write changes the heat or cool byte (a
+   fan-only write skips it, 2026-11-29);
    (7) **bus-health gate (new)**: a real thermostat reply to
    one of our polls within 60 s — stamped only in
    `handle_reply_()` on an actual 0x20 reply, never by our own
@@ -289,7 +294,11 @@ Design rules and how each is met:
    activities, all callers. A passed call queues exactly ONE
    frame — full-row func-0x0C RMW of 400A from the fresh cache,
    the shape proven 2026-10-30 — and updates the cache
-   write-through.
+   write-through. **Post-write verification (2026-11-29):** this
+   dialect has no write ACK, so the queued row is held and
+   compared against the next real 400A reply in
+   `handle_reply_()`; a mismatch is logged as a VERIFY MISMATCH
+   warning (wall edit, manual re-seed, or a lost write).
 3. **Profile control from HA.** Ten template numbers (heat/cool
    × home/away/sleep/wake/manual), each with the phase-3 pattern:
    set_action writes once through the core, then re-publishes

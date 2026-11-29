@@ -151,9 +151,13 @@ static inline uint16_t comfort_reg_for_zone(uint8_t zone) {
 // acknowledgment, and unusable as a new-fault detector (it changes faster than
 // one slow-poll rotation). Semantics not characterized across installs — render
 // nothing based on it. No fault
-// liveness exists anywhere on the bus. Non-thermostat sources may pack fields
-// differently (observed hours 47/79) — entries with hour > 23, minute > 59, or
-// days > trailer are invalid for age math.
+// liveness exists anywhere on the bus. Outdoor-sourced rows carry the hour OR'd
+// with 0x40 (issue #66, edymax: every 0x56-sourced row in his captures; our
+// earlier "observed hour 79" note is 0x40|15): fault_entry_hour() masks those
+// (and any row with bit 6 set) to the 5-bit hour before validation. Entries
+// still failing hour > 23, minute > 59, or days > trailer are invalid for age
+// math (other non-thermostat packing; a 0x2F hour with no 0x40 bit stays
+// rejected unless its source is ODU-class).
 static const uint8_t FAULT_ENTRY_COUNT = 10;
 static const uint8_t FAULT_ENTRY_SIZE = 7;
 static const uint8_t FAULT_REG_SIZE = 72;  // 10*7 + 2-byte day-counter trailer
@@ -169,13 +173,31 @@ enum FaultEntry : uint8_t {
   FAULT_STATUS = 6,
 };
 
-// True if the entry's time/days fields are plausible (thermostat-sourced entries
-// are; some non-thermostat sources pack other data into these bytes).
+// Decode the entry's hour byte. Outdoor-sourced rows carry the hour OR'd with
+// 0x40 (issue #66, edymax: every 0x56-sourced row in his captures; our earlier
+// "observed hour 79" note is 0x40|15), so mask those to the 5-bit hour, and any
+// row with bit 6 set. Generalized from his src == 0x56 to the ODU class nibble
+// because ODU instance addresses vary per install (0x56 his rig, 0x52 ours,
+// 0x53 lurgh's). Identity for every previously-valid row (hour <= 23 has bits
+// 5/6 clear); callers still validate hour <= 23 afterward, so unflagged
+// garbage that masks into range stays rejected only through the ODU/bit-6
+// branches above.
+static inline uint8_t fault_entry_hour(const std::vector<uint8_t> &data, uint8_t i) {
+  uint8_t base = i * FAULT_ENTRY_SIZE;
+  uint8_t raw = data[base + FAULT_HOUR];
+  if ((data[base + FAULT_SOURCE] >> 4) == CLASS_OUTDOOR_UNIT || (raw & 0x40))
+    return raw & 0x1F;
+  return raw;
+}
+
+// True if the entry's time/days fields are plausible after the ODU 0x40
+// hour-flag mask (thermostat-sourced entries are; some non-thermostat sources
+// still pack other data into these bytes).
 static inline bool fault_entry_time_valid(const std::vector<uint8_t> &data, uint8_t i) {
   uint8_t base = i * FAULT_ENTRY_SIZE;
   uint16_t days = ((uint16_t) data[base + FAULT_DAYS_HI] << 8) | data[base + FAULT_DAYS_LO];
   uint16_t trailer = ((uint16_t) data[70] << 8) | data[71];
-  return data[base + FAULT_HOUR] <= 23 && data[base + FAULT_MINUTE] <= 59 && days <= trailer;
+  return fault_entry_hour(data, i) <= 23 && data[base + FAULT_MINUTE] <= 59 && days <= trailer;
 }
 
 // Entry age in minutes, from the entry's own fields plus the register's day
@@ -187,7 +209,7 @@ static inline int32_t fault_entry_age_minutes(const std::vector<uint8_t> &data, 
   uint8_t base = i * FAULT_ENTRY_SIZE;
   uint16_t days = ((uint16_t) data[base + FAULT_DAYS_HI] << 8) | data[base + FAULT_DAYS_LO];
   uint16_t trailer = ((uint16_t) data[70] << 8) | data[71];
-  uint16_t entry_min = data[base + FAULT_HOUR] * 60 + data[base + FAULT_MINUTE];
+  uint16_t entry_min = fault_entry_hour(data, i) * 60 + data[base + FAULT_MINUTE];
   return (int32_t) (trailer - days) * 1440 + (int32_t) now_bus_min - (int32_t) entry_min;
 }
 static const uint16_t REG_TSTAT_CLOUD = 0x4609;         // Cloud host, proxy server IP
@@ -765,7 +787,7 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // proven at the wall in the phase3-test build (project
   // 400A-TEST-RESULT.md): full-row func-0x0C read-modify-write from the
   // poll cache. Guards in the shared core (write_manual_entry_): SAM off,
-  // value outside 40-99 °F, row not cached, row cache older than 10 min,
+  // value outside 40-99 °F, row not cached, row cache older than 90 s,
   // value equal to the stored byte (no-op), or a result that would break
   // the deadband cool >= heat + 3 °F against the other byte's CURRENT
   // STORED value — all refuse (or no-op) with a log line and no frame.
@@ -789,7 +811,7 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // FAN_HIGH=3): full-row func-0x0C read-modify-write from the poll
   // cache, write-through cache update. Guards in write_manual_fan_entry_:
   // SAM off, value outside 0-3, row not cached, row cache older than
-  // 10 min, value equal to the stored byte (no-op) — NO deadband: the
+  // 90 s, value equal to the stored byte (no-op) — NO deadband: the
   // fan byte is not part of the heat/cool setpoint pair. The getter
   // returns -1 while the row is not cached yet.
   bool write_manual_fan(uint8_t fan_mode);
@@ -803,8 +825,8 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // numbers, sensor steering, fan circulation — funnels through the
   // single private core write_comfort_bytes_() (see its declaration
   // below): the phase-3/4 guards (SAM on, range, row cached, row
-  // cache <= 10 min, equality no-op, deadband cool >= heat + 3 on the
-  // RESULTING pair) PLUS a bus-health gate (a thermostat reply to one
+  // cache <= 90 s, equality no-op, deadband cool >= heat + 3 on the
+  // RESULTING pair when the write changes the pair) PLUS a bus-health gate (a thermostat reply to one
   // of our polls within BUS_HEALTH_MAX_REPLY_AGE_MS — write-through
   // cache updates do NOT count, only real replies stamp it) PLUS a
   // global minimum interval between queued comfort writes
@@ -1093,8 +1115,13 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // PRODUCTION (phase3-control build): shared core of write_manual_cool /
   // write_manual_heat. is_heat selects row offset 28, cool offset 29.
   // Cache-freshness ceiling for a write: the RMW base row must come from a
-  // poll (or a write-through update of one) no older than this.
-  static constexpr uint32_t MANUAL_WRITE_MAX_CACHE_AGE_MS = 600000;  // 10 min
+  // poll (or a write-through update of one) no older than this. 90 s, not
+  // the phase-3/5 10 min: the write replaces all 35 bytes, so a stale base
+  // row silently reverts wall-side profile edits made inside the window.
+  // The dedicated comfort poll below (COMFORT_POLL_INTERVAL_MS) re-reads
+  // the zone-1 row every 45 s, so a healthy bus always holds a base row
+  // fresher than this ceiling.
+  static constexpr uint32_t MANUAL_WRITE_MAX_CACHE_AGE_MS = 90000;  // 90 s
   bool write_manual_entry_(bool is_heat, uint8_t fahrenheit);
 
   // PHASE 4 (phase4-sensor build): sibling core of write_manual_fan —
@@ -1114,15 +1141,26 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // call is a successful no-op (no frame, no rate-limit consumption).
   // Guard order: SAM on -> activity in range -> value ranges ->
   // row cached -> row cache fresh (<= MANUAL_WRITE_MAX_CACHE_AGE_MS)
-  // -> equality no-op -> deadband on the resulting pair -> bus-health
-  // gate -> global rate limit -> queue ONE full-row func-0x0C RMW
-  // frame + write-through cache + rate-limit stamp.
+  // -> equality no-op -> deadband on the resulting pair (only when
+  // the write changes the heat or cool byte; a fan-only write skips
+  // it) -> bus-health gate -> global rate limit -> queue ONE
+  // full-row func-0x0C RMW frame + write-through cache + rate-limit
+  // stamp + arm the post-write verification (next real 400A reply
+  // is compared against the queued row in handle_reply_()).
   bool write_comfort_bytes_(uint8_t activity, int heat_f, int cool_f, int fan_mode);
   static constexpr uint32_t COMFORT_WRITE_MIN_INTERVAL_MS = 10000;   // global, all 400A writes
   static constexpr uint32_t BUS_HEALTH_MAX_REPLY_AGE_MS = 60000;     // thermostat must have answered a poll this recently
   static constexpr uint32_t EQUIP_STATE_MAX_AGE_MS = 120000;         // staleness ceiling for the passive equipment getters
   uint32_t last_tstat_reply_ms_{0};     // millis() of the last thermostat reply to our poll (0 = never)
   uint32_t last_comfort_write_ms_{0};   // millis() of the last queued comfort write (0 = never)
+  uint32_t last_comfort_poll_ms_{0};    // millis() of the last dedicated zone-1 comfort-row poll (0 = never)
+  static constexpr uint32_t COMFORT_POLL_INTERVAL_MS = 45000;  // dedicated 400A refresh, keeps the RMW base < 90 s old
+  // Post-write verification (this dialect has no write ACK): the row a
+  // comfort write queued, held until the next real 400A reply lands in
+  // handle_reply_() and is compared against it; a mismatch is logged.
+  std::vector<uint8_t> comfort_verify_row_;
+  uint8_t comfort_verify_activity_{0};
+  bool comfort_verify_pending_{false};
 
   // Vacation config (members). vacation_hours_ is the commanded value between
   // a write and the next 3B04 slow-poll reply, then the served (adopted) value.
@@ -1287,8 +1325,10 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
         continue;
       if (seen++ < occurrence)
         continue;
-      uint16_t raw = (data[off + 2] << 8) | data[off + 3];
-      return (float) raw;
+      uint16_t raw_u = (data[off + 2] << 8) | data[off + 3];
+      // Signed: temperatures and deltas (SSH superheat) go negative; a
+      // negative word read unsigned decodes to ~4000 F (issue #62 audit).
+      return (float) (int16_t) raw_u;
     }
     return NAN;
   }
@@ -1314,10 +1354,13 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
     size_t off = (size_t) slot * 2;
     if (off + 1 >= data.size())
       return NAN;
-    uint16_t raw = ((uint16_t) data[off] << 8) | data[off + 1];
-    if (raw == 0x03FF)
-      return NAN;  // unpopulated sensor slot
-    return (float) raw / 16.0f;
+    uint16_t raw_u = ((uint16_t) data[off] << 8) | data[off + 1];
+    if (raw_u == 0x03FF)
+      return NAN;  // unpopulated sensor slot (positive sentinel; stays valid)
+    // Signed: outdoor ambient goes below 0 F in winter and a negative word
+    // read unsigned decodes to ~4000 F (issue #62 audit; the tstat's own
+    // whole-degree outdoor byte is wire-proven signed, #62).
+    return (float) (int16_t) raw_u / 16.0f;
   }
   // ODU register 3E02 (REG_ODU_3E_STAGE), 2-stage/two-capacity family: stage
   // byte, fed by the ODU's read replies ONLY (01=off, 02, 04). The thermostat

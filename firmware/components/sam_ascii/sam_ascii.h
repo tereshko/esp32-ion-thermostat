@@ -25,7 +25,7 @@ class SamAsciiComponent : public Component, public uart::UARTDevice {
   void process_line_(const std::string &line);
   void respond_(const std::string &prefix, const std::string &value);
   void respond_nak_(const std::string &prefix, const std::string &reason = "");
-  std::string format_temp_(uint8_t temp_f);
+  std::string format_temp_(int16_t temp_f);
   std::string format_time_(uint16_t minutes);
   // Parses a TIME! write value into bus clock fields. Accepts the SAM-native
   // 12-hour form "HH:MM A/P" (leading zeros required, per SAM01-04XA Table 1

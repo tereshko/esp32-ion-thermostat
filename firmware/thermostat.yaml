@@ -78,9 +78,11 @@ captive_portal:
 time:
   - platform: homeassistant
     id: ha_time
-  # An HA-independent clock (WiFi SNTP). The dead-man
-  # return judges heartbeat age on THIS clock: ha_time dies
-  # together with the Home Assistant it watches.
+  # An HA-independent clock (WiFi SNTP). ALL ESP-side control
+  # logic judges time on THIS clock — the dead-man return
+  # (heartbeat age), sensor steering and fan circulation (the BLE
+  # freshness stamp included): ha_time dies together with the
+  # Home Assistant it would be watching.
   - platform: sntp
     id: sntp_time
 
@@ -225,7 +227,7 @@ sensor:
       on_value:
         then:
           - lambda: |-
-              auto now = id(ha_time).now();
+              auto now = id(sntp_time).now();
               if (now.is_valid()) id(ble_last_seen_epoch) = (int) now.timestamp;
     humidity:
       name: "Room 1 Humidity"
@@ -735,7 +737,7 @@ interval:
     then:
       - lambda: |-
           const char *TAG = "steering";
-          int now_ts = (int) id(ha_time).now().timestamp;
+          int now_ts = (int) id(sntp_time).now().timestamp;
           // (1) Steering OFF — clear episode/coast state, stay silent.
           if (!id(steering_switch).state) {
             if (id(steer_episode_active) || id(steer_coast) || id(steer_episode_dir) != 0) {
@@ -966,7 +968,7 @@ interval:
     then:
       - lambda: |-
           const char *TAG = "fan_circ";
-          int now_ts = (int) id(ha_time).now().timestamp;
+          int now_ts = (int) id(sntp_time).now().timestamp;
           if (now_ts < 1700000000) return;  // clock not synced yet
           int hour = now_ts / 3600;
           if (hour != id(circ_last_hour)) {
