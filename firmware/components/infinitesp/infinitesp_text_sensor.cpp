@@ -199,36 +199,35 @@ void InfinitESPTextSensor::on_register_update(uint8_t device_addr, uint16_t regi
     return;
   }
 
-  // Dealer name from 460A
-  if (sensor_type_ == "tstat_dealer_name") {
-    if (register_key != REG_TSTAT_DEALER)
+  // Dealer info: 460A (Touch family, rich: name@0, contact@50, URL@70)
+  // with a 3B06 fallback (52 B: name@12 capped at 20, contact@32 capped at
+  // 10, no URL). On UIZ-generation controls 46xx is never served and 3B06
+  // is the native store; on Touch models 3B06 mirrors 460A with truncation.
+  // 460A wins whenever fresh, so resolution is deterministic. Wire facts and
+  // provenance: PROTOCOL rows 3B06/460A (issue #59, live 2026-10-27).
+  if (sensor_type_ == "tstat_dealer_name" || sensor_type_ == "tstat_dealer_brand" ||
+      sensor_type_ == "tstat_dealer_url") {
+    if (register_key != REG_TSTAT_DEALER && register_key != REG_SAM_DEALER)
       return;
-    auto *data = parent_->get_register(ADDR_THERMOSTAT, REG_TSTAT_DEALER);
-    if (!data || data->empty())
+    auto *rich = parent_->get_register(ADDR_THERMOSTAT, REG_TSTAT_DEALER);
+    auto *data = parent_->freshest_register_({
+        {ADDR_THERMOSTAT, REG_TSTAT_DEALER, TSTAT_DEALER_FRESHNESS_MS},
+        {ADDR_THERMOSTAT, REG_SAM_DEALER, TSTAT_DEALER_FRESHNESS_MS}});
+    if (!data)
       return;
-    publish_state(extract_cstr(*data, 0));
-    return;
-  }
-
-  // Dealer brand from 460A
-  if (sensor_type_ == "tstat_dealer_brand") {
-    if (register_key != REG_TSTAT_DEALER)
-      return;
-    auto *data = parent_->get_register(ADDR_THERMOSTAT, REG_TSTAT_DEALER);
-    if (!data || data->size() < 51)
-      return;
-    publish_state(extract_cstr(*data, 50));
-    return;
-  }
-
-  // Dealer URL from 460A
-  if (sensor_type_ == "tstat_dealer_url") {
-    if (register_key != REG_TSTAT_DEALER)
-      return;
-    auto *data = parent_->get_register(ADDR_THERMOSTAT, REG_TSTAT_DEALER);
-    if (!data || data->size() < 71)
-      return;
-    publish_state(extract_cstr(*data, 70));
+    bool from_rich = (data == rich);  // pointer identity: which source won
+    std::string value;
+    if (sensor_type_ == "tstat_dealer_name")
+      value = extract_cstr(*data, from_rich ? 0 : REG3B06_DEALER_NAME);
+    else if (sensor_type_ == "tstat_dealer_brand")
+      value = extract_cstr(*data, from_rich ? 50 : REG3B06_DEALER_PHONE);
+    else
+      value = from_rich ? extract_cstr(*data, 70) : "";  // 3B06 carries no URL
+    if (!has_published_value_ || value != last_published_value_) {
+      has_published_value_ = true;
+      last_published_value_ = value;
+      publish_state(value);
+    }
     return;
   }
 
@@ -244,8 +243,12 @@ void InfinitESPTextSensor::on_register_update(uint8_t device_addr, uint16_t regi
 
     const char *names[] = {"home", "away", "sleep", "wake", "manual"};
     const char *fan_names[] = {"off", "low", "med", "high"};
-    // Show temperatures in both °C and °F for universal readability
-    // (HA can't auto-convert text sensor strings)
+    // Temperatures render °F-only to fit HA's 255-char state cap once the
+    // humidity fields joined (5 activities x dual-unit temps + humidity was
+    // ~308 chars; single-unit lands ~225). Humidity: comfort byte[3] =
+    // (rhtg << 4) | rclg, byte[4] bit 7 = humidifier enable, rhtg/rclg are
+    // %/5 (cross-validated against Infinitude + wall edits, 2026-11-09,
+    // issue #63 session; PROTOCOL table 40).
     std::string result;
     for (uint8_t i = 0; i < COMFORT_ACTIVITY_COUNT; i++) {
       uint8_t base = i * COMFORT_ENTRY_SIZE;
@@ -253,13 +256,17 @@ void InfinitESPTextSensor::on_register_update(uint8_t device_addr, uint16_t regi
       float cl_c = parent_->comfort_byte_to_celsius((*data)[base + 1]);
       float ht_f = ht_c * 9.0f / 5.0f + 32.0f;
       float cl_f = cl_c * 9.0f / 5.0f + 32.0f;
+      uint8_t rhtg = (*data)[base + 3] >> 4;
+      uint8_t rclg = (*data)[base + 3] & 0x0F;
+      bool hum_en = (*data)[base + 4] & 0x80;
       if (i > 0)
         result += "; ";
       char buf[80];
-      snprintf(buf, sizeof(buf), "%s: ht=%.0f\xc2\xb0" "F/%.1f\xc2\xb0" "C cl=%.0f\xc2\xb0" "F/%.1f\xc2\xb0" "C fan=%s",
-               names[i],
-               ht_f, ht_c, cl_f, cl_c,
-               (*data)[base + 2] < 4 ? fan_names[(*data)[base + 2]] : "?");
+      snprintf(buf, sizeof(buf), "%s: ht=%.0fF cl=%.0fF fan=%s hum=%u%%/%u%% %s",
+               names[i], ht_f, cl_f,
+               (*data)[base + 2] < 4 ? fan_names[(*data)[base + 2]] : "?",
+               (unsigned) rhtg * 5, (unsigned) rclg * 5,
+               hum_en ? "on" : "off");
       result += buf;
     }
     publish_state(result);

@@ -35,6 +35,10 @@ void SamAsciiComponent::loop() {
 
   const uint32_t now = millis();
 
+  // Drain diagnostic engine events (SCAN? results, REG?/REG! completions)
+  // whether or not input arrived this pass.
+  diag_drain_();
+
   // Reset banner flag when idle so next connection triggers it
   if (banner_sent_ && last_activity_time_ != 0 &&
       (now - last_activity_time_) > CONNECTION_IDLE_MS) {
@@ -228,6 +232,13 @@ bool SamAsciiComponent::parse_clock_value_(const std::string &val, uint8_t &week
 void SamAsciiComponent::process_line_(const std::string &line) {
   ESP_LOGD(TAG, "RX: '%s'", line.c_str());
 
+  // Any input line aborts a running diagnostic scan (bus workbench rule):
+  // the engine finishes synchronously and the closing events render through
+  // diag_drain_() on the next loop pass. Runs before HELP/REPORT so the
+  // rule really is "any input".
+  if (diag_scan_streaming_ && parent_->diag_scan_active())
+    parent_->diag_scan_abort();
+
   // Uppercase the input for case-insensitive matching
   std::string cmd = line;
   for (auto &c : cmd)
@@ -258,6 +269,23 @@ void SamAsciiComponent::process_line_(const std::string &line) {
     parent_->stream_bus_report_(write_cb, this);
     flush();
     return;
+  }
+
+  // ---- Bus workbench: SCAN? / REG? / REG! (diagnostic seat 0x93) ----
+  // Runs before the bus-online gate: the diagnostics seat initiates its own
+  // traffic, so it works in passive installs too, where bus_online_ never
+  // flips (no replies are ever addressed to the emulated seats).
+  {
+    std::string wb = cmd;
+    size_t wb_pos = 0;
+    if (wb.size() >= 2 && wb[0] == 'S' && wb[1] >= '1' && wb[1] <= '9')
+      wb_pos = 2;
+    wb = wb.substr(wb_pos);
+    wb.erase(std::remove(wb.begin(), wb.end(), '?'), wb.end());
+    if (wb.rfind("SCAN", 0) == 0 || wb.rfind("REG", 0) == 0) {
+      handle_workbench_(wb);
+      return;
+    }
   }
 
   // Check bus online
@@ -757,6 +785,320 @@ void SamAsciiComponent::respond_nak_(const std::string &prefix, const std::strin
   ESP_LOGD(TAG, "TX: '%s'", response.c_str());
   write_str(response.c_str());
   flush();
+}
+
+// --- Bus workbench (SCAN? / REG? / REG!) ---
+
+namespace {
+bool hex_nibble_(char c, uint8_t &out) {
+  if (c >= '0' && c <= '9') { out = c - '0'; return true; }
+  if (c >= 'A' && c <= 'F') { out = c - 'A' + 10; return true; }
+  return false;  // input is already uppercased
+}
+bool hex_byte_(const std::string &s, uint8_t &out) {
+  if (s.size() != 2) return false;
+  uint8_t hi, lo;
+  if (!hex_nibble_(s[0], hi) || !hex_nibble_(s[1], lo)) return false;
+  out = (hi << 4) | lo;
+  return true;
+}
+bool hex_word_(const std::string &s, uint16_t &out) {
+  if (s.size() != 4) return false;
+  uint8_t hi, lo;
+  if (!hex_byte_(s.substr(0, 2), hi) || !hex_byte_(s.substr(2, 2), lo)) return false;
+  out = ((uint16_t) hi << 8) | lo;
+  return true;
+}
+std::vector<std::string> split_tokens_(const std::string &s) {
+  std::vector<std::string> out;
+  std::string cur;
+  for (char c : s) {
+    if (c == ' ') {
+      if (!cur.empty()) { out.push_back(cur); cur.clear(); }
+    } else {
+      cur += c;
+    }
+  }
+  if (!cur.empty()) out.push_back(cur);
+  return out;
+}
+}  // namespace
+
+std::string SamAsciiComponent::diag_hex_(const uint8_t *data, size_t len) {
+  static const char *HEX = "0123456789ABCDEF";
+  std::string out;
+  out.reserve(len * 2);
+  for (size_t i = 0; i < len; i++) {
+    out += HEX[data[i] >> 4];
+    out += HEX[data[i] & 0x0F];
+  }
+  return out;
+}
+
+bool SamAsciiComponent::diag_parse_reg_args_(const std::vector<std::string> &tokens, size_t from,
+                                             uint8_t &addr, uint16_t &reg, size_t &consumed) {
+  // Accepted shapes (thermostat default when no address): [reg4],
+  // [table2 row2], [addr2 reg4], [addr2 table2 row2].
+  size_t n = tokens.size() - from;
+  uint16_t v4 = 0;
+  uint8_t v2a = 0, v2b = 0, v2c = 0;
+  if (n == 1 && hex_word_(tokens[from], v4)) {
+    addr = 0x20; reg = v4; consumed = 1; return true;
+  }
+  if (n == 2 && hex_byte_(tokens[from], v2a) && hex_byte_(tokens[from + 1], v2b)) {
+    addr = 0x20; reg = ((uint16_t) v2a << 8) | v2b; consumed = 2; return true;
+  }
+  if (n == 2 && hex_byte_(tokens[from], v2a) && hex_word_(tokens[from + 1], v4)) {
+    addr = v2a; reg = v4; consumed = 2; return true;
+  }
+  if (n == 3 && hex_byte_(tokens[from], v2a) && hex_byte_(tokens[from + 1], v2b) &&
+      hex_byte_(tokens[from + 2], v2c)) {
+    addr = v2a; reg = ((uint16_t) v2b << 8) | v2c; consumed = 3; return true;
+  }
+  return false;
+}
+
+void SamAsciiComponent::handle_workbench_(const std::string &body) {
+  // SCAN form: SCAN | SCAN ALL | SCAN <addr2>
+  if (body.rfind("SCAN", 0) == 0) {
+    auto tokens = split_tokens_(body);
+    if (tokens.empty() || tokens[0] != "SCAN") { respond_nak_("SCAN", "CMD"); return; }
+    if (diag_read_pending_ || diag_write_pending_) { respond_nak_("SCAN", "BUSY"); return; }
+    bool started = false;
+    if (tokens.size() == 1 || (tokens.size() == 2 && tokens[1] == "ALL")) {
+      started = parent_->diag_scan_start_all();
+    } else if (tokens.size() == 2) {
+      uint8_t addr = 0;
+      if (hex_byte_(tokens[1], addr))
+        started = parent_->diag_scan_start(addr);
+    }
+    if (!started) { respond_nak_("SCAN", "VAL"); return; }
+    diag_scan_streaming_ = true;
+    diag_scan_refused_.clear();
+    diag_scan_timeouts_.clear();
+    respond_("SCAN", "STARTED");
+    return;
+  }
+
+  // REG forms. Read: REG [addr] reg | table row. Write (vendor bang
+  // grammar, value after '!'): REG![addr] reg|table row <hexrow> - the
+  // register arguments sit between REG and the final hex-row token, whether
+  // the bang is attached ("REG!400A AABB") or the head carries the address
+  // ("REG 20 400A!AABB").
+  bool is_write = body.find('!') != std::string::npos;
+  std::string flattened = body;
+  std::replace(flattened.begin(), flattened.end(), '!', ' ');
+  auto tokens = split_tokens_(flattened);
+  if (tokens.empty() || tokens[0] != "REG") { respond_nak_("REG", "CMD"); return; }
+  if (tokens.size() < 2) { respond_nak_("REG", "VAL"); return; }
+  std::string hexrow_tok = is_write ? tokens.back() : "";
+  size_t arg_end = is_write ? tokens.size() - 1 : tokens.size();  // exclusive
+  uint8_t addr = 0;
+  uint16_t reg = 0;
+  size_t consumed = 0;
+  {
+    // Parse against just the argument span (diag_parse_reg_args_ reads to
+    // the end of `tokens`, so hand it the span).
+    std::vector<std::string> span(tokens.begin(), tokens.begin() + arg_end);
+    if (!diag_parse_reg_args_(span, 1, addr, reg, consumed) || consumed != arg_end - 1) {
+      respond_nak_("REG", "VAL");
+      return;
+    }
+  }
+
+  if (!is_write) {
+    // REG? read
+    if (parent_->diag_reg_is_redacted(reg)) { respond_nak_("REG", "REDACTED"); return; }
+    if (!parent_->diag_read_request(addr, reg)) { respond_nak_("REG", "BUSY"); return; }
+    diag_read_pending_ = true;
+    diag_read_reg_ = reg;
+    diag_readback_ = false;
+    char line[128];
+    snprintf(line, sizeof(line),
+             "{\"ev\":\"sent\",%s,\"cmd\":\"REG?\",\"dst\":\"%02X\",\"reg\":\"%04X\",\"from\":\"93\"}\r\n",
+             diag_ts_json_().c_str(), addr, reg);
+    write_str(line);
+    flush();
+    return;
+  }
+
+  // REG! write: hexrow is the final token
+  const std::string &hexrow = hexrow_tok;
+  if (hexrow.empty() || hexrow.size() % 2 != 0 || hexrow.size() > 600) {
+    respond_nak_("REG", "VAL");
+    return;
+  }
+  std::vector<uint8_t> row(hexrow.size() / 2);
+  for (size_t i = 0; i < row.size(); i++) {
+    if (!hex_byte_(hexrow.substr(i * 2, 2), row[i])) { respond_nak_("REG", "VAL"); return; }
+  }
+  bool unknown_size = false;
+  const char *refused = nullptr;
+  if (!parent_->diag_write_request(addr, reg, row, unknown_size, &refused)) {
+    respond_nak_("REG", refused ? refused : "VAL");
+    if (refused && std::string(refused) == "LOCKED")
+      respond_("REG", "ENABLE WITH sam_ascii raw_writes: true");
+    return;
+  }
+  diag_write_pending_ = true;
+  diag_write_reg_ = reg;
+  diag_write_dest_ = addr;
+  char line[160];
+  snprintf(line, sizeof(line),
+           "{\"ev\":\"queued\",%s,\"cmd\":\"REG!\",\"dst\":\"%02X\",\"reg\":\"%04X\",\"bytes\":%u,\"rowsize_known\":%s}\r\n",
+           diag_ts_json_().c_str(), addr, reg, (unsigned) row.size(), unknown_size ? "false" : "true");
+  write_str(line);
+  flush();
+}
+
+std::string SamAsciiComponent::diag_ts_json_() {
+  char buf[40];
+  auto *clock = parent_->get_time_source();
+  if (clock != nullptr) {
+    auto now = clock->now();
+    if (now.is_valid()) {
+      snprintf(buf, sizeof(buf), "\"ts\":%" PRIu64, (uint64_t) now.timestamp * 1000ULL + (millis() % 1000));
+      return buf;
+    }
+  }
+  snprintf(buf, sizeof(buf), "\"ms\":%" PRIu32, millis());
+  return buf;
+}
+
+std::string SamAsciiComponent::diag_table_array_(const std::vector<uint8_t> &tables) {
+  std::string out = "[";
+  char t[8];
+  for (size_t i = 0; i < tables.size(); i++) {
+    snprintf(t, sizeof(t), "%s\"%02X\"", i ? "," : "", tables[i]);
+    out += t;
+  }
+  out += "]";
+  return out;
+}
+
+void SamAsciiComponent::diag_render_scan_event_(const infinitesp::InfinitESPComponent::DiagScanEvent &ev) {
+  using E = infinitesp::InfinitESPComponent::DiagScanEvent;
+  // Sized for a hit line with a large tabledef payload in data (snprintf
+  // truncates safely beyond that rather than overflowing).
+  const std::string ts = diag_ts_json_();
+  char line[800];
+  switch (ev.type) {
+    case E::DEVICE_START:
+      diag_scan_refused_.clear();
+      diag_scan_timeouts_.clear();
+      snprintf(line, sizeof(line), "{\"ev\":\"scan_begin\",%s,\"addr\":\"%02X\"}\r\n", ts.c_str(), ev.addr);
+      break;
+    case E::TABLE_RESULT: {
+      char t[8];
+      snprintf(t, sizeof(t), "%02X", ev.table);
+      const auto &d = ev.data;
+      if (ev.status == E::HIT) {
+        // Tabledef layout (PROTOCOL): name at [2..9], alloc BE16 at [10..11],
+        // row count at [12]. Non-printable names fall back to raw hex only.
+        std::string name;
+        bool printable = d.size() >= 10;
+        if (printable) {
+          name.assign(d.begin() + 2, d.begin() + 10);
+          while (!name.empty() && (name.back() == 0 || name.back() == ' ')) name.pop_back();
+          for (char c : name)
+            if ((uint8_t) c < 0x20 || (uint8_t) c > 0x7E) { printable = false; break; }
+        }
+        unsigned alloc = (d.size() >= 12) ? (unsigned) ((d[10] << 8) | d[11]) : 0;
+        unsigned rows = (d.size() >= 13) ? (unsigned) d[12] : 0;
+        snprintf(line, sizeof(line),
+                 "{\"ev\":\"table\",%s,\"addr\":\"%02X\",\"table\":\"%s\",\"status\":\"hit\",\"name\":\"%s\"," 
+                 "\"alloc\":%u,\"rows\":%u,\"data\":\"%s\"}\r\n",
+                 ts.c_str(), ev.addr, t, printable ? name.c_str() : "", alloc, rows,
+                 diag_hex_(d.data(), d.size()).c_str());
+      } else {
+        // Refusals and timeouts also land in the device_done summary arrays;
+        // the individual line carries the refusal code.
+        if (ev.status == E::REFUSED) {
+          diag_scan_refused_.push_back(ev.table);
+          snprintf(line, sizeof(line),
+                   "{\"ev\":\"table\",%s,\"addr\":\"%02X\",\"table\":\"%s\",\"status\":\"refused\",\"code\":%u}\r\n",
+                   ts.c_str(), ev.addr, t, ev.code);
+        } else {
+          diag_scan_timeouts_.push_back(ev.table);
+          snprintf(line, sizeof(line),
+                   "{\"ev\":\"table\",%s,\"addr\":\"%02X\",\"table\":\"%s\",\"status\":\"timeout\"}\r\n",
+                   ts.c_str(), ev.addr, t);
+        }
+      }
+      break;
+    }
+    case E::DEVICE_DONE: {
+      char head[128];
+      snprintf(head, sizeof(head),
+               "{\"ev\":\"device_done\",%s,\"addr\":\"%02X\",\"hits\":%u,\"refused\":%u,\"timeouts\":%u,\"absent\":%s,",
+               ts.c_str(), ev.addr, ev.hits, ev.refused, ev.timeouts, ev.absent ? "true" : "false");
+      std::string out = std::string(head) + "\"refused_tables\":" + diag_table_array_(diag_scan_refused_) +
+                        ",\"timeout_tables\":" + diag_table_array_(diag_scan_timeouts_) + "}\r\n";
+      write_str(out.c_str());
+      flush();
+      return;
+    }
+    case E::SCAN_DONE:
+      diag_scan_streaming_ = false;
+      snprintf(line, sizeof(line), "{\"ev\":\"scan_done\",%s,\"devices\":%u%s}\r\n", ts.c_str(), ev.devices,
+               ev.aborted ? ",\"aborted\":true" : "");
+      break;
+  }
+  write_str(line);
+  flush();
+}
+
+void SamAsciiComponent::diag_drain_() {
+  using infinitesp::InfinitESPComponent;
+  InfinitESPComponent::DiagScanEvent ev;
+  while (parent_->diag_scan_pop(ev))
+    diag_render_scan_event_(ev);
+
+  if (diag_write_pending_ && parent_->diag_write_ready()) {
+    auto r = parent_->diag_write_result();
+    diag_write_pending_ = false;
+    const std::string ts = diag_ts_json_();
+    char line[128];
+    snprintf(line, sizeof(line),
+             "{\"ev\":\"write\",%s,\"reg\":\"%04X\",\"status\":\"%s\",\"attempts\":%u}\r\n",
+             ts.c_str(), diag_write_reg_, r.acked ? "ack" : "noack", r.attempts);
+    write_str(line);
+    flush();
+    // READBACK: re-read the register so an ACK-and-ignore control shows its
+    // unchanged value inline (the #61 lesson: ACK means nothing, adoption
+    // is what matters).
+    if (parent_->diag_read_request(diag_write_dest_, diag_write_reg_)) {
+      diag_read_pending_ = true;
+      diag_read_reg_ = diag_write_reg_;
+      diag_readback_ = true;
+    }
+  }
+
+  if (diag_read_pending_ && parent_->diag_read_ready()) {
+    auto r = parent_->diag_read_result();
+    diag_read_pending_ = false;
+    const std::string ts = diag_ts_json_();
+    std::string line;
+    char head[96];
+    if (diag_readback_)
+      snprintf(head, sizeof(head), "{\"ev\":\"readback\",%s,\"reg\":\"%04X\",", ts.c_str(), diag_read_reg_);
+    else
+      snprintf(head, sizeof(head), "{\"ev\":\"reply\",%s,\"reg\":\"%04X\",", ts.c_str(), diag_read_reg_);
+    line = head;
+    if (r.refused) {
+      char tail[32];
+      snprintf(tail, sizeof(tail), "\"status\":\"refused\",\"code\":%u}", r.code);
+      line += tail;
+    } else if (!r.ok) {
+      line += "\"status\":\"timeout\"}";
+    } else {
+      line += "\"status\":\"ok\",\"data\":\"" + diag_hex_(r.data.data(), r.data.size()) + "\"}";
+    }
+    line += "\r\n";
+    write_str(line.c_str());
+    flush();
+    diag_readback_ = false;
+  }
 }
 
 }  // namespace sam_ascii

@@ -20,15 +20,32 @@ Carrier/Bryant Infinity RS-485 bus.
       disabled (the sam_ascii write verbs return NAK DISABLED).
   Separately, firmware/thermostat.yaml scrubs unit serial numbers
   from the bus-capture stream at the YAML level.
-  Upstream fixes merged into the fork since the base (upstream
-  commit -> date): the signed temperature-word reads (f40e8ec,
-  2026-11-05, upstream issue #62 — sub-0 °F outdoor readings no
-  longer decode as ~250 °F), odu_stage fed from ODU replies only
-  (e088043, 2026-10-23), and the 4202 fault-history decoding fixes
-  (658d795 and 8c36236, 2026-11-24). Upstream features for the
-  stock entity surface (extra sensors, the scan/reg workbench,
-  NIM emulation) are NOT merged; the fork tracks upstream fixes,
-  not the stock feature set.
+  The fork was fully synchronized with upstream HEAD 8c36236
+  (2026-11-24) on 2026-11-29 (three-way merge, base = the
+  2026-10-22 upstream tree). Merged upstream work includes: the
+  signed temperature-word reads (f40e8ec, 2026-11-05, upstream
+  issue #62 — sub-0 °F outdoor readings no longer decode as
+  ~250 °F); odu_stage fed from ODU replies only (e088043); the
+  4202 fault-history decoding fixes (658d795, 8c36236); the IDU
+  humidifier-call and static-pressure sensors and the 3B05
+  accessory-level sensors (d055a76, b8af3e4, aab6712); the
+  dealer-info fallback to 3B06 (615d3ee); the 0316-based auto
+  action resolution (ff27365); hold-cancel caller tagging
+  (c132adf); poll-table counts from sizeof (1358eaf); the NIM
+  emulation experiment and passive NIM monitoring (21bb420,
+  61b9113, e7315d4 — inert unless enabled in the YAML); and the
+  sam_ascii diagnostic workbench (ee0fadb, 3f46482: SCAN? /
+  REG? / REG! from the 0x93 diagnostic seat, JSONL output).
+  Deliberate deviations from upstream that the merge KEPT:
+    - the stock sam_ascii write verbs stay disabled (early
+      return, NAK DISABLED) — the only console write path left
+      is the workbench's REG!, and it refuses everything unless
+      the YAML sets raw_writes: true (upstream's own gate,
+      default false; this project's YAML does not set it);
+    - the stock vacation_hours number stays unspawned in
+      auto_entities.py (its setter queues an unaudited 3B04
+      write; see docs/firmware-history/PHASE5.md section 1,
+      path W8).
 
 infinitive — SAM register layout documentation/code.
   Copyright (c) 2016 Andrew Danforth

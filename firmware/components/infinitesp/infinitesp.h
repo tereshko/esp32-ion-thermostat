@@ -120,6 +120,10 @@ static const uint16_t REG_TSTAT_ZONETEMPS = 0x3D02;
 // rotation at 31 s/slot). Beyond it the preset detector falls back to the
 // setpoint-match heuristic and the number keeps its last value.
 static const uint32_t VACATION_SERVED_STALE_MS = 15UL * 60UL * 1000UL;
+// Standing 0307 writes arrive ~every 10 s in every observed state (idle
+// included — zeros). Five minutes covers any realistic gap without holding
+// a stale call forever.
+static const uint32_t IDU_HUMID_STALE_MS = 5UL * 60UL * 1000UL;
 // Outdoor Temperature repoint freshness window (issue #53): ODU temp tables
 // arrive at least every few seconds on tstat-polled installs and every ODU
 // slow-poll cycle (~31 s per register) in SAM mode, so 5 min only trips when
@@ -135,6 +139,11 @@ static const uint32_t ODU_FINE_FRESHNESS_MS = 5UL * 60UL * 1000UL;
 // replaces. Consumers also apply a 5 °C divergence guard against the fresh
 // 3B02 byte, which no legal indoor drift can trip.
 static const uint32_t TSTAT_3D02_FRESHNESS_MS = 10UL * 60UL * 1000UL;
+// Dealer rows (460A rich + 3B06 fallback) are quasi-static installer data;
+// 60 min is generous against the ~5-min worst-case slow-poll rotation plus
+// retries, and only gates source preference, not liveness (a stale source
+// simply loses to the other one; sensors keep their last value).
+static const uint32_t TSTAT_DEALER_FRESHNESS_MS = 60UL * 60UL * 1000UL;
 static const uint16_t REG_TSTAT_WIFI = 0x4608;          // SSID, password, hostname (~216 bytes)
 
 // Comfort-profile register for a zone (zone 1-8). 400A+zone-1.
@@ -405,9 +414,12 @@ static const uint8_t REG3B05_SIZE = 11;
 // Register 3B06 (REG_SAM_DEALER) layout — dealer info & config (52 bytes)
 // NOTE on provenance: inherited from Infinitude's CarBus::SAM 3B06 parser (our
 // own RE, not a Carrier source) after its 2026-06-26 restructure. The metric_units
-// flag at byte 1 (mirror at byte 10) has live-test backing; the rest (deadband,
-// cycles_per_hour, schedule_periods, programs_enabled, dealer_name/phone offsets)
-// is unconfirmed vs. real hardware. byte 7 was previously guessed 'temp_units'
+// flag at byte 1 (mirror at byte 10) has live-test backing; deadband,
+// cycles_per_hour, schedule_periods, programs_enabled remain unconfirmed.
+// The dealer string fields were confirmed live 2026-10-27 (issue #59): on
+// Touch models 3B06 is a truncating mirror of the tstat's own 460A (name@12
+// capped at 20, contact@32 capped at 10); on UIZ (no 46xx table) it is the
+// native store. byte 7 was previously guessed 'temp_units'
 // but is observed 0xFF on Touch (the F/C ASCII codes live only on the RS-232 port,
 // not in this register); the prior 'auto_mode' guess at byte 1 is incompatible
 // with the unit flag, so CFGAUTO has no confirmed field and is not exposed.
@@ -417,8 +429,8 @@ static const uint8_t REG3B06_DEADBAND = 3;          // 0-6
 static const uint8_t REG3B06_CYCLES_PER_HOUR = 4;   // 2-6
 static const uint8_t REG3B06_SCHEDULE_PERIODS = 5;  // 2 or 4
 static const uint8_t REG3B06_PROGRAMS_ENABLED = 6;  // 0=off, 1=on
-static const uint8_t REG3B06_DEALER_NAME = 12;      // 20 bytes (18 usable)
-static const uint8_t REG3B06_DEALER_PHONE = 32;     // 20 bytes (18 usable)
+static const uint8_t REG3B06_DEALER_NAME = 12;      // 20 bytes (confirmed live 2026-10-27: 20-char truncation of the 460A name)
+static const uint8_t REG3B06_DEALER_PHONE = 32;     // 10 bytes (free-form contact: brand on our rig, phone on a BBECC01-C; confirmed live)
 static const uint8_t REG3B06_SIZE = 52;
 
 // IDU (Indoor Unit / Furnace / Air Handler) register keys
@@ -436,6 +448,7 @@ static const uint8_t REG3B06_SIZE = 52;
 static const uint16_t REG_IDU_STATUS = 0x0306;     // Blower RPM, operating info (10 bytes)
 static const uint16_t REG_IDU_CONFIG = 0x0316;      // Heat stage [0], airflow CFM [4..5], static pressure [7..8] (14 bytes)
 static const uint16_t REG_IDU_AIRFLOW_CMD = 0x0305; // tstat->IDU blower CFM command, BE16 [4..5], write-only
+static const uint16_t REG_IDU_HUMID = 0x0307;      // tstat->IDU humidifier call, [0] = 01 calling (write-only on our family; served by some)
 static const uint16_t REG_IDU_CYCLES = 0x0310;     // Cycle counters (4-byte key-value entries)
 static const uint16_t REG_IDU_RUNTIME = 0x0311;    // Runtime hours (4-byte key-value entries)
 
@@ -918,6 +931,68 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // One-shot poll of a specific thermostat register (for discovery / debugging)
   void poll_register(uint8_t table, uint8_t row);
 
+  // --- Diagnostic workbench (sam_ascii SCAN? / REG? / REG!) ---
+  // All diagnostic traffic transmits from the 0x93 seat (ADDR_FAKESAM; the
+  // only case where that is also the emulated SAM address is sam_address:
+  // 0x93, where diagnostics reuse the seat). The seat initiates requests and
+  // consumes their replies but never answers anything itself. Diagnostic
+  // results never enter the operational register store, the poll-drop
+  // accounting, or entity notifications (STATS poll_drop must not move).
+  struct DiagScanEvent {
+    enum Type : uint8_t { DEVICE_START = 0, TABLE_RESULT = 1, DEVICE_DONE = 2, SCAN_DONE = 3 };
+    enum Status : uint8_t { HIT = 0, REFUSED = 1, TIMEOUT = 2 };
+    Type type;
+    uint8_t addr;
+    uint8_t table;                      // TABLE_RESULT
+    Status status;                      // TABLE_RESULT
+    uint8_t code;                       // FUNC 0x15 code when REFUSED
+    uint16_t hits, refused, timeouts;   // DEVICE_DONE tallies
+    bool absent;                        // DEVICE_DONE: early-aborted as unreachable
+    bool aborted;                       // SCAN_DONE
+    uint8_t devices;                    // SCAN_DONE: device count attempted
+    std::vector<uint8_t> data;          // HIT: tabledef payload
+  };
+  struct DiagReply {
+    bool ok{false};        // false = timeout or refusal
+    bool refused{false};   // FUNC 0x15 came back (code in `code`)
+    uint8_t code{0};
+    std::vector<uint8_t> data;  // serial-masked copy of the payload
+  };
+  struct DiagWriteResult {
+    bool acked{false};
+    uint8_t attempts{0};
+  };
+  // Tabledef sweep over the register-store device census (minus our own
+  // seats; class-8 NIM is never probed, same rule as poll_discovery_).
+  // Returns false when a scan is already active or no devices qualify.
+  bool diag_scan_start_all();
+  // Single-device sweep (explicit address; use for unseen devices too).
+  bool diag_scan_start(uint8_t addr);
+  bool diag_scan_active() const { return diag_scan_.active; }
+  // Finish the scan synchronously (abort-on-input); queues the closing events.
+  void diag_scan_abort();
+  // Pop one queued event (oldest first). False when the queue is empty.
+  bool diag_scan_pop(DiagScanEvent &ev);
+  // Arbitrary one-shot read from the 0x93 seat. False when another read is
+  // outstanding or the register is redacted (46xx credential/dealer class).
+  bool diag_read_request(uint8_t dest, uint16_t reg);
+  bool diag_read_ready() { return diag_read_.ready; }
+  DiagReply diag_read_result();
+  // Arbitrary full-row write from the 0x93 seat (sam_ascii REG!). Drains
+  // behind the bus-idle gate like every WRITE, ACK-wait + retry, then the
+  // caller re-reads via diag_read_request for the READBACK print. Refusal
+  // reasons (returned through `refused`): "LOCKED" (yaml gate off), "BUSY",
+  // "REDACTED", "PROT" (0104 / tables 0x04 and 0x3F), "VAL" (length does
+  // not match the served row). `unknown_size` is set when no served copy
+  // exists to check the length against (the response must say so).
+  bool diag_write_request(uint8_t dest, uint16_t reg, const std::vector<uint8_t> &row,
+                          bool &unknown_size, const char **refused);
+  bool diag_write_ready() { return diag_write_.ready; }
+  DiagWriteResult diag_write_result();
+  // Exposed for sam_ascii: is this register in the never-serve hex class?
+  bool diag_reg_is_redacted(uint16_t reg) const;
+  void set_diag_writes_allowed(bool v) { diag_writes_allowed_ = v; }
+
   // ZC zone temperature sensor references
   void set_zc_temperature_sensor(uint8_t zone, sensor::Sensor *s);
   void set_zc_sensor_is_fahrenheit(uint8_t zone, bool is_f) {
@@ -947,6 +1022,19 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // True when the (addr, key) register was stored within max_age_ms.
   // Rollover-safe: age uses (uint32_t)(millis() - stamp) subtraction.
   bool register_fresh_(uint8_t addr, uint16_t key, uint32_t max_age_ms) const;
+
+  // Freshness-ordered source selection for register fallback chains (issue
+  // #59): try candidates in order, return the first register that exists,
+  // is non-empty, and was stored within its max_age; nullptr when none
+  // qualify. This helper only picks the source — decoders stay with the
+  // consumer. The zone-temp 3D02->3B02 and ODU 3E->0302 chains are the
+  // inline ancestors of this pattern.
+  struct RegisterSource {
+    uint8_t addr;
+    uint16_t key;
+    uint32_t max_age_ms;
+  };
+  const std::vector<uint8_t> *freshest_register_(std::initializer_list<RegisterSource> sources) const;
   // The ODU's own outdoor sensor at full /16 °F resolution, converted to °C
   // with the hardcoded ODU conversion (never bus_temp_to_celsius: ODU
   // registers don't reformat with the tstat units flag). Tries 3E01 slot 0
@@ -1052,6 +1140,16 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   uint16_t get_vacation_days() const { return (vacation_hours_ + 23) / 24; }
   uint16_t get_vacation_hours() const { return vacation_hours_; }
   bool is_vacation_active() const { return vacation_active_; }
+  // Commanded humidifier call, tstat->IDU 0307 write byte 0 (~10 s standing
+  // cadence; live-verified both call states 2026-11-09..12). Two sources,
+  // freshest wins: the captured write (dedicated members below — NEVER the
+  // register store: on families whose IDU serves 0307 replies the reply
+  // capture owns the store key) and, on those serving families, the stored
+  // reply itself. write_fresh()/reply candidate handled in the .cpp getter.
+  bool idu_humidifier_call(bool &fresh) const;
+  bool idu_humid_write_fresh_() const {
+    return idu_humid_call_ms_ != 0 && (millis() - idu_humid_call_ms_) < IDU_HUMID_STALE_MS;
+  }
   // Served 3B04 is fresh for ~4 missed rotations; beyond that (or never polled:
   // passive mode) callers must not trust is_vacation_active().
   bool vacation_state_fresh() const {
@@ -1169,6 +1267,12 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // are not consumed as entities; 4012 owns the vacation temp sensors).
   uint16_t vacation_hours_{0};       // duration, hours (0 = inactive)
   bool vacation_active_{false};      // served 3B04 data[3]
+  // Commanded humidifier call from the tstat->IDU 0307 write (dedicated
+  // members — the register store deliberately skips 0307 writes so it
+  // cannot fight the reply capture on serving families; see the 0305
+  // branch comment in infinitesp.cpp).
+  bool idu_humid_call_{false};       // last write byte 0 != 0
+  uint32_t idu_humid_call_ms_{0};    // millis of that write (0 = never)
   uint32_t vacation_served_ms_{0};   // millis of last served 3B04 reply (0 = never)
   uint8_t vacation_min_temp_{60};    // °F or °C per bus unit
   uint8_t vacation_max_temp_{85};
@@ -1637,6 +1741,72 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
     uint16_t reg_key;
   };
   std::vector<PendingPoll> pending_polls_;
+
+  // --- Diagnostic workbench state (SCAN? / REG? / REG!) ---
+  // One scan at a time, one mailbox read at a time, one write state machine.
+  // Events queue is bounded; overflow drops the oldest (the ASCII client
+  // pops every loop, so this only matters if the client vanished).
+  static const size_t DIAG_EVENT_MAX = 32;
+  static const uint8_t DIAG_SCAN_ABORT_TIMEOUTS = 8;  // consecutive -> device absent
+  static const uint32_t DIAG_SCAN_PROBE_INTERVAL_MS = 250;
+  struct DiagScanState {
+    bool active{false};
+    std::vector<uint8_t> devices;
+    size_t dev_idx{0};
+    uint8_t cur_addr{0};
+    uint16_t next_table{0};      // 0..255; 256 = device exhausted
+    bool device_started{false};
+    bool outstanding{false};
+    uint8_t outstanding_table{0};
+    uint32_t sent_ms{0};
+    uint32_t last_probe_ms{0};
+    uint8_t consec_timeouts{0};
+    uint16_t hits{0}, refused{0}, timeouts{0};
+    std::deque<DiagScanEvent> events;
+  } diag_scan_;
+  struct DiagReadState {
+    enum Phase : uint8_t { IDLE = 0, REQUESTED, SENT };
+    Phase phase{IDLE};
+    uint8_t dest{0};
+    uint16_t reg{0};
+    uint32_t deadline_ms{0};
+    bool ready{false};
+    DiagReply reply;
+  } diag_read_;
+  static const uint8_t DIAG_WRITE_ATTEMPTS = 3;
+  struct DiagWriteState {
+    enum Phase : uint8_t { IDLE = 0, QUEUED, WAIT_ACK };
+    Phase phase{IDLE};
+    uint8_t dst{0};
+    uint16_t reg{0};
+    std::vector<uint8_t> payload;  // full wire payload [00, table, row, data...]
+    uint32_t fire_ms{0};
+    uint32_t deadline_ms{0};
+    uint8_t attempts_left{0};
+    bool ready{false};
+    bool acked{false};
+    uint8_t attempts{0};
+  } diag_write_;
+  bool diag_writes_allowed_{false};
+  // REG! audit ring (rendered in REPORT? as diag_writes[]).
+  static const size_t DIAG_AUDIT_MAX = 8;
+  struct DiagAudit {
+    uint32_t ms;
+    uint16_t reg;
+    uint8_t dst;
+    bool acked;
+  };
+  std::deque<DiagAudit> diag_audit_;
+  // Service pass from loop(): drives the scan engine, the mailbox TX, and
+  // the diag write drain, all behind the bus-idle gate and holdoff.
+  void diag_service_(uint32_t now, uint32_t bus_idle_ms, bool discovery_holdoff);
+  void diag_scan_finish_device_(bool absent);
+  // Offer a dst==0x93 REPLY/EXCEPTION to the diagnostic engines. True when
+  // consumed (scan hit / mailbox / write-ACK / refusal).
+  bool diag_claim_frame_();
+  // Device passes the same skip rules as poll_discovery_ (our seats,
+  // class-8 NIM) plus the install-discovery address.
+  bool diag_scan_addr_allowed_(uint8_t addr) const;
 
   // Queued write frames. Each entry transmits from loop() at fire_ms behind
   // the bus-idle gate, up to attempts_left + 1 sends total, FIFO. An entry
