@@ -314,9 +314,8 @@ binary_sensor:
 # ============================================================
 number:
   - platform: template
-    name: "Home Heat Setpoint °F"
+    name: "Home Heat Setpoint"
     id: home_heat_setpoint
-    object_id: home_heat_setpoint
     min_value: 50
     max_value: 85
     step: 1
@@ -332,9 +331,8 @@ number:
           if (stored >= 0) id(home_heat_setpoint).publish_state((float) stored);
 
   - platform: template
-    name: "Home Cool Setpoint °F"
+    name: "Home Cool Setpoint"
     id: home_cool_setpoint
-    object_id: home_cool_setpoint
     min_value: 60
     max_value: 99
     step: 1
@@ -350,9 +348,8 @@ number:
           if (stored >= 0) id(home_cool_setpoint).publish_state((float) stored);
 
   - platform: template
-    name: "Away Heat Setpoint °F"
+    name: "Away Heat Setpoint"
     id: away_heat_setpoint
-    object_id: away_heat_setpoint
     min_value: 50
     max_value: 85
     step: 1
@@ -368,9 +365,8 @@ number:
           if (stored >= 0) id(away_heat_setpoint).publish_state((float) stored);
 
   - platform: template
-    name: "Away Cool Setpoint °F"
+    name: "Away Cool Setpoint"
     id: away_cool_setpoint
-    object_id: away_cool_setpoint
     min_value: 60
     max_value: 99
     step: 1
@@ -386,9 +382,8 @@ number:
           if (stored >= 0) id(away_cool_setpoint).publish_state((float) stored);
 
   - platform: template
-    name: "Sleep Heat Setpoint °F"
+    name: "Sleep Heat Setpoint"
     id: sleep_heat_setpoint
-    object_id: sleep_heat_setpoint
     min_value: 50
     max_value: 85
     step: 1
@@ -404,9 +399,8 @@ number:
           if (stored >= 0) id(sleep_heat_setpoint).publish_state((float) stored);
 
   - platform: template
-    name: "Sleep Cool Setpoint °F"
+    name: "Sleep Cool Setpoint"
     id: sleep_cool_setpoint
-    object_id: sleep_cool_setpoint
     min_value: 60
     max_value: 99
     step: 1
@@ -422,9 +416,8 @@ number:
           if (stored >= 0) id(sleep_cool_setpoint).publish_state((float) stored);
 
   - platform: template
-    name: "Wake Heat Setpoint °F"
+    name: "Wake Heat Setpoint"
     id: wake_heat_setpoint
-    object_id: wake_heat_setpoint
     min_value: 50
     max_value: 85
     step: 1
@@ -440,9 +433,8 @@ number:
           if (stored >= 0) id(wake_heat_setpoint).publish_state((float) stored);
 
   - platform: template
-    name: "Wake Cool Setpoint °F"
+    name: "Wake Cool Setpoint"
     id: wake_cool_setpoint
-    object_id: wake_cool_setpoint
     min_value: 60
     max_value: 99
     step: 1
@@ -458,9 +450,8 @@ number:
           if (stored >= 0) id(wake_cool_setpoint).publish_state((float) stored);
 
   - platform: template
-    name: "Manual Heat Setpoint °F"
+    name: "Manual Heat Setpoint"
     id: manual_heat_setpoint
-    object_id: manual_heat_setpoint
     min_value: 50
     max_value: 85
     step: 1
@@ -476,9 +467,8 @@ number:
           if (stored >= 0) id(manual_heat_setpoint).publish_state((float) stored);
 
   - platform: template
-    name: "Manual Cool Setpoint °F"
+    name: "Manual Cool Setpoint"
     id: manual_cool_setpoint
-    object_id: manual_cool_setpoint
     min_value: 60
     max_value: 99
     step: 1
