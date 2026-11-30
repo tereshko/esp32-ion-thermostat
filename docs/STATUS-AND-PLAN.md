@@ -170,7 +170,7 @@ ESP32 node and Home Assistant alongside.
   this node doesn't) was compiled the same day; everything in it
   that works without room sensors became phase 6.
 
-### Phase 6 — sensorless autonomy (built 2026-11-26, not flashed)
+### Phase 6 — sensorless autonomy (built 2026-11-26; flashed and validated 2026-11-30)
 
 - On top of phase 5, unchanged write-core: an SNTP clock next to
   the HA clock; an HA heartbeat (epoch written every 5 min); a
@@ -185,7 +185,11 @@ ESP32 node and Home Assistant alongside.
   by real blower hours (default 1000 h).
 - Deliberately excluded (they need room sensors): optimum start,
   occupancy setback, multi-sensor averaging, humidity overcool,
-  freeze monitoring. Status: built, **not compiled, not flashed**.
+  freeze monitoring. Status: the node firmware was flashed over
+  OTA and validated live on 2026-11-30 (clean bus, all ten
+  setpoint numbers live in HA, both BLE room sensors reporting,
+  console OAT fixed to the ODU source the same day). The **HA
+  package is not installed** — see D10.
 
 ### Publication (2026-11-26)
 
@@ -280,33 +284,49 @@ documented first-run checks. Rollback is always the previous
 build.
 *(Standing rule since 2026-11-24.)*
 
+**D10. No HA profiles or schedule automation for now.** The
+owner sets temperatures by hand; the HA package
+(`home-assistant.yaml`) is deliberately **not installed**, so
+the Day/Evening/Night profiles, hold modes and vacation logic
+stay off the table. Consequences, accepted: the HA heartbeat
+stays 0, so the dead-man return and the node-offline alert are
+unarmed — safe by construction, since the dead-man never fires
+before the first heartbeat. Manual setpoints from HA are
+unaffected (they are node-side numbers). If only the watchdog
+half is ever wanted, the heartbeat automation can be split out
+of the package on its own. Next step per the owner's
+sequencing: step 4 of §4 (the mode byte), with steps 1–2
+measured alongside.
+*(2026-11-30.)*
+
 ---
 
-## 3. Current state — end of 2026-11-26
+## 3. Current state — end of 2026-11-30
 
-- **The house runs on the Ion alone.** The ESP node is fully
-  disconnected from the furnace and powered by USB. Nothing about
-  the node's absence affects heating: the Ion is autonomous (D1).
-- **Phase 3** was the last firmware in service (until 2026-11-24).
-  **Phase 5** and **phase 6** are built and documented but **not
-  compiled and not flashed**; ESPHome compilation happens on the
-  owner's machine and is the first gate for both. (Operating
-  context: builds run **only** on the owner's Windows PC — the
-  assistant's environment has no ESPHome installed and no network
-  route to the home LAN, so every build's compile, flash and
-  on-bus verification happen owner-side, guided step by step.)
-- **Bus power is undecided.** Two verified-isolation options are
-  on the table (decision pending since 2026-11-24):
-  - a component chain — C/D → 1 A slow-blow fuse → bridge →
-    470 µF/63 V → isolated **Mornsun URB4805** DC/DC (1500 VDC
-    isolation per datasheet) → 5 V (~$12 in parts, assembled on a
-    prototyping board with screw terminals);
-  - a single ready unit — **PowerStream PST-ACDC2405-15**
-    ($49), electrically suitable but 170×78 mm: it does not fit
-    the panel enclosure and would live at the furnace.
-  The owner's stated intent on 2026-11-26: decide and land power
-  on 2026-11-27. The pre-flight procedure of D6 is mandatory
-  either way.
+- **The unified build (phase 5/6) is in service.** The owner
+  landed bus power on 2026-11-30 (which of the two D6 options
+  was fitted is not recorded), flashed the unified firmware over
+  OTA, walked the Ion through its equipment re-confirmation
+  pass, and the build validated the same day: clean bus (zero
+  CRC errors at first check), all ten setpoint numbers live in
+  HA with the manual pair at the wall's own values, both BLE
+  room sensors reporting (after a kit defect was fixed — the
+  first kit carried the repository's masked sensor MACs), and
+  the console OAT answer corrected to the ODU source. The Ion
+  remains the master (D1); the wall currently stands at Off by
+  the owner's hand.
+- **The HA package is not installed** (D10): no profiles, no
+  heartbeat, dead-man unarmed. Manual control only, by the
+  owner's choice.
+- **Access changed on 2026-11-30:** the assistant now has a
+  Tailscale route into the home LAN (the owner's PC advertises
+  the subnet), so node console, ESPHome API state and bus
+  captures are checked assistant-side directly. ESPHome
+  compilation still happens only on the owner's Windows PC.
+- **Bus power: landed** (see above; the two candidate options
+  were a component chain around an isolated Mornsun URB4805 and
+  the ready-made PowerStream PST-ACDC2405-15 — the fitted one
+  is unrecorded).
 - **Both ESP32-S3 boards have arrived.** Assigned roles:
   board №1 — mirror / shadow emulator: **RX-only** on the bus (no
   transmitter connected), runs the control law in parallel on the
@@ -322,9 +342,13 @@ build.
   §5 below — not code.
 - **Open small items:** the mode byte is still unidentified (no
   remote On/Off; kit for the mode-diff session is built and
-  waiting, test T-4); byte 30 (fan) writes are untested live;
-  four orphaned TEST entities from the phase-3 era remain to be
-  deleted in Home Assistant.
+  waiting, test T-4 — this is the next step, §4 step 4); the
+  console's MODE answer reads the node's own SAM image, not the
+  wall (the Ion never reports its mode to the SAM), and is to be
+  made to answer UNKNOWN in a later build instead of a stale
+  value; byte 30 (fan) writes are untested live; four orphaned
+  TEST entities from the phase-3 era remain to be deleted in
+  Home Assistant.
 
 ---
 
