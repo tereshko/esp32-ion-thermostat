@@ -1,4 +1,5 @@
 #include "sam_ascii.h"
+#include <cmath>
 #include "esphome/core/log.h"
 #include "esphome/components/infinitesp/infinitesp.h"
 #include "esphome/components/time/real_time_clock.h"
@@ -538,6 +539,18 @@ void SamAsciiComponent::process_line_(const std::string &line) {
     respond_(prefix, value);
 
   } else if (body == "OAT") {
+    // Prefer the ODU fine source, exactly like the HA outdoor
+    // temperature sensor does: the 3B02 byte comes out of the SAM
+    // mirror, which a thermostat that never registered the SAM
+    // serves as all zeros (the console showed 0 F on a 57 F day).
+    float fine_c = parent_->odu_outdoor_temp_c_();
+    if (!std::isnan(fine_c)) {
+      float bus = parent_->celsius_to_bus_temp(fine_c);
+      char buf[24];
+      snprintf(buf, sizeof(buf), "%.1f%s%s", bus, DEGREE_UTF8, parent_->bus_uses_celsius() ? "C" : "F");
+      respond_(prefix, buf);
+      return;
+    }
     if (!state || state->size() <= REG3B02_OUTDOOR_TEMP) {
       respond_nak_(prefix, "");
       return;
