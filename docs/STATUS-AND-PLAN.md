@@ -323,6 +323,33 @@ when the wall panel UI exists to drive them under
 supervision.
 *(2026-12-01.)*
 
+**D12. Nursery control kept, renamed, and rebuilt to the
+owner's two-state law.** Same night, the owner clarified D11:
+the steering feature itself is wanted — what he rejected was
+the idiotic name, the visible "second numbers" and a law he
+could not predict. Rulings: (1) the switch is renamed
+**"Nursery Temperature Control"** and the target number
+**"Nursery Target °F"**; both stay visible in HA and are NOT
+behind the D11 flag (the flag now covers only fan circulation
+and the dead-man return; the steering lambda is gated by its
+own switch again). (2) One target only: the pair still exists
+inside the wall's 400A row, but the unused byte is parked at
+the minimum legal separation and is never a second goal.
+(3) The phase-5 feedback/episode law is replaced by the
+owner's own on/off law, in his numbers: HEAT — sensor
+<= target − 0.7 °F starts a call (wall heat byte = target + 1);
+sensor >= target − 0.3 °F stops it (heat byte = target − 2;
+the furnace's ~2 min blower tail carries the room the rest of
+the way). COOL mirrors (+0.7 / +0.3, bytes target − 1 /
+target + 2). Idle pair = target − 2 / target + 2. The pair is
+a pure function of (state, target); call state lives in RAM
+and adopts equipment-started calls under sensor-side guards
+so a just-stopped call cannot re-adopt itself. The
+Anticipation % setting is retired with the old law (hidden
+behind the flag). Manual setpoint numbers are unchanged and
+remain the control whenever the nursery switch is off.
+*(2026-12-01.)*
+
 ---
 
 ## 3. Current state — end of 2026-11-30
