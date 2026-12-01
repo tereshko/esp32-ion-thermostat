@@ -1649,7 +1649,6 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   bool discovery_holdoff_engaged_{false};
 
   std::vector<uint8_t> rx_buffer_;
-  std::vector<uint8_t> rx_hex_log_;
   InfinitESPFrame current_frame_;
   std::vector<InfinitESPEntity *> entities_;
   text_sensor::TextSensor *version_text_sensor_{nullptr};

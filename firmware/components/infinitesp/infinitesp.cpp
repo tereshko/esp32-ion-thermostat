@@ -240,8 +240,6 @@ void InfinitESPComponent::loop() {
     uint8_t byte;
     read_byte(&byte);
     diag_total_rx_bytes_++;
-    if (rx_hex_log_.size() < 512)
-      rx_hex_log_.push_back(byte);
     parse_byte_(byte);
   }
   uint32_t now = millis();
@@ -299,19 +297,13 @@ void InfinitESPComponent::loop() {
     diag_inter_frame_max_ms_ = 0;
   }
 
-  // Flush raw hex log every 200ms of inactivity (DEBUG level to reduce overhead)
-  // Use heap-allocated string to avoid stack overflow with large bursts
-  if (!rx_hex_log_.empty() && (now - last_rx_time_ > 200)) {
-    std::string hex;
-    hex.reserve(rx_hex_log_.size() * 3);
-    for (size_t i = 0; i < rx_hex_log_.size(); i++) {
-      char tmp[4];
-      snprintf(tmp, sizeof(tmp), "%02X ", rx_hex_log_[i]);
-      hex.append(tmp);
-    }
-    ESP_LOGV("InfinitESP", "RAW RX (%d bytes): %s", rx_hex_log_.size(), hex.c_str());
-    rx_hex_log_.clear();
-  }
+  // FORK CHANGE (2026-12-01): the upstream RAW RX hex-dump log is removed.
+  // It accumulated every received byte unconditionally and built a heap
+  // string in loop() even at log levels where the line never prints; on
+  // 2026-12-01 that allocation aborted the node (panic in
+  // InfinitESPComponent::loop, std::string::reserve) while the heap was
+  // under pressure from a stuck diagnostic session. Bus capture for
+  // debugging is the bus_jsonl stream, not this log.
 
   // Check bus online status (timeout 30s)
   if (bus_online_ && (now - last_reply_time_ > 30000)) {
