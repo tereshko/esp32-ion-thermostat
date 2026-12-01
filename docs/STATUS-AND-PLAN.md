@@ -341,8 +341,11 @@ measured alongside.
   corpus, evidence exhibits. Offline, only *data* remains open —
   §5 below — not code.
 - **Open small items:** the mode byte is still unidentified (no
-  remote On/Off; kit for the mode-diff session is built and
-  waiting, test T-4 — this is the next step, §4 step 4); the
+  remote On/Off). Mode-experiment session 1 was held 2026-11-30:
+  no single mode byte in the set the control serves to reads,
+  the 3B02 candidate is closed, and a cooling-armed pattern in
+  table 490A is the live lead
+  (`docs/evidence/mode-experiment-2026-11-30.md`); the
   console's MODE answer reads the node's own SAM image, not the
   wall (the Ion never reports its mode to the SAM), and is to be
   made to answer UNKNOWN in a later build instead of a stale
