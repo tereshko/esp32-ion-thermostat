@@ -40,12 +40,28 @@
 # govern. This build never writes anything but the 400A
 # comfort row.
 #
+# FEATURE FLAG (substitutions below): "automations" gates
+# EVERY autonomous writer in this file - sensor steering,
+# fan circulation and the dead-man return. Shipped state:
+# automations: "false" + automations_internal: "true" -
+# the automation switches and their settings are hidden
+# from Home Assistant entirely and every automation lambda
+# returns inert; only manual setpoint writes (a person, in
+# HA or at the wall) can move the 400A row. Flip BOTH
+# substitutions together to enable the features, and only
+# when a supervised UI (the wall panel) drives them.
+#
 # Rollback: reflash the previous revision of this file.
 # ============================================================
 
 substitutions:
   name: diy-thermostat
   friendly_name: DIY Thermostat
+  # FEATURE FLAG - see the header comment. Flip both together:
+  #   manual-only (shipped): automations "false", automations_internal "true"
+  #   features on:           automations "true",  automations_internal "false"
+  automations: "false"
+  automations_internal: "true"
 
 esphome:
   name: ${name}
@@ -92,6 +108,12 @@ globals:
     type: int
     restore_value: false
     initial_value: '0'
+  # FEATURE FLAG compiled in from substitutions (see header).
+  # False: steering, fan circulation and dead-man are inert.
+  - id: automations_enabled
+    type: bool
+    restore_value: false
+    initial_value: '${automations}'
   - id: fan_we_set_it
     type: bool
     restore_value: false
@@ -492,6 +514,7 @@ number:
   - platform: template
     name: "Room Target °F"
     id: room_target
+    internal: ${automations_internal}
     min_value: 60
     max_value: 80
     step: 1
@@ -520,6 +543,7 @@ number:
   - platform: template
     name: "Fan Minutes Per Hour"
     id: fan_minutes
+    internal: ${automations_internal}
     min_value: 5
     max_value: 60
     step: 5
@@ -547,6 +571,7 @@ number:
   - platform: template
     name: "HA Heartbeat"
     id: ha_heartbeat
+    internal: ${automations_internal}
     min_value: 0
     max_value: 2000000000
     step: 1
@@ -562,6 +587,7 @@ number:
   - platform: template
     name: "Dead-man Hours"
     id: deadman_hours
+    internal: ${automations_internal}
     min_value: 1
     max_value: 24
     step: 1
@@ -588,6 +614,7 @@ switch:
   - platform: template
     name: "Sensor Steering"
     id: steering_switch
+    internal: ${automations_internal}
     optimistic: true
     restore_mode: RESTORE_DEFAULT_OFF
     turn_on_action:
@@ -598,6 +625,7 @@ switch:
   - platform: template
     name: "Fan Circulation"
     id: fan_circ_switch
+    internal: ${automations_internal}
     optimistic: true
     restore_mode: RESTORE_DEFAULT_OFF
     turn_on_action:
@@ -608,6 +636,7 @@ switch:
   - platform: template
     name: "Fan Control Enable"
     id: fan_enable_switch
+    internal: ${automations_internal}
     optimistic: true
     restore_mode: RESTORE_DEFAULT_OFF
     turn_on_action:
@@ -622,6 +651,7 @@ switch:
   - platform: template
     name: "Dead-man Return"
     id: deadman_switch
+    internal: ${automations_internal}
     optimistic: true
     restore_mode: RESTORE_DEFAULT_OFF
     turn_on_action:
@@ -729,7 +759,7 @@ interval:
           const char *TAG = "steering";
           int now_ts = (int) id(sntp_time).now().timestamp;
           // (1) Steering OFF — clear episode/coast state, stay silent.
-          if (!id(steering_switch).state) {
+          if (!id(automations_enabled) || !id(steering_switch).state) {
             if (id(steer_episode_active) || id(steer_coast) || id(steer_episode_dir) != 0) {
               id(steer_episode_active) = false;
               id(steer_episode_dir) = 0;
@@ -971,7 +1001,7 @@ interval:
           int comp = id(infinitesp_hub).get_compressor_state();
           int rpm = id(infinitesp_hub).get_blower_rpm();
           int target = (int) id(fan_minutes).state;
-          bool gates = id(fan_circ_switch).state && id(fan_enable_switch).state;
+          bool gates = id(automations_enabled) && id(fan_circ_switch).state && id(fan_enable_switch).state;
           if (id(fan_we_set_it)) {
             // We own the fan byte (LOW). Never touch the byte
             // while a call drives the blower: a
@@ -1035,7 +1065,7 @@ interval:
     then:
       - lambda: |-
           const char *TAG = "deadman";
-          if (!id(deadman_switch).state) {
+          if (!id(automations_enabled) || !id(deadman_switch).state) {
             id(deadman_fired) = false;
             return;
           }

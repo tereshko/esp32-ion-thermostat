@@ -299,6 +299,30 @@ sequencing: step 4 of §4 (the mode byte), with steps 1–2
 measured alongside.
 *(2026-11-30.)*
 
+**D11. All automations behind a compile-time feature flag,
+default OFF (manual control only).** Trigger: on the first
+live evening the Sensor Steering switch was found ON with no
+confirmed human action, and the manual cool byte later moved
+72 → 83 on its own (the steering pair-builder can produce
+exactly 83 = heat cap 80 + 3; the wall's activity re-seed is
+the other candidate — the node was unreachable when checked,
+so the writer is not proven). The owner's ruling: nothing in
+the firmware may move a setpoint by itself; the features stay
+in the code but ship disabled. Implementation in
+`firmware/thermostat.yaml`: substitutions `automations`
+("false") + `automations_internal` ("true") — flip both
+together. With the flag off, the four automation switches
+(Sensor Steering, Fan Circulation, Fan Control Enable,
+Dead-man Return) and their four settings (Room Target, Fan
+Minutes Per Hour, HA Heartbeat, Dead-man Hours) are
+`internal:` and never reach Home Assistant, and the steering,
+fan-circulation and dead-man lambdas all return inert on a
+compiled-in `automations_enabled` global. Manual setpoint
+writes are unaffected. The features are to be enabled only
+when the wall panel UI exists to drive them under
+supervision.
+*(2026-12-01.)*
+
 ---
 
 ## 3. Current state — end of 2026-11-30
