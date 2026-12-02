@@ -2981,7 +2981,7 @@ bool InfinitESPComponent::write_sysctrl_mode_(uint8_t mode) {
   return true;
 }
 
-bool InfinitESPComponent::set_system_mode(uint8_t mode) { return write_sysctrl_mode_(mode); }
+bool InfinitESPComponent::set_sysctrl_mode(uint8_t mode) { return write_sysctrl_mode_(mode); }
 
 int InfinitESPComponent::get_system_mode() const {
   auto *row = get_register(ADDR_THERMOSTAT, REG_TSTAT_SYSCTRL);

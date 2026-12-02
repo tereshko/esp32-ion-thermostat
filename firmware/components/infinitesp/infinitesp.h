@@ -881,7 +881,7 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // InfinitESP; exists only in this fork). The thermostat's
   // SYSCTRL row 0x4605 carries the requested system mode at
   // byte 8: SYS_MODE_AUTO 0, SYS_MODE_HEAT 1, SYS_MODE_COOL 2,
-  // SYS_MODE_OFF 3, SYS_MODE_FAN 4 (fan only). set_system_mode()
+  // SYS_MODE_OFF 3, SYS_MODE_FAN 4 (fan only). set_sysctrl_mode()
   // funnels into the private core write_sysctrl_mode_() with the
   // comfort write-core's gates (SAM on, row cached, row cache
   // <= 90 s, equality no-op, bus health, rate limit) plus
@@ -895,7 +895,7 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // template select is the only caller, i.e. a person flips the
   // mode, exactly like at the wall.
   // ============================================================
-  bool set_system_mode(uint8_t mode);
+  bool set_sysctrl_mode(uint8_t mode);
   // Cached mode byte from the 4605 poll cache; -1 while the row
   // is not cached yet.
   int get_system_mode() const;

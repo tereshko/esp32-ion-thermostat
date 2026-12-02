@@ -615,12 +615,12 @@ number:
 # SYSTEM MODE SELECT — the wall's mode (Off / Heat / Cool /
 # Auto / Fan Only) as an HA select. Choosing an option runs
 # set_action ONCE: a guarded 4605 write through the hub
-# (set_system_mode — SAM on, fresh row cache, bus health, rate
+# (set_sysctrl_mode — SAM on, fresh row cache, bus health, rate
 # limit, byte-8 verification). The 30 s publisher at the bottom
 # keeps the select showing the mode the thermostat actually
 # serves, so a mode flipped at the wall itself lands here
 # within one poll cycle (~45 s). Manual only: no interval, no
-# automation and no dead-man path ever calls set_system_mode —
+# automation and no dead-man path ever calls set_sysctrl_mode —
 # a person flips the mode, exactly like at the wall. Fan Only
 # (value 4) rides the same proven path as the other values but
 # was not separately live-tested on 2026-12-01.
@@ -640,7 +640,7 @@ select:
           else if (x == "Cool") code = 2;
           else if (x == "Auto") code = 0;
           else if (x == "Fan Only") code = 4;
-          if (code >= 0) id(infinitesp_hub).set_system_mode((uint8_t) code);
+          if (code >= 0) id(infinitesp_hub).set_sysctrl_mode((uint8_t) code);
           int cur = id(infinitesp_hub).get_system_mode();
           if (cur >= 0 && cur <= 4) {
             static const char *const NAMES[5] = {"Auto", "Heat", "Cool", "Off", "Fan Only"};
