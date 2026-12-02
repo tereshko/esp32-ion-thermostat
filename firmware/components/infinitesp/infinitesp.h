@@ -144,6 +144,23 @@ static const uint32_t TSTAT_3D02_FRESHNESS_MS = 10UL * 60UL * 1000UL;
 // retries, and only gates source preference, not liveness (a stale source
 // simply loses to the other one; sensors keep their last value).
 static const uint32_t TSTAT_DEALER_FRESHNESS_MS = 60UL * 60UL * 1000UL;
+// SYSCTRL configuration row (35 bytes), served and stored by the
+// thermostat. Byte 8 is the requested system mode (0=auto, 1=heat,
+// 2=cool, 3=off, 4=fan only) — the wire image of field-store field
+// 0x14; byte 1 is the changeover delay in minutes. The table's store
+// ignores the writer's bus address (firmware analysis 2026-12-01),
+// so the mode is writable from this SAM seat by a full-row func-0x0C
+// read-modify-write; proven live 2026-12-01 for every value. Some
+// bytes of the row are live (byte 21 flaps), so a writer must build
+// on a fresh read — see the mode write-core below. (Project:
+// MODE-INFLUENCE-RESEARCH.md, WRITE-4605-SEMANTICS.md.)
+static const uint16_t REG_TSTAT_SYSCTRL = 0x4605;         // SYSCTRL row: byte 8 = system mode request
+// System mode values for REG_TSTAT_SYSCTRL byte 8 (field 0x14).
+static const uint8_t SYS_MODE_AUTO = 0;
+static const uint8_t SYS_MODE_HEAT = 1;
+static const uint8_t SYS_MODE_COOL = 2;
+static const uint8_t SYS_MODE_OFF = 3;
+static const uint8_t SYS_MODE_FAN = 4;                    // fan only
 static const uint16_t REG_TSTAT_WIFI = 0x4608;          // SSID, password, hostname (~216 bytes)
 
 // Comfort-profile register for a zone (zone 1-8). 400A+zone-1.
@@ -859,6 +876,30 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   int get_activity_heat_f(uint8_t activity) const;
   int get_activity_cool_f(uint8_t activity) const;
   int get_activity_fan(uint8_t activity) const;
+  // ============================================================
+  // SYSTEM MODE CONTROL (2026-12-01 — NOT part of upstream
+  // InfinitESP; exists only in this fork). The thermostat's
+  // SYSCTRL row 0x4605 carries the requested system mode at
+  // byte 8: SYS_MODE_AUTO 0, SYS_MODE_HEAT 1, SYS_MODE_COOL 2,
+  // SYS_MODE_OFF 3, SYS_MODE_FAN 4 (fan only). set_system_mode()
+  // funnels into the private core write_sysctrl_mode_() with the
+  // comfort write-core's gates (SAM on, row cached, row cache
+  // <= 90 s, equality no-op, bus health, rate limit) plus
+  // post-write verification of byte 8 on the next real 4605
+  // reply. Only byte 8 ever changes; the rest of the row is
+  // written back exactly as read (the row holds live bytes, so
+  // the RMW base is kept fresh by a dedicated 45 s poll, like
+  // the comfort row). Proven live 2026-12-01 from the diagnostic
+  // seat for all four main values; this is the production path
+  // from the SAM seat. Nothing automatic calls this — the HA
+  // template select is the only caller, i.e. a person flips the
+  // mode, exactly like at the wall.
+  // ============================================================
+  bool set_system_mode(uint8_t mode);
+  // Cached mode byte from the 4605 poll cache; -1 while the row
+  // is not cached yet.
+  int get_system_mode() const;
+  uint32_t get_sysctrl_cache_age_ms() const;
   // Bus health: age of the last thermostat reply to one of our polls
   // (UINT32_MAX when none yet), and the gate predicate itself.
   uint32_t get_tstat_reply_age_ms() const;
@@ -1259,6 +1300,22 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   std::vector<uint8_t> comfort_verify_row_;
   uint8_t comfort_verify_activity_{0};
   bool comfort_verify_pending_{false};
+
+  // System-mode write-core (4605): sibling of write_comfort_bytes_()
+  // with the same guard order minus the setpoint-only ones (no °F
+  // range, no deadband): SAM on -> mode in 0-4 -> row cached ->
+  // row cache fresh (<= MANUAL_WRITE_MAX_CACHE_AGE_MS) -> equality
+  // no-op -> bus-health gate -> rate limit -> queue ONE full-row
+  // func-0x0C RMW frame + write-through cache + arm verification.
+  // The verification compares ONLY byte 8: other row bytes are
+  // live and may legitimately differ on the verifying reply.
+  bool write_sysctrl_mode_(uint8_t mode);
+  static constexpr uint32_t SYSCTRL_WRITE_MIN_INTERVAL_MS = 10000;  // mode writes, own stamp
+  static constexpr uint32_t SYSCTRL_POLL_INTERVAL_MS = 45000;       // dedicated 4605 refresh, comfort-row cadence
+  uint32_t last_sysctrl_write_ms_{0};   // millis() of the last queued mode write (0 = never)
+  uint32_t last_sysctrl_poll_ms_{0};    // millis() of the last dedicated 4605 poll (0 = never)
+  std::vector<uint8_t> sysctrl_verify_row_;
+  bool sysctrl_verify_pending_{false};
 
   // Vacation config (members). vacation_hours_ is the commanded value between
   // a write and the next 3B04 slow-poll reply, then the served (adopted) value.

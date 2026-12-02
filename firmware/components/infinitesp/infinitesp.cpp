@@ -519,6 +519,29 @@ void InfinitESPComponent::loop() {
     tstat_slow_sent = true;  // one thermostat TX per iteration, as with the slow poll
   }
 
+  // Dedicated SYSCTRL-row refresh (2026-12-01, mode control): the
+  // mode write-core's RMW base, kept <= ~45 s old by the same
+  // one-TX-per-iteration rules as the comfort refresh above. The
+  // row holds live bytes, so a stale base would write stale bytes
+  // back; the 90 s write ceiling (MANUAL_WRITE_MAX_CACHE_AGE_MS)
+  // is the hard gate, this poll is what keeps the base fresh.
+  if (!discovery_holdoff && sam_enabled() && !fast_poll_sent && !retransmit_sent && !tstat_slow_sent &&
+      bus_online_ && (now - last_sysctrl_poll_ms_ >= SYSCTRL_POLL_INTERVAL_MS) && bus_idle_ms > 50 &&
+      !poll_target_dropped_(ADDR_THERMOSTAT, REG_TSTAT_SYSCTRL)) {
+    PendingPoll spp2;
+    spp2.sent_ms = millis();
+    spp2.dest = ADDR_THERMOSTAT;
+    spp2.reg_key = REG_TSTAT_SYSCTRL;
+    pending_polls_.push_back(spp2);
+    diag_reply_expected_++;
+    std::vector<uint8_t> mpayload = {0x00, (uint8_t) (REG_TSTAT_SYSCTRL >> 8),
+                                     (uint8_t) (REG_TSTAT_SYSCTRL & 0xFF)};
+    send_frame_(ADDR_THERMOSTAT, 0x01, FUNC_READ, mpayload);
+    pending_polls_.back().tx_seq = diag_tx_seq_;
+    last_sysctrl_poll_ms_ = now;
+    tstat_slow_sent = true;  // one thermostat TX per iteration, as with the polls above
+  }
+
   // ODU slow poll: acquisition backstop for registers the local thermostat
   // never polls (or polls only while its status screen is open). Same one-TX-
   // per-iteration rule; phase-shifted half a cycle from the thermostat slow
@@ -1425,6 +1448,26 @@ void InfinitESPComponent::handle_reply_() {
       } else {
         ESP_LOGW("InfinitESP", "400A write VERIFY MISMATCH (activity %u): reply row too short (%u bytes)",
                  comfort_verify_activity_, (unsigned) data.size());
+      }
+    }
+
+    // Mode-write verification (4605, 2026-12-01): the first real
+    // SYSCTRL reply after a queued mode write is compared on byte 8
+    // ONLY — the rest of the row is live (byte 21 flaps) and may
+    // legitimately differ from the row the write was built on.
+    if (sysctrl_verify_pending_ && current_frame_.src == ADDR_THERMOSTAT &&
+        reg_key == REG_TSTAT_SYSCTRL) {
+      sysctrl_verify_pending_ = false;
+      if (data.size() > 8 && sysctrl_verify_row_.size() > 8) {
+        if (data[8] == sysctrl_verify_row_[8]) {
+          ESP_LOGI("InfinitESP", "4605 mode write verified: thermostat serves mode %u", data[8]);
+        } else {
+          ESP_LOGW("InfinitESP", "4605 mode write VERIFY MISMATCH: wrote mode %u, thermostat serves %u",
+                   sysctrl_verify_row_[8], data[8]);
+        }
+      } else {
+        ESP_LOGW("InfinitESP", "4605 mode write VERIFY MISMATCH: reply row too short (%u bytes)",
+                 (unsigned) data.size());
       }
     }
 
@@ -2867,6 +2910,94 @@ bool InfinitESPComponent::write_comfort_bytes_(uint8_t activity, int heat_f, int
   ESP_LOGI("InfinitESP", "400A %s entry write queued (heat %u, cool %u, fan %u)", ACTIVITY_NAMES[activity],
            new_row[base + 0], new_row[base + 1], new_row[base + 2]);
   return true;
+}
+
+// System-mode write-core (2026-12-01 — NOT part of upstream
+// InfinitESP; exists only in this fork). Full-row func-0x0C
+// read-modify-write of the SYSCTRL row 0x4605 from the poll cache,
+// exactly one byte changed (byte 8 = requested system mode). The
+// thermostat's store for this table ignores the writer's bus
+// address, so the frame goes out from this SAM seat like every
+// comfort write; proven live 2026-12-01 from the diagnostic seat
+// for auto/heat/cool/off (fan-only decoded, same path). Guards
+// mirror write_comfort_bytes_() minus the setpoint-only ones (no
+// °F range, no deadband): SAM on -> mode in range -> row cached
+// -> row cache fresh (<= MANUAL_WRITE_MAX_CACHE_AGE_MS; the row
+// holds live bytes, a stale base would write them back) ->
+// equality no-op -> bus-health gate -> rate limit -> queue +
+// write-through cache + arm byte-8 verification.
+bool InfinitESPComponent::write_sysctrl_mode_(uint8_t mode) {
+  static const char *const MODE_NAMES[5] = {"auto", "heat", "cool", "off", "fan"};
+  if (!sam_enabled()) {
+    ESP_LOGW("InfinitESP", "4605 write refused: SAM emulation disabled");
+    return false;
+  }
+  if (mode > SYS_MODE_FAN) {
+    ESP_LOGW("InfinitESP", "4605 write refused: mode %u out of range 0-4", mode);
+    return false;
+  }
+  auto *row = get_register(ADDR_THERMOSTAT, REG_TSTAT_SYSCTRL);
+  if (!row || row->size() <= 8) {
+    ESP_LOGW("InfinitESP", "4605 write refused: SYSCTRL row not in cache yet");
+    return false;
+  }
+  if (!register_fresh_(ADDR_THERMOSTAT, REG_TSTAT_SYSCTRL, MANUAL_WRITE_MAX_CACHE_AGE_MS)) {
+    ESP_LOGW("InfinitESP", "4605 write refused: SYSCTRL row cache older than %u s",
+             (unsigned) (MANUAL_WRITE_MAX_CACHE_AGE_MS / 1000));
+    return false;
+  }
+  if ((*row)[8] == mode) {
+    ESP_LOGI("InfinitESP", "4605 already holds mode %s — no write", MODE_NAMES[mode]);
+    return true;
+  }
+  uint32_t reply_age = get_tstat_reply_age_ms();
+  if (reply_age == UINT32_MAX) {
+    ESP_LOGW("InfinitESP", "4605 write refused: bus unhealthy (thermostat has never answered a poll)");
+    return false;
+  }
+  if (reply_age > BUS_HEALTH_MAX_REPLY_AGE_MS) {
+    ESP_LOGW("InfinitESP", "4605 write refused: bus unhealthy (last thermostat reply %u s ago)",
+             (unsigned) (reply_age / 1000));
+    return false;
+  }
+  uint32_t now = millis();
+  if (last_sysctrl_write_ms_ != 0 &&
+      (uint32_t) (now - last_sysctrl_write_ms_) < SYSCTRL_WRITE_MIN_INTERVAL_MS) {
+    ESP_LOGW("InfinitESP", "4605 write refused: rate limit (%u ms since last mode write, min %u ms)",
+             (unsigned) (now - last_sysctrl_write_ms_), (unsigned) SYSCTRL_WRITE_MIN_INTERVAL_MS);
+    return false;
+  }
+  std::vector<uint8_t> new_row = *row;
+  new_row[8] = mode;
+  std::vector<uint8_t> payload = {0x00, (uint8_t) (REG_TSTAT_SYSCTRL >> 8),
+                                  (uint8_t) (REG_TSTAT_SYSCTRL & 0xFF)};
+  payload.insert(payload.end(), new_row.begin(), new_row.end());
+  send_write_frame_(ADDR_THERMOSTAT, 0x01, payload);
+  store_register_(ADDR_THERMOSTAT, REG_TSTAT_SYSCTRL, new_row);
+  last_sysctrl_write_ms_ = now;
+  sysctrl_verify_row_ = new_row;
+  sysctrl_verify_pending_ = true;
+  ESP_LOGI("InfinitESP", "4605 mode write queued (mode %s)", MODE_NAMES[mode]);
+  return true;
+}
+
+bool InfinitESPComponent::set_system_mode(uint8_t mode) { return write_sysctrl_mode_(mode); }
+
+int InfinitESPComponent::get_system_mode() const {
+  auto *row = get_register(ADDR_THERMOSTAT, REG_TSTAT_SYSCTRL);
+  if (!row || row->size() <= 8)
+    return -1;
+  return (*row)[8];
+}
+
+uint32_t InfinitESPComponent::get_sysctrl_cache_age_ms() const {
+  auto dev_it = register_last_ms_.find(ADDR_THERMOSTAT);
+  if (dev_it == register_last_ms_.end())
+    return UINT32_MAX;
+  auto reg_it = dev_it->second.find(REG_TSTAT_SYSCTRL);
+  if (reg_it == dev_it->second.end())
+    return UINT32_MAX;
+  return (uint32_t) (millis() - reg_it->second);
 }
 
 // PRODUCTION (phase3-control build, 2026-10-30 — NOT part of upstream

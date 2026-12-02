@@ -37,8 +37,12 @@
 #
 # WALL CONTRACT: the Ion must run
 # its Touch-N-Go MANUAL entry for the manual-row values to
-# govern. This build never writes anything but the 400A
-# comfort row.
+# govern. This build writes exactly two tables: the 400A
+# comfort row (setpoint/fan bytes, write-core above) and the
+# 4605 SYSCTRL row — byte 8 only, the system mode, by the same
+# full-row RMW discipline from a fresh poll cache (mode
+# control, added 2026-12-01 after the live proof; see the
+# select: section). Nothing else is ever written.
 #
 # FEATURE FLAG (substitutions below): "automations" gates
 # the fan circulation and the dead-man return. (Nursery
@@ -608,6 +612,42 @@ number:
       - lambda: id(deadman_hours).publish_state(x);
 
 # ============================================================
+# SYSTEM MODE SELECT — the wall's mode (Off / Heat / Cool /
+# Auto / Fan Only) as an HA select. Choosing an option runs
+# set_action ONCE: a guarded 4605 write through the hub
+# (set_system_mode — SAM on, fresh row cache, bus health, rate
+# limit, byte-8 verification). The 30 s publisher at the bottom
+# keeps the select showing the mode the thermostat actually
+# serves, so a mode flipped at the wall itself lands here
+# within one poll cycle (~45 s). Manual only: no interval, no
+# automation and no dead-man path ever calls set_system_mode —
+# a person flips the mode, exactly like at the wall. Fan Only
+# (value 4) rides the same proven path as the other values but
+# was not separately live-tested on 2026-12-01.
+# ============================================================
+select:
+  - platform: template
+    name: "HVAC Mode"
+    id: hvac_mode_select
+    optimistic: false
+    restore_value: false
+    options: ["Off", "Heat", "Cool", "Auto", "Fan Only"]
+    set_action:
+      - lambda: |-
+          int code = -1;
+          if (x == "Off") code = 3;
+          else if (x == "Heat") code = 1;
+          else if (x == "Cool") code = 2;
+          else if (x == "Auto") code = 0;
+          else if (x == "Fan Only") code = 4;
+          if (code >= 0) id(infinitesp_hub).set_system_mode((uint8_t) code);
+          int cur = id(infinitesp_hub).get_system_mode();
+          if (cur >= 0 && cur <= 4) {
+            static const char *const NAMES[5] = {"Auto", "Heat", "Cool", "Off", "Fan Only"};
+            id(hvac_mode_select).publish_state(NAMES[cur]);
+          }
+
+# ============================================================
 # FEATURE SWITCHES — optimistic template switches. Flipping one
 # only changes local state that the interval lambdas below read;
 # the switches themselves never touch the bus. All are
@@ -947,3 +987,11 @@ interval:
     then:
       - lambda: |-
           id(bus_healthy_bs).publish_state(id(infinitesp_hub).bus_healthy());
+          // HVAC Mode select mirror: show the mode the thermostat
+          // actually serves (4605 byte 8), so wall-side flips land
+          // here too. Publish-only — no path to the bus.
+          int mode_now = id(infinitesp_hub).get_system_mode();
+          if (mode_now >= 0 && mode_now <= 4) {
+            static const char *const MODE_NAMES[5] = {"Auto", "Heat", "Cool", "Off", "Fan Only"};
+            id(hvac_mode_select).publish_state(MODE_NAMES[mode_now]);
+          }

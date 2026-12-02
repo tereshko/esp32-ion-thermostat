@@ -526,6 +526,19 @@ void SamAsciiComponent::process_line_(const std::string &line) {
   // ---- System-level read commands (no zone) ----
 
   if (body == "MODE") {
+    // Prefer the thermostat's real SYSCTRL mode (table 4605 byte 8,
+    // kept fresh by the hub's dedicated poll): the 3B02 stagmode
+    // below comes out of the SAM mirror, which a thermostat that
+    // never registered the SAM serves as all zeros — this console
+    // used to report HEAT on a wall that was OFF. The 4605 byte is
+    // the wall's actual mode request (0=auto, 1=heat, 2=cool,
+    // 3=off, 4=fan only); proven live 2026-12-01.
+    int sysmode = parent_->get_system_mode();
+    if (sysmode >= 0 && sysmode <= 4) {
+      static const char *const SYS_MODE_NAMES[5] = {"AUTO", "HEAT", "COOL", "OFF", "FAN"};
+      respond_(prefix, SYS_MODE_NAMES[sysmode]);
+      return;
+    }
     if (!state || state->size() <= REG3B02_STAGMODE) {
       respond_nak_(prefix, "");
       return;
