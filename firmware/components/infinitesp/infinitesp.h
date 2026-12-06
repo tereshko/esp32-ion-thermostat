@@ -1208,8 +1208,13 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
 
   // Bus diagnostic report — streams directly via callback (no heap allocation)
   void stream_bus_report_(void (*write_fn)(const uint8_t *, size_t, void *), void *ctx);
-  // Direct register manipulation (used by button platform for virtual registers)
-  void store_register_(uint8_t addr, uint16_t key, const std::vector<uint8_t> &data);
+  // Direct register manipulation (used by button platform for virtual registers).
+  // from_response == false is a write-through update: the data is stored (the
+  // next read-modify-write builds on it) but the freshness stamp
+  // (register_last_ms_) is NOT advanced — only data that arrived in a real
+  // bus frame proves the wall holds these bytes.
+  void store_register_(uint8_t addr, uint16_t key, const std::vector<uint8_t> &data,
+                       bool from_response = true);
   void notify_entities_(uint8_t device_addr, uint16_t register_key);
   // notify_entities_ dispatch, delivering on_register_dropped instead.
   void notify_entities_dropped_(uint8_t device_addr, uint16_t register_key);
@@ -1254,7 +1259,9 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // PRODUCTION (phase3-control build): shared core of write_manual_cool /
   // write_manual_heat. is_heat selects row offset 28, cool offset 29.
   // Cache-freshness ceiling for a write: the RMW base row must come from a
-  // poll (or a write-through update of one) no older than this. 90 s, not
+  // poll reply no older than this. A write-through update refreshes the row
+  // data but not its freshness stamp, so our own writes cannot keep a
+  // register alive after the wall stops answering for it. 90 s, not
   // the phase-3/5 10 min: the write replaces all 35 bytes, so a stale base
   // row silently reverts wall-side profile edits made inside the window.
   // The dedicated comfort poll below (COMFORT_POLL_INTERVAL_MS) re-reads
@@ -1669,8 +1676,9 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
 
   // Per-device register storage: address → (register_key → data)
   std::map<uint8_t, std::map<uint16_t, std::vector<uint8_t>>> device_registers_;
-  // millis() stamp of the last store_register_() per (addr, register_key),
-  // for freshness-gated sources (outdoor temperature repoint, issue #53).
+  // millis() stamp of the last store_register_() from a real bus frame per
+  // (addr, register_key), for freshness-gated sources (outdoor temperature
+  // repoint, issue #53). Write-through updates never advance this stamp.
   std::map<uint8_t, std::map<uint16_t, uint32_t>> register_last_ms_;
 
   // Table names learned by probing each observed device's 0xNN01 tabledef

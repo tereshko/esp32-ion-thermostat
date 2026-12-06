@@ -1902,9 +1902,18 @@ void InfinitESPComponent::poll_metric_units_() {
 
 // --- Register Management ---
 
-void InfinitESPComponent::store_register_(uint8_t addr, uint16_t key, const std::vector<uint8_t> &data) {
+void InfinitESPComponent::store_register_(uint8_t addr, uint16_t key, const std::vector<uint8_t> &data,
+                                          bool from_response) {
   device_registers_[addr][key] = data;
-  register_last_ms_[addr][key] = millis();
+  // Freshness is proof the wall holds these bytes, so only a store of data
+  // that arrived in a real bus frame may stamp it. A write-through update
+  // (from_response == false) refreshes the data — the next read-modify-write
+  // builds on what we wrote — but the wall never answered the write (this
+  // dialect has no write ACK), so it must not extend freshness: if replies
+  // for this register have died, the write gates let the cache go stale on
+  // schedule instead of writing from an aging row forever.
+  if (from_response)
+    register_last_ms_[addr][key] = millis();
 }
 
 void InfinitESPComponent::notify_entities_(uint8_t device_addr, uint16_t register_key) {
@@ -2738,7 +2747,9 @@ bool InfinitESPComponent::command_setpoint_half(uint8_t zone, bool is_heat, floa
                                     (uint8_t) (comfort_reg_for_zone(zone) & 0xFF)};
     payload.insert(payload.end(), new_row.begin(), new_row.end());
     send_write_frame_(ADDR_THERMOSTAT, 0x01, payload);
-    store_register_(ADDR_THERMOSTAT, comfort_reg_for_zone(zone), new_row);
+    // Write-through: refresh the row data, not its freshness stamp (see
+    // write_comfort_bytes_).
+    store_register_(ADDR_THERMOSTAT, comfort_reg_for_zone(zone), new_row, false);
     ESP_LOGI("InfinitESP", "Zone %d manual row %s = %.1f °C (raw %u, row-only)",
              zone, is_heat ? "heat" : "cool", target_c, new_row[off]);
     return true;
@@ -2902,7 +2913,10 @@ bool InfinitESPComponent::write_comfort_bytes_(uint8_t activity, int heat_f, int
                                   (uint8_t) (comfort_reg_for_zone(1) & 0xFF)};
   payload.insert(payload.end(), new_row.begin(), new_row.end());
   send_write_frame_(ADDR_THERMOSTAT, 0x01, payload);
-  store_register_(ADDR_THERMOSTAT, comfort_reg_for_zone(1), new_row);
+  // Write-through: refresh the row data, not its freshness stamp — the
+  // wall's next real reply (which the verify step below consumes) is the
+  // only store allowed to prove freshness.
+  store_register_(ADDR_THERMOSTAT, comfort_reg_for_zone(1), new_row, false);
   last_comfort_write_ms_ = now;
   comfort_verify_row_ = new_row;
   comfort_verify_activity_ = activity;
@@ -2973,7 +2987,9 @@ bool InfinitESPComponent::write_sysctrl_mode_(uint8_t mode) {
                                   (uint8_t) (REG_TSTAT_SYSCTRL & 0xFF)};
   payload.insert(payload.end(), new_row.begin(), new_row.end());
   send_write_frame_(ADDR_THERMOSTAT, 0x01, payload);
-  store_register_(ADDR_THERMOSTAT, REG_TSTAT_SYSCTRL, new_row);
+  // Write-through: refresh the row data, not its freshness stamp (see
+  // write_comfort_bytes_).
+  store_register_(ADDR_THERMOSTAT, REG_TSTAT_SYSCTRL, new_row, false);
   last_sysctrl_write_ms_ = now;
   sysctrl_verify_row_ = new_row;
   sysctrl_verify_pending_ = true;
