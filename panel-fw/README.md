@@ -1,0 +1,75 @@
+# panel-fw — wall panel UI firmware
+
+> **STATUS: EXPERIMENTAL — BENCH TESTING ONLY.**
+> This firmware is under active development and is being tested on a
+> bench setup. It is not finished, not stable, and not for production
+> use. In this build the panel is **not connected to any HVAC
+> equipment**: there is no bus link, no network link, and the screens
+> run on local state and the panel's own sensors only.
+
+Native (non-ESPHome) firmware for the DIY thermostat wall panel:
+a 320x480 portrait touch UI in the style of a modern smart thermostat,
+written directly on LovyanGFX + LVGL.
+
+## Hardware
+
+- ESP32-S3 **N8R8** dev board (8 MB flash, 8 MB octal PSRAM)
+- ST7796 320x480 SPI display module (MSP3526 class), portrait, 40 MHz SPI
+- FT6336 capacitive touch (I2C, via LovyanGFX Touch_FT5x06)
+- SHT40 temperature/humidity sensor (I2C 0x44) and TSL2591 light
+  sensor (I2C 0x29) on the aux bus (SDA GPIO15, SCL GPIO16)
+
+Pin map and wiring notes: see [`../docs/PANEL.md`](../docs/PANEL.md).
+
+## Stack
+
+- PlatformIO, Arduino framework for ESP32-S3
+- LovyanGFX (display + touch drivers)
+- LVGL 9.6 (UI), CLIB malloc, portrait 320x480
+- Nunito fonts (baked with lv_font_conv, `--no-compress`), Material
+  Icons glyphs for icons
+
+Display output uses the **synchronous** `pushImage` flush on purpose:
+the DMA flush path (`pushImageDMA`) panics on this memory
+configuration (root cause documented in `src/main.cpp`). Do not
+"restore" the DMA flush without a bench in front of you.
+
+## Build
+
+1. Install PlatformIO.
+2. Copy `include/secrets.h.example` to `include/secrets.h`. The
+   current build has no network features and consumes no secrets;
+   the file is reserved for the planned network build. `secrets.h`
+   is git-ignored — never commit real credentials.
+3. Build and flash over USB:
+
+   ```
+   pio run
+   pio run -t upload
+   ```
+
+The partition table is `default_8MB.csv` (the board is N8R8 — an
+8 MB part). Do not switch to a 16 MB partition table; it will not
+boot on this hardware.
+
+By design this build has **no Wi-Fi, no OTA and no Home Assistant
+link**: flashing is by USB and all state lives on the panel (NVS).
+
+## Default PIN
+
+The lock-screen PIN is the factory default **`1234`**, hardcoded in
+`src/ui.cpp`. Change it before using the panel anywhere real.
+
+## Related
+
+- [`../panel-calib-fw/`](../panel-calib-fw/) — ST7796 gamma/inversion
+  calibration firmware used to pick the panel register settings by
+  eye on the real hardware.
+- [`../docs/PANEL.md`](../docs/PANEL.md) — panel hardware notes.
+- Root [`../README.md`](../README.md) — the thermostat system this
+  panel belongs to.
+
+## License
+
+Code: MIT (see the repository `LICENSE`). Fonts: Nunito is SIL OFL
+1.1; Material Icons is Apache 2.0.

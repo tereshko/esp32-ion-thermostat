@@ -1,0 +1,68 @@
+/* Panel UI — shared state and screen API.
+ * Faithful port of firmware/panel-ui-s3.yaml (ESPHome LVGL build v8)
+ * to native LVGL 9 on LovyanGFX. All screens are created ONCE at
+ * boot into globals; navigation is lv_screen_load only — handlers
+ * never create or delete screens (the ESPHome-test scaffold bug:
+ * menu dead + black screen after a few taps). */
+#ifndef PANEL_UI_H
+#define PANEL_UI_H
+
+#include <lvgl.h>
+#include <Arduino.h>
+
+/* ---------------- global state (YAML `globals:`) ---------------- */
+struct PanelState {
+  int ui_mode;        /* 0 Off 1 Heat 2 Cool 3 Auto */
+  int fan_mode;       /* 0 Auto 1 Low 2 Med 3 High */
+  int circ_min;
+  int heat_sp, cool_sp;                       /* live pair */
+  int home_h, home_c, away_h, away_c, sleep_h, sleep_c;
+  int day_h, day_c, eve_h, eve_c, night_h, night_c;
+  int last_period;    /* runtime: -1 none, else 4 Day 5 Evening 6 Night */
+  int active_profile; /* runtime: 0 Home 1 Away 2 Sleep 3 Manual 4 Day 5 Evening 6 Night */
+  int profiles_on;
+  int prof_edit;      /* runtime: 0 Day 1 Evening 2 Night */
+  int vac_on, vac_days, vac_h, vac_c;
+  int ref_source;     /* 0 Nursery 1 Bedroom 2 Wall 3 Average */
+  float bright_man;
+  int bright_auto;
+  float bright_cur;   /* runtime: currently applied backlight 0..1 */
+  int night_mode, snd_touch, pin_enabled, vol_pct;
+  float filter_hours;
+  int wd_noheat, wd_long, alert_low, alert_hum;
+  float sht40_cal_offset;
+  int stat_heat_min, stat_fan_min, stat_cycles, prev_call; /* runtime */
+  char pin_buf[5];    /* runtime */
+  int pin_err, pin_ok;/* runtime */
+};
+extern PanelState S;
+
+/* ---------------- sensors / clock (main.cpp) ---------------- */
+extern float g_temp_c;  /* SHT40 temperature, deg C incl. cal offset; NAN = no signal */
+extern float g_hum;     /* SHT40 humidity %; NAN = no signal */
+extern float g_lux;     /* TSL2591 lux; NAN = sensor absent */
+extern bool  g_tsl_ok;
+extern uint32_t g_uptime_s;
+/* This build has no Wi-Fi and no SNTP (owner's rule), so there is no
+ * wall clock: time-dependent YAML behavior (standby clock, schedule
+ * "today", time-profile switching, night dimming) stays inert,
+ * exactly as the ESPHome build behaved while its clock was invalid. */
+static const bool kTimeValid = false;
+
+/* ---------------- screens ---------------- */
+enum ScrIdx {
+  SCR_MAIN = 0, SCR_STANDBY, SCR_ADJUST, SCR_MENU, SCR_SYSTEM, SCR_FAN,
+  SCR_SCHEDULE, SCR_PROFEDIT, SCR_COMFORT, SCR_SENSORS,
+  SCR_VACATION, SCR_REMINDERS, SCR_WEATHER, SCR_BRIGHTNESS, SCR_VOLUME,
+  SCR_WIFI, SCR_SETTINGS, SCR_ABOUT, SCR_STATS, SCR_PIN,
+  SCR_VOICE, SCR_DOOR, SCR_COUNT
+};
+extern lv_obj_t *g_scr[SCR_COUNT];
+
+void build_all_screens(void);
+void go(int idx);                 /* log + lv_screen_load */
+void refresh_ui(bool force);      /* port of the YAML refresh_ui script */
+int  eff_heat(void);              /* vacation-aware effective pair */
+int  eff_cool(void);
+
+#endif /* PANEL_UI_H */
