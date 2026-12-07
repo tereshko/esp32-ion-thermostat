@@ -353,7 +353,7 @@ static lv_obj_t *LctrW(lv_obj_t *p, int x, int y, int w, const lv_font_t *f, lv_
   return l;
 }
 static lv_obj_t *Lwrap(lv_obj_t *p, int x, int y, int w, const char *txt) {
-  lv_obj_t *l = L(p, x, y, &font_18, C_DIM, txt);
+  lv_obj_t *l = L(p, x, y, &font_caption, C_DIM, txt);
   lv_obj_set_width(l, w);
   lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
   return l;
@@ -378,25 +378,44 @@ static lv_obj_t *Lfootnote(lv_obj_t *list, const char *txt) {
  * "Ion thermostat" ran INTO its value "SYST0101CW · v4.79" —
  * labels were sized to their initial text and the right-aligned
  * value, re-measured on refresh, slid left over the name).
- * Rule for every name+value row: the value owns a fixed zone at
- * the right edge, sized by the WORST string it can ever show;
- * the name gets whatever width remains and clips with an
- * ellipsis instead of colliding. ---- */
+ * Rule for every name+value row:
+ * - STRICTLY ONE LINE. Both labels get a fixed height of exactly
+ *   one line of their font plus LONG_DOT. The height is the
+ *   load-bearing part: with a content-sized height LVGL wraps
+ *   the text to the label's width and grows the box instead of
+ *   dotting, and a two-line label middle-aligned in a 50 px row
+ *   paints over both dividers (host-render pass 2026-12-07:
+ *   About at the Build 2 role fonts — "Panel / firmware",
+ *   "Furnac / e", the values wrapping the same way).
+ * - Zones: the name takes the width its text needs, up to ~45%
+ *   of the row; it may stretch past 45% only when the value's
+ *   worst string still fits in what remains. The value takes
+ *   the rest of the row, right-aligned, and dots inside it. ---- */
+static void one_line(lv_obj_t *l, const lv_font_t *f) {
+  lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+  if (f) lv_obj_set_height(l, lv_font_get_line_height(f));
+}
 static void name_cap(lv_obj_t *name, int w) {
   lv_obj_set_width(name, w);
-  lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
+  one_line(name, lv_obj_get_style_text_font(name, LV_PART_MAIN));
 }
 static void row_pair_fit(lv_obj_t *name, lv_obj_t *val, int row_w, int name_x,
                          int right_inset, const lv_font_t *vf, const char *worst) {
   lv_point_t sz;
   lv_text_get_size(&sz, worst, vf, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-  int vw = (int)sz.x + 4;
-  if (vw > row_w - 120) vw = row_w - 120;
+  int worst_vw = (int)sz.x + 4;
+  const lv_font_t *nf = lv_obj_get_style_text_font(name, LV_PART_MAIN);
+  lv_text_get_size(&sz, lv_label_get_text(name), nf, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+  int nw = (int)sz.x + 2;
+  int cap = row_w * 45 / 100;
+  int stretch = row_w - name_x - 8 - right_inset - worst_vw;
+  int lim = cap > stretch ? cap : stretch;
+  if (nw > lim) nw = lim;
+  int vw = row_w - name_x - 8 - right_inset - nw;
+  if (vw < 60) { vw = 60; nw = row_w - name_x - 8 - right_inset - vw; }
   lv_obj_set_width(val, vw);
   lv_obj_set_style_text_align(val, LV_TEXT_ALIGN_RIGHT, 0);
-  lv_label_set_long_mode(val, LV_LABEL_LONG_DOT);
-  int nw = row_w - right_inset - vw - name_x - 8;
-  if (nw < 60) nw = 60;
+  one_line(val, vf);
   name_cap(name, nw);
 }
 
@@ -438,11 +457,14 @@ static void style_plain_obj(lv_obj_t *o) {
 }
 
 /* ---- drawn outline icons (ecobee chrome) ----
- * The owner's ecobee uses THIN OUTLINE icons; the Material font
- * only ships solid glyphs (its gear is a chunky filled cog at any
- * size), so the gear, hamburger, X, chevrons and the humidity
- * droplet are drawn with lines/arcs in the proportions measured
- * from the ref photos (panel/ECOBEE-DESIGN-TOKENS.md). */
+ * The owner's ecobee uses THIN OUTLINE icons; the old Material
+ * Icons file only ships solid glyphs, so the hamburger, X and
+ * the humidity droplet are still drawn with lines/arcs in the
+ * proportions measured from the ref photos
+ * (panel/ECOBEE-DESIGN-TOKENS.md). The gear, fan, list
+ * chevrons and the back arrow used to be drawn too; Build 2
+ * (2026-12-07) moved them to the Material Symbols Rounded set
+ * (font_msr) — one icon family for the whole panel. */
 static lv_obj_t *mk_line(lv_obj_t *p, const lv_point_precise_t *pts, int n, int w, lv_color_t col) {
   lv_obj_t *l = lv_line_create(p);
   lv_line_set_points(l, pts, n);
@@ -454,50 +476,6 @@ static lv_obj_t *mk_line(lv_obj_t *p, const lv_point_precise_t *pts, int n, int 
   lv_obj_set_style_pad_all(l, 0, 0);
   lv_obj_set_clickable(l, false); lv_obj_set_scrollable(l, false);
   return l;
-}
-
-/* outline cog as ONE closed polyline (outer tooth tips + valley
- * points) plus an arc hub; two static point buffers because
- * lv_line keeps the pointer: 30 px (main) and 22 px (bottom bar) */
-static void make_gear(lv_obj_t *p, int cx, int cy, int size, lv_color_t col) {
-  static lv_point_precise_t pts_big[33], pts_small[33];
-  static bool init_big = false, init_small = false;
-  lv_point_precise_t *pts = (size > 26) ? pts_big : pts_small;
-  bool *init = (size > 26) ? &init_big : &init_small;
-  if (!*init) {
-    *init = true;
-    const float R = size * 0.46f, r = size * 0.375f, c = size / 2.0f;
-    const float da = 12.0f * (float)M_PI / 180.0f, dv = 22.5f * (float)M_PI / 180.0f;
-    int n = 0;
-    for (int i = 0; i < 8; i++) {
-      float a = (float)i * 45.0f * (float)M_PI / 180.0f;
-      pts[n++] = {(lv_value_precise_t)(c + R * cosf(a - da)), (lv_value_precise_t)(c + R * sinf(a - da))};
-      pts[n++] = {(lv_value_precise_t)(c + R * cosf(a + da)), (lv_value_precise_t)(c + R * sinf(a + da))};
-      pts[n++] = {(lv_value_precise_t)(c + r * cosf(a + dv * 0.55f)), (lv_value_precise_t)(c + r * sinf(a + dv * 0.55f))};
-      pts[n++] = {(lv_value_precise_t)(c + r * cosf(a + dv)), (lv_value_precise_t)(c + r * sinf(a + dv))};
-    }
-    pts[n] = pts[0];
-  }
-  lv_obj_t *l = mk_line(p, pts, 33, 2, col);
-  lv_obj_set_pos(l, cx - size / 2, cy - size / 2);
-  /* hub: a 16-point polyline ring, NOT an lv_arc (boot-loop
-   * hardening 2026-12-04: the arc widget with 0..360 bg angles,
-   * a full value and the knob style removed was the one exotic
-   * widget in the drawn chrome; a plain line cannot misbehave) */
-  static lv_point_precise_t hub_big[17], hub_small[17];
-  static bool hub_init_big = false, hub_init_small = false;
-  lv_point_precise_t *hp = (size > 26) ? hub_big : hub_small;
-  bool *hinit = (size > 26) ? &hub_init_big : &hub_init_small;
-  if (!*hinit) {
-    *hinit = true;
-    const float hr = size * 0.15f, hc = size / 2.0f;
-    for (int i = 0; i <= 16; i++) {
-      float a = (float)i * 22.5f * (float)M_PI / 180.0f;
-      hp[i] = {(lv_value_precise_t)(hc + hr * cosf(a)), (lv_value_precise_t)(hc + hr * sinf(a))};
-    }
-  }
-  lv_obj_t *hub = mk_line(p, hp, 17, 2, col);
-  lv_obj_set_pos(hub, cx - size / 2, cy - size / 2);
 }
 
 /* hamburger: three rounded bars (the font glyph is too thin;
@@ -524,49 +502,6 @@ static void make_droplet(lv_obj_t *p, int x, int y, lv_color_t col) {
   };
   lv_obj_t *l = mk_line(p, dp, 11, 2, col);
   lv_obj_set_pos(l, x, y);
-}
-
-/* fan with 4 blades for the hub bottom bar (owner photo
- * ecobee-fan-live.jpg): the Material Icons file has NO fan glyph
- * (verified by bitmap decode — E568 is a location pin), so the
- * blades are drawn: four teardrop petals rotated 90 deg apart
- * around a small hub ring, in a 24x24 box centered on (cx,cy).
- * Petal outline points are computed once into static buffers
- * (lv_line keeps the pointer). */
-/* If rec is non-NULL it receives the 5 line objects (4 blades +
- * hub ring) so refresh can recolor the icon by fan state (F3). */
-static void make_fan_icon(lv_obj_t *p, int cx, int cy, lv_color_t col, lv_obj_t **rec) {
-  static lv_point_precise_t blade[4][7];
-  static lv_point_precise_t hub[9];
-  static bool init = false;
-  if (!init) {
-    init = true;
-    /* one petal pointing up, box coords 0..24, center (12,12) */
-    static const float base[7][2] = {
-      {12, 12}, {15.5f, 8}, {15.5f, 3.5f}, {12, 1.5f},
-      {8.5f, 3.5f}, {9, 8}, {12, 12}
-    };
-    for (int k = 0; k < 4; k++) {
-      for (int i = 0; i < 7; i++) {
-        float x = base[i][0] - 12.0f, y = base[i][1] - 12.0f;
-        float rx = x, ry = y;
-        for (int r = 0; r < k; r++) { float t = rx; rx = -ry; ry = t; }
-        blade[k][i] = {(lv_value_precise_t)(rx + 12.0f), (lv_value_precise_t)(ry + 12.0f)};
-      }
-    }
-    for (int i = 0; i <= 8; i++) {
-      float a = (float)i * 45.0f * (float)M_PI / 180.0f;
-      hub[i] = {(lv_value_precise_t)(12.0f + 2.6f * cosf(a)), (lv_value_precise_t)(12.0f + 2.6f * sinf(a))};
-    }
-  }
-  for (int k = 0; k < 4; k++) {
-    lv_obj_t *l = mk_line(p, blade[k], 7, 2, col);
-    lv_obj_set_pos(l, cx - 12, cy - 12);
-    if (rec) rec[k] = l;
-  }
-  lv_obj_t *h = mk_line(p, hub, 9, 2, col);
-  lv_obj_set_pos(h, cx - 12, cy - 12);
-  if (rec) rec[4] = h;
 }
 
 /* weather icon for the main screen top-left slot (owner photo
@@ -652,9 +587,12 @@ static void make_x_btn(lv_obj_t *scr) {
   lv_obj_set_pos(x2, 13, 11);
 }
 /* back chevron for sub screens: identical button geometry,
- * position, stroke and handler as the X — only the glyph
- * changes. Drawn (Nunito has no arrow glyphs): a left chevron
- * in the same 20x20 box the X occupies. */
+ * position and handler as the X — only the glyph changes.
+ * Build 2: the arrow_back_ios_new glyph (font_msr) replaces
+ * the drawn polyline. The drawn ink (20x20 box at (13,11),
+ * 4 px stroke) was centered at (23,21) in the button; the
+ * glyph's ink center sits at (14,13) inside its label, so the
+ * label goes at (9,8) and the ink lands on the same center. */
 static void make_back_btn(lv_obj_t *scr) {
   lv_obj_t *b = mk_btn(scr);
   lv_obj_set_size(b, 48, 44);
@@ -664,18 +602,16 @@ static void make_back_btn(lv_obj_t *scr) {
   lv_obj_set_style_border_width(b, 0, 0);
   lv_obj_set_style_radius(b, 0, 0);
   lv_obj_add_event_cb(b, x_cb, LV_EVENT_CLICKED, nullptr);
-  static const lv_point_precise_t bp[3] = {{17, 2}, {3, 10}, {17, 18}};
-  lv_obj_t *l = mk_line(b, bp, 3, 4, C_TEXT);
-  lv_obj_set_pos(l, 13, 11);
+  L(b, 9, 8, &font_msr, C_TEXT, "\uE2EA");
 }
 static lv_obj_t *make_menu_header(lv_obj_t *scr, const char *subtitle, bool sub) {
   if (sub) make_back_btn(scr); else make_x_btn(scr);
-  LctrW(scr, 0, 8, 320, &font_b32, C_TEXT, "Main Menu");
+  LctrW(scr, 0, 8, 320, &font_title, C_TEXT, "Main Menu");
   return LctrW(scr, 0, 44, 320, &font_m20, C_TEXT, subtitle);
 }
 static void make_title_header(lv_obj_t *scr, const char *title) {
   make_x_btn(scr);
-  LctrW(scr, 0, 10, 320, &font_b32, C_TEXT, title);
+  LctrW(scr, 0, 10, 320, &font_title, C_TEXT, title);
 }
 
 /* ---- hub bottom bar = Main Menu screen switcher ----
@@ -683,25 +619,36 @@ static void make_title_header(lv_obj_t *scr, const char *title) {
  * ecobee-general-live.jpg / ecobee-fan-live.jpg): the bar is NOT
  * a toolbar, it switches between the four hub pages:
  *   slot 1: circle with the LIVE room temperature = System page
- *   slot 2: drawn 4-blade fan                        = Fan page
+ *   slot 2: mode_fan glyph (font_msr)                = Fan page
  *   slot 3: microphone                               = Voice page
- *   slot 4: drawn gear                               = General page
+ *   slot 4: settings glyph (font_msr)                = General page
  * The ACTIVE page's slot is FILLED LIGHT with a DARK glyph; the
  * other slots are outline/accent. Slot 1 is the temperature
  * circle on EVERY hub page ("--" with no sensor), never a home
  * icon. Every slot-1 label registers here so refresh_ui can keep
- * all of them current with one write loop. */
+ * all of them current with one write loop.
+ * Section contract (owner, 2026-12-07): EVERY screen that
+ * renders the bar passes the hub section it belongs to —
+ * 0 System, 1 Fan, 2 Voice, 3 General — sub-screens included,
+ * so the parent section shows the same filled-disc treatment
+ * as on the hub roots. Inactive slots all render in ONE muted
+ * tone (C_MUT); no inactive icon sits in the accent blue (the
+ * bar's mic and gear did — the mic's on/off state is a header
+ * concern only, on the bar it follows the same active/inactive
+ * rule as the other slots). */
 static lv_obj_t *bar_temp_lbls[24];
 static int bar_temp_count = 0;
 /* Running-state registries (F3, UI report 2026-12-07): one entry
  * per built bar, in the same order as bar_temp_lbls — slot 0's
- * temperature ring object, slot 1's fan line objects, and the
- * page index the bar was built active for. refresh_ui recolors
- * ring + label and the fan lines by actual demand; a bar whose
- * own page is active keeps its filled-disc build colors (the
- * page-active presentation wins on its own page). */
+ * temperature ring object, slot 1's fan label (Build 2: the
+ * mode_fan glyph replaced the drawn blades, so the registry
+ * holds the one label and the demand tint is its text color),
+ * and the page index the bar was built active for. refresh_ui
+ * recolors ring + label and the fan label by actual demand; a
+ * bar whose own page is active keeps its filled-disc build
+ * colors (the page-active presentation wins on its own page). */
 static lv_obj_t *bar_ring_objs[24];
-static lv_obj_t *bar_fan_objs[24][5];
+static lv_obj_t *bar_fan_lbls[24];
 static int bar_page_active[24];
 static int bar_reg_count = 0;
 
@@ -727,7 +674,7 @@ static void make_bottom_bar(lv_obj_t *scr, int active) {
     lv_obj_set_style_border_width(b, 0, 0);
     lv_obj_set_style_radius(b, 0, 0);
     bool on = (i == active);
-    lv_color_t ic = on ? lv_color_hex(ON_LIGHT) : C_CYAN;
+    lv_color_t ic = on ? lv_color_hex(ON_LIGHT) : C_MUT;
     if (on && i > 0) {
       /* active glyph sits on a light filled disc (the photo's
        * filled "72" circle, generalized to every hub page) */
@@ -751,7 +698,7 @@ static void make_bottom_bar(lv_obj_t *scr, int active) {
       lv_obj_set_style_bg_color(circ, lv_color_hex(SEL_LIGHT), 0);
       lv_obj_set_style_bg_opa(circ, on ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
       lv_obj_set_style_border_width(circ, 2, 0);
-      lv_obj_set_style_border_color(circ, on ? lv_color_hex(SEL_LIGHT) : C_CYAN, 0);
+      lv_obj_set_style_border_color(circ, on ? lv_color_hex(SEL_LIGHT) : C_MUT, 0);
       lv_obj_set_style_radius(circ, LV_RADIUS_CIRCLE, 0);
       lv_obj_set_style_pad_all(circ, 0, 0);
       lv_obj_set_scrollable(circ, false);
@@ -760,11 +707,19 @@ static void make_bottom_bar(lv_obj_t *scr, int active) {
       if (bar_temp_count < 24) bar_temp_lbls[bar_temp_count++] = tl;
       if (bi >= 0) bar_ring_objs[bi] = circ;
     } else if (i == 1) {
-      make_fan_icon(b, 40, 24, ic, bi >= 0 ? bar_fan_objs[bi] : nullptr);
+      /* mode_fan glyph (Build 2): the MSR ink (26x26) centers
+       * on the label box, so Lctr puts the ink center exactly
+       * on the slot center (40,24) — the same spot the drawn
+       * 24x24 fan occupied, inside the active disc. */
+      lv_obj_t *fl = Lctr(b, &font_msr, ic, "\uF168");
+      if (bi >= 0) bar_fan_lbls[bi] = fl;
     } else if (i == 2) {
       Lctr(b, &font_icon24, ic, "\uE31D");
     } else {
-      make_gear(b, 40, 24, 22, ic);
+      /* settings glyph (Build 2) in place of the drawn cog:
+       * ink 24x24 centered on the label, so Lctr centers it on
+       * the slot exactly like the fan. */
+      Lctr(b, &font_msr, ic, "\uE8B8");
     }
     lv_obj_add_event_cb(b, tab_cb, LV_EVENT_CLICKED, (void *)(intptr_t)targets[i]);
   }
@@ -808,11 +763,20 @@ static lv_obj_t *make_row(lv_obj_t *list, int h) {
   return r;
 }
 static lv_obj_t *row_chev(lv_obj_t *row) {
-  /* bold drawn chevron — the photo's chevrons are heavy strokes,
-   * the Montserrat symbol is a hairline at this size */
-  static const lv_point_precise_t cp[3] = {{2, 2}, {11, 11}, {2, 20}};
-  lv_obj_t *l = mk_line(row, cp, 3, 3, C_TEXT);
-  lv_obj_align(l, LV_ALIGN_RIGHT_MID, -16, 0);
+  /* chevron_right glyph (Build 2, font_msr) in place of the
+   * drawn polyline. MSR ink is 9x14 at label offset (9,6) with
+   * its center on the label center, so RIGHT_MID centers the
+   * ink vertically; the -6 x offset accounts for the label's
+   * 10 px right bearing (28 adv - 18 ink right edge) and lands
+   * the ink's right edge 16 px from the row edge, where the
+   * drawn chevron's tip sat. The glyph's ink is smaller than
+   * the old 3 px stroke chevron (12x21) — that is the set's
+   * own proportion at 28 px. */
+  lv_obj_t *l = lv_label_create(row);
+  lv_label_set_text(l, "\uE5CC");
+  lv_obj_set_style_text_font(l, &font_msr, 0);
+  lv_obj_set_style_text_color(l, C_TEXT, 0);
+  lv_obj_align(l, LV_ALIGN_RIGHT_MID, -6, 0);
   return l;
 }
 static lv_obj_t *row_chk(lv_obj_t *row, int xoff, bool hidden) {
@@ -996,6 +960,22 @@ static void reconcile_auto_pairs(void) {
   pair_gap_fix(S.vac_h, S.vac_c);
 }
 
+/* Touch-N-Go (owner rule, 2026-12-07): a Temperature-screen
+ * edit that actually MOVES the live pair drops the active
+ * profile to Manual (3). The live pair already holds the
+ * effective pair at that moment — apply_profile() copied the
+ * profile's values into it when the profile was activated,
+ * and Manual in apply_profile() only marks, never copies —
+ * so the edit applies on top with no temperature jump, the
+ * stored profile pairs stay untouched and the HVAC mode is
+ * not changed. A tap at the rail moves nothing and switches
+ * nothing. The vacation branches of the adjust actions and
+ * the profile editor edit their pairs deliberately and never
+ * call this. */
+static void manual_if_moved(int h0, int c0) {
+  if (S.heat_sp != h0 || S.cool_sp != c0) S.active_profile = 3;
+}
+
 static void step_cb(lv_event_t *e) {
   int a = (int)(intptr_t)lv_event_get_user_data(e);
   switch (a) {
@@ -1006,36 +986,38 @@ static void step_cb(lv_event_t *e) {
         if (S.ui_mode == 2) { if (S.vac_c > 50) S.vac_c -= 1; }
         else { if (S.vac_h > 50) S.vac_h -= 1; }
       } else {
+        int h0 = S.heat_sp, c0 = S.cool_sp;
         if (S.ui_mode == 2) { if (S.cool_sp > 50) S.cool_sp -= 1; }
         else { if (S.heat_sp > 50) S.heat_sp -= 1; }
-        S.active_profile = 3;
+        manual_if_moved(h0, c0);
       } break;
     case A_ADJ_P:
       if (S.vac_on) {
         if (S.ui_mode == 2) { if (S.vac_c < 99) S.vac_c += 1; }
         else { if (S.vac_h < 85) S.vac_h += 1; }
       } else {
+        int h0 = S.heat_sp, c0 = S.cool_sp;
         if (S.ui_mode == 2) { if (S.cool_sp < 99) S.cool_sp += 1; }
         else { if (S.heat_sp < 85) S.heat_sp += 1; }
-        S.active_profile = 3;
+        manual_if_moved(h0, c0);
       } break;
     /* adjust, dual heat */
     case A_ADJH_M:
       if (S.vac_on) { if (S.vac_h > 50) S.vac_h -= 1; if (S.vac_c < S.vac_h + 3) S.vac_c = S.vac_h + 3; }
-      else { if (S.heat_sp > 50) S.heat_sp -= 1; if (S.cool_sp < S.heat_sp + 3) S.cool_sp = S.heat_sp + 3; S.active_profile = 3; }
+      else { int h0 = S.heat_sp, c0 = S.cool_sp; if (S.heat_sp > 50) S.heat_sp -= 1; if (S.cool_sp < S.heat_sp + 3) S.cool_sp = S.heat_sp + 3; manual_if_moved(h0, c0); }
       break;
     case A_ADJH_P:
       if (S.vac_on) { if (S.vac_h < 85 && S.vac_h < S.vac_c - 3) S.vac_h += 1; }
-      else { if (S.heat_sp < 85 && S.heat_sp < S.cool_sp - 3) S.heat_sp += 1; S.active_profile = 3; }
+      else { int h0 = S.heat_sp, c0 = S.cool_sp; if (S.heat_sp < 85 && S.heat_sp < S.cool_sp - 3) S.heat_sp += 1; manual_if_moved(h0, c0); }
       break;
     /* adjust, dual cool */
     case A_ADJC_M:
       if (S.vac_on) { if (S.vac_c > S.vac_h + 3) S.vac_c -= 1; }
-      else { if (S.cool_sp > S.heat_sp + 3) S.cool_sp -= 1; S.active_profile = 3; }
+      else { int h0 = S.heat_sp, c0 = S.cool_sp; if (S.cool_sp > S.heat_sp + 3) S.cool_sp -= 1; manual_if_moved(h0, c0); }
       break;
     case A_ADJC_P:
       if (S.vac_on) { if (S.vac_c < 99) S.vac_c += 1; }
-      else { if (S.cool_sp < 99) S.cool_sp += 1; S.active_profile = 3; }
+      else { int h0 = S.heat_sp, c0 = S.cool_sp; if (S.cool_sp < 99) S.cool_sp += 1; manual_if_moved(h0, c0); }
       break;
     /* profile editor */
     case A_PEH_M: {
@@ -1244,8 +1226,8 @@ static void build_main(void) {
    * 13 around the end centers (14,14) and (60,14)), so the
    * outline stays continuous with the single-color modes;
    * refresh shows them only in Auto and drops the native
-   * border to width 0 meanwhile. Points are generated once,
-   * the make_gear idiom. */
+   * border to width 0 meanwhile. Points are generated once
+   * into static buffers (lv_line keeps the pointer). */
   {
     static lv_point_precise_t pts_l[15], pts_r[15];
     static bool init = false;
@@ -1276,24 +1258,32 @@ static void build_main(void) {
 
   /* slot 3: microphone -> Voice screen, on the same 64x46
    * ghost hit area as the weather and hamburger slots. While
-   * g_mic_connected is false the glyph is muted and crossed
-   * out with a drawn slash (the Material mic-off look, drawn
-   * because the font subsets carry no mic-off glyph).
-   * Sizing (owner defect 2026-12-07: too big, off-center):
-   * the glyph comes from font_icon24, whose mic ink is
-   * 14x19 — the weather icon's cloud body is ~21 px of thin
-   * outline and the burger 19x15, while the 30 px font's
-   * solid 18x25 mic ink read oversized next to them. With
-   * Lctr the 24 px advance box centers in the slot and the
-   * ink lands on the slot center (32,23) like its neighbors;
-   * the slash is sized to that ink box (25..39 x 14..33)
-   * and crosses its center. */
+   * g_mic_connected is false the glyph is muted.
+   * Build 2: the drawn slash composition is retired — the
+   * Material Symbols Rounded set (font_msr) carries a real
+   * mic_off glyph (E02B), and the connected state shows the
+   * plain mic glyph (E31D) from the same set. Placement is
+   * by the glyphs' own ink, decoded from font_msr (line
+   * height 26, base line -1; LVGL puts the ink at label +
+   * (ofs_x, line_height - base_line - ofs_y - box_h)):
+   * mic_off: ofs (2,2), ink 23x24 -> ink box (2..25, 1..25)
+   * in the label, bbox center (13.5, 13.0), alpha centroid
+   * (13.0, 12.3). mic: ofs (5,3), ink 18x23 -> bbox
+   * center (14.0, 12.5) in the label; label at (18,11) puts
+   * it at (32, 23.5), centroid (31.5, 23.0). MSR glyphs are
+   * drawn optically centered in their em box, so unlike the
+   * old font_icon24 mic + hand slash, no mass-vs-bbox split
+   * remains to compensate.
+   * Host-frame check (2026-12-07): at label y=10 the rendered
+   * mic_off ink still rode 1 px above the header's optical
+   * line (weather and hamburger both read at y=31 in the
+   * frame, mic_off at y=30), so the mic_off label sits at
+   * y=11 — the frame, not the descriptor, is the authority. */
   lv_obj_t *mic = ghost_btn(scr, 168, 8, 64, 46);
-  Lctr(mic, &font_icon24, g_mic_connected ? C_TEXT : C_MUT, "\uE31D");
-  if (!g_mic_connected) {
-    static const lv_point_precise_t slash_pts[2] = {{0, 0}, {16, 21}};
-    lv_obj_t *slash = mk_line(mic, slash_pts, 2, 3, C_MUT);
-    lv_obj_set_pos(slash, 24, 13);
+  if (g_mic_connected) {
+    L(mic, 18, 11, &font_msr, C_TEXT, "\uE31D");
+  } else {
+    L(mic, 19, 11, &font_msr, C_MUT, "\uE02B");
   }
   lv_obj_add_event_cb(mic, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_VOICE);
 
@@ -1322,7 +1312,13 @@ static void build_main(void) {
   sp_pill = mk_btn(scr);
   lv_obj_set_size(sp_pill, 128, 42); lv_obj_set_pos(sp_pill, 96, 352);
   style_pill(sp_pill, 0xF58220);
-  sp_icon = L(sp_pill, 16, 6, &font_icon, C_HEAT, "\uE80E");
+  /* Build 2: mode glyphs from font_msr (fire EF55 / ac_unit
+   * EB3B) in place of the old file's E80E/E3AC. The label
+   * sits at (17,7) so the new ink centers land where the old
+   * ones did: fire ink center (31,21), ac_unit (31,20) — the
+   * old pair sat at (31,20)/(31,21); each is within 1 px of
+   * its predecessor and of the pill's middle (21). */
+  sp_icon = L(sp_pill, 17, 7, &font_msr, C_HEAT, "\uEF55");
   sp_val = Lctr(sp_pill, &font_m24, C_HEAT, "70");
   lv_obj_add_event_cb(sp_pill, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_ADJUST);
 
@@ -1372,11 +1368,16 @@ static void build_adjust(void) {
   style_screen_grad(scr);
   make_title_header(scr, "Temperature");
 
-  /* single-value block */
+  /* single-value block. Stepper group narrowed (owner,
+   * 2026-12-07: the buttons sat at the screen edges with the
+   * value floating in a wide empty middle): on every stepper
+   * row of THIS screen the button centers are x=85 and x=235
+   * (150 px span, group centered on the screen axis) — the
+   * other screens' stepper rows keep their own geometry. */
   adj_single = lv_obj_create(scr);
   lv_obj_set_size(adj_single, 320, 210); lv_obj_set_pos(adj_single, 0, 90);
   style_plain_obj(adj_single);
-  stepper_btns_col(adj_single, 26, 62, 54, &font_32, A_ADJ_M, A_ADJ_P, 214, 0xF58220,
+  stepper_btns_col(adj_single, 58, 62, 54, &font_32, A_ADJ_M, A_ADJ_P, 150, 0xF58220,
                    &adj_m_btn, &adj_p_btn);
   /* the value is centered on the SCREEN axis x=160 (owner defect
    * 2026-12-04: "70" sat off-center): full-width label, optically
@@ -1385,21 +1386,31 @@ static void build_adjust(void) {
                   &font_120, C_TEXT, "70");
   na_val.label = adj_val;
 
-  /* dual-value block (Auto) */
+  /* dual-value block (Auto). Same narrowed stepper span as
+   * the single block (centers 85 / 235). The Cool group sits
+   * 24 px lower than the original layout (owner, 2026-12-07:
+   * the two setpoints must read as two distinct blocks):
+   * Heat stepper bottom -> Cool label top gap 30 -> 54 px,
+   * group pitch (stepper tops, label tops) 114 -> 138 px.
+   * The block is 254 tall so the dropped Cool row (bottom
+   * 236) stays inside it, and refresh moves adj_note down
+   * with the dual view (see the ADJUST refresh section). */
   adj_dual = lv_obj_create(scr);
-  lv_obj_set_size(adj_dual, 320, 230); lv_obj_set_pos(adj_dual, 0, 80);
+  lv_obj_set_size(adj_dual, 320, 254); lv_obj_set_pos(adj_dual, 0, 80);
   style_plain_obj(adj_dual);
   lv_obj_set_hidden(adj_dual, true);
-  L(adj_dual, 20, 8, &font_icon, C_HEAT, "\uE80E");
-  L(adj_dual, 56, 14, &font_b24, C_HEAT, "Heat");
-  stepper_btns_col(adj_dual, 20, 52, 46, &font_24, A_ADJH_M, A_ADJH_P, 234, 0xF58220, nullptr, nullptr);
+  /* Build 2: font_msr glyphs; positions keep the old ink
+   * centers — fire (35,22), ac_unit (35,161) in block coords */
+  L(adj_dual, 21, 8, &font_msr, C_HEAT, "\uEF55");
+  L(adj_dual, 56, 14, &font_body, C_HEAT, "Heat");
+  stepper_btns_col(adj_dual, 62, 52, 46, &font_24, A_ADJH_M, A_ADJH_P, 150, 0xF58220, nullptr, nullptr);
   adj_h_val = LctrW(adj_dual, 0, 75 - lv_font_get_line_height(&font_44) / 2, 320,
                     &font_44, C_TEXT, "70");
   na_h.label = adj_h_val;
-  L(adj_dual, 20, 122, &font_icon, C_COOL, "\uE3AC");
-  L(adj_dual, 56, 128, &font_b24, C_COOL, "Cool");
-  stepper_btns_col(adj_dual, 20, 166, 46, &font_24, A_ADJC_M, A_ADJC_P, 234, 0x1668DC, nullptr, nullptr);
-  adj_c_val = LctrW(adj_dual, 0, 189 - lv_font_get_line_height(&font_44) / 2, 320,
+  L(adj_dual, 21, 148, &font_msr, C_COOL, "\uEB3B");
+  L(adj_dual, 56, 152, &font_body, C_COOL, "Cool");
+  stepper_btns_col(adj_dual, 62, 190, 46, &font_24, A_ADJC_M, A_ADJC_P, 150, 0x1668DC, nullptr, nullptr);
+  adj_c_val = LctrW(adj_dual, 0, 213 - lv_font_get_line_height(&font_44) / 2, 320,
                     &font_44, C_TEXT, "76");
   na_c.label = adj_c_val;
 
@@ -1429,17 +1440,17 @@ static void build_adjust(void) {
  * eco+ function, its slot is closed by Comfort Settings. */
 static lv_obj_t *menu_row2(lv_obj_t *list, const char *name, lv_obj_t **sub, int target) {
   lv_obj_t *r = make_row(list, 66);
-  name_cap(L(r, 16, 8, &font_b24, C_TEXT, name), 250);
-  *sub = L(r, 16, 35, &font_m20, C_CYAN, "");
+  name_cap(L(r, 16, 8, &font_body, C_TEXT, name), 250);
+  *sub = L(r, 16, 35, &font_value, C_CYAN, "");
   lv_obj_set_width(*sub, 250);
-  lv_label_set_long_mode(*sub, LV_LABEL_LONG_DOT);
+  one_line(*sub, &font_value);
   row_chev(r);
   lv_obj_add_event_cb(r, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)target);
   return r;
 }
 static lv_obj_t *menu_row1(lv_obj_t *list, const char *name, int target) {
   lv_obj_t *r = make_row(list, 58);
-  name_cap(Llm(r, 16, &font_b24, C_TEXT, name), 250);
+  name_cap(Llm(r, 16, &font_body, C_TEXT, name), 250);
   row_chev(r);
   lv_obj_add_event_cb(r, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)target);
   return r;
@@ -1500,7 +1511,7 @@ static lv_obj_t *sys_pill(lv_obj_t *scr, int y, lv_obj_t **val, const char *init
   style_pill(p, 0x1668DC);
   *val = Llm(p, 16, &font_m24, C_TEXT, init);
   lv_obj_set_width(*val, 140);
-  lv_label_set_long_mode(*val, LV_LABEL_LONG_DOT);
+  one_line(*val, &font_m24);
   static const lv_point_precise_t cdn[3] = {{2, 2}, {10, 9}, {18, 2}};
   lv_obj_t *ch = mk_line(p, cdn, 3, 3, C_TEXT);
   lv_obj_align(ch, LV_ALIGN_RIGHT_MID, -14, 0);
@@ -1659,7 +1670,7 @@ static void build_schedule(void) {
   lv_obj_set_size(trow, 320, 54); lv_obj_set_pos(trow, 0, 372);
   style_rowbtn(trow, DIVIDER);
   lv_obj_set_scrollable(trow, false);
-  name_cap(Llm(trow, 16, &font_b24, C_TEXT, "Time profiles on"), 216);
+  name_cap(Llm(trow, 16, &font_body, C_TEXT, "Time profiles on"), 216);
   make_toggle(trow, 240, 11, &tog_profiles, TG_PROFILES, "Off");
   lv_obj_t *note = Lwrap(scr, 16, 434, 288,
       "At a period boundary the period pair becomes the live pair.");
@@ -1681,7 +1692,7 @@ static void build_profedit(void) {
   LctrW(scr, 0, 196, 320, &font_b24, C_CYAN, "Cool");
   stepper_btns_col(scr, 58, 228, 46, &font_32, A_PEC_M, A_PEC_P, 158, 0x1668DC, nullptr, nullptr);
   pe_c_val = step_val(scr, 112, 236, 96, &font_32, "74°");
-  make_bottom_bar(scr, -1);
+  make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
 }
 
 /* ================= COMFORT PROFILES ================= */
@@ -1720,17 +1731,17 @@ static void build_comfort(void) {
     lv_obj_set_style_pad_all(card, 0, 0);
     lv_obj_set_scrollable(card, false);
     lv_obj_set_clickable(card, true);
-    lv_obj_t *cnm = L(card, 14, 12, &font_b24, C_TEXT, cs[i].name);
-    *cs[i].val = Lrm(card, -14, &font_24, C_TEXT, cs[i].init);
+    lv_obj_t *cnm = L(card, 14, 12, &font_body, C_TEXT, cs[i].name);
+    *cs[i].val = Lrm(card, -14, &font_value, C_TEXT, cs[i].init);
     lv_obj_align(*cs[i].val, LV_ALIGN_TOP_RIGHT, -14, 12);
-    row_pair_fit(cnm, *cs[i].val, 288, 14, 14, &font_24, "99° / 99°");
+    row_pair_fit(cnm, *cs[i].val, 288, 14, 14, &font_value, "99° / 99°");
     L(card, 14, 46, &font_18, C_MUT, "heat / cool");
     com_cards[i] = card;
     lv_obj_add_event_cb(card, comfort_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
   }
   com_active = LctrW(scr, 0, 376, 320, &font_m20, C_TEXT, "Now: Home");
   LctrW(scr, 0, 402, 320, &font_18, C_DIM, "Tap a card to activate the profile");
-  make_bottom_bar(scr, -1);
+  make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
 }
 
 /* ================= SENSORS ================= */
@@ -1753,16 +1764,16 @@ static void build_sensors(void) {
   };
   for (int i = 0; i < 4; i++) {
     lv_obj_t *r = make_row(list, 56);
-    lv_obj_t *nm = Llm(r, 16, &font_b24, C_TEXT, rs[i].name);
-    lv_obj_t *v = Lrm(r, -44, &font_m20, C_MUT, rs[i].init);
-    row_pair_fit(nm, v, 320, 16, 44, &font_m20, "no signal");
+    lv_obj_t *nm = Llm(r, 16, &font_body, C_TEXT, rs[i].name);
+    lv_obj_t *v = Lrm(r, -44, &font_value, C_MUT, rs[i].init);
+    row_pair_fit(nm, v, 320, 16, 44, &font_value, "no signal");
     if (rs[i].val) *rs[i].val = v;
     sen_chks[i] = row_chk(r, -12, i != 3);
     lv_obj_add_event_cb(r, sensor_row_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
   }
   Lfootnote(list,
       "No room BLE sensors in this build — the main screen shows the wall (panel SHT40), whatever is picked.");
-  make_bottom_bar(scr, -1);
+  make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
 }
 
 /* ================= VACATION ================= */
@@ -1774,7 +1785,7 @@ static void build_vacation(void) {
   lv_obj_t *list = make_list(scr);
 
   lv_obj_t *trow = make_line_row(list, 54);
-  name_cap(Llm(trow, 16, &font_b24, C_TEXT, "Vacation mode"), 216);
+  name_cap(Llm(trow, 16, &font_body, C_TEXT, "Vacation mode"), 216);
   make_toggle(trow, 240, 11, &tog_vac, TG_VAC, "Off");
 
   struct V { const char *name; lv_obj_t **val; const char *init; int am, ap; };
@@ -1785,13 +1796,13 @@ static void build_vacation(void) {
   };
   for (int i = 0; i < 3; i++) {
     lv_obj_t *r = make_line_row(list, 54);
-    name_cap(Llm(r, 16, &font_b24, C_TEXT, vs[i].name), 160);
+    name_cap(Llm(r, 16, &font_body, C_TEXT, vs[i].name), 160);
     stepper_btns(r, 184, 7, 40, &font_24, vs[i].am, vs[i].ap, 88);
     *vs[i].val = step_val(r, 224, 13, 48, &font_24, vs[i].init);
   }
   Lfootnote(list,
       "While vacation is on, the vacation pair rules the main screen. Turn it off with the same switch.");
-  make_bottom_bar(scr, -1);
+  make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
 }
 
 /* ================= REMINDERS ================= */
@@ -1808,9 +1819,9 @@ static void build_reminders(void) {
   lv_obj_t *list = make_list(scr);
 
   lv_obj_t *frow = make_line_row(list, 50);
-  lv_obj_t *fnm = Llm(frow, 16, &font_b24, C_TEXT, "Furnace filter");
-  lbl_filter_val = Lrm(frow, -16, &font_m20, C_MUT, "0 of 1000 h");
-  row_pair_fit(fnm, lbl_filter_val, 320, 16, 16, &font_m20, "1000 of 1000 h");
+  lv_obj_t *fnm = Llm(frow, 16, &font_body, C_TEXT, "Furnace filter");
+  lbl_filter_val = Lrm(frow, -16, &font_value, C_MUT, "0 of 1000 h");
+  row_pair_fit(fnm, lbl_filter_val, 320, 16, 16, &font_value, "1000 of 1000 h");
 
   lv_obj_t *brow = lv_obj_create(list);
   lv_obj_set_width(brow, lv_pct(100)); lv_obj_set_height(brow, 28); lv_obj_set_flex_grow(brow, 0);
@@ -1840,7 +1851,7 @@ static void build_reminders(void) {
   };
   for (int i = 0; i < 4; i++) {
     lv_obj_t *r = make_line_row(list, 50);
-    name_cap(Llm(r, 16, &font_m20, C_TEXT, rs[i].name), 168);
+    name_cap(Llm(r, 16, &font_body, C_TEXT, rs[i].name), 168);
     lv_obj_t *mn = mk_btn(r);
     lv_obj_set_size(mn, 34, 34); lv_obj_set_pos(mn, 192, 8);
     lv_obj_set_ext_click_area(mn, 8);
@@ -1855,7 +1866,7 @@ static void build_reminders(void) {
     Lctr(pl, &font_24, C_TEXT, "+");
     lv_obj_add_event_cb(pl, step_cb, LV_EVENT_CLICKED, (void *)(intptr_t)rs[i].ap);
   }
-  make_bottom_bar(scr, -1);
+  make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
 }
 
 /* ================= WEATHER (stub, as the YAML) ================= */
@@ -1870,7 +1881,7 @@ static void build_weather(void) {
       "This build has no Home Assistant link, so there is no weather source. The screen comes alive if you let the panel receive data.");
   lv_obj_set_style_text_align(n, LV_TEXT_ALIGN_CENTER, 0);
   lv_label_set_long_mode(n, LV_LABEL_LONG_WRAP);
-  make_bottom_bar(scr, -1);
+  make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
 }
 
 /* ================= BRIGHTNESS ================= */
@@ -1885,7 +1896,7 @@ static void build_brightness(void) {
    * percent number, like the other stepper values; the Settings
    * list keeps the "%" form. */
   lv_obj_t *brow = make_line_row(list, 54);
-  name_cap(Llm(brow, 16, &font_b24, C_TEXT, "Level"), 160);
+  name_cap(Llm(brow, 16, &font_body, C_TEXT, "Level"), 160);
   stepper_btns(brow, 184, 7, 40, &font_24, A_BR_M, A_BR_P, 88);
   lbl_bright_val = step_val(brow, 224, 13, 48, &font_24, "85");
   lv_obj_t *lrow = lv_obj_create(list);
@@ -1893,11 +1904,11 @@ static void build_brightness(void) {
   style_plain_obj(lrow);
   lbl_lux_val = L(lrow, 30, 4, &font_20, C_MUT, "Light sensor not connected");
   lv_obj_t *trow = make_line_row(list, 54);
-  name_cap(Llm(trow, 16, &font_b24, C_TEXT, "Auto from light sensor"), 216);
+  name_cap(Llm(trow, 16, &font_body, C_TEXT, "Auto from light sensor"), 216);
   make_toggle(trow, 240, 11, &tog_bauto, TG_BAUTO, "On");
   Lfootnote(list,
       "A manual level set here turns auto off. Auto uses the TSL2591 light sensor when it is connected.");
-  make_bottom_bar(scr, -1);
+  make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
 }
 
 /* ================= VOLUME ================= */
@@ -1911,12 +1922,12 @@ static void build_volume(void) {
    * 2026-12-07: no sliders anywhere); bare percent number as
    * the value, like the other stepper values. */
   lv_obj_t *vrow = make_line_row(list, 54);
-  name_cap(Llm(vrow, 16, &font_b24, C_TEXT, "Level"), 160);
+  name_cap(Llm(vrow, 16, &font_body, C_TEXT, "Level"), 160);
   stepper_btns(vrow, 184, 7, 40, &font_24, A_VO_M, A_VO_P, 88);
   lbl_vol_val = step_val(vrow, 224, 13, 48, &font_24, "70");
   Lfootnote(list,
       "Speaker and amplifier are not connected yet — this is the volume of the future doorbell. The value is saved.");
-  make_bottom_bar(scr, -1);
+  make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
 }
 
 /* ================= WI-FI ================= */
@@ -1937,13 +1948,13 @@ static void build_wifi(void) {
   static const char *worst[5] = {"Not used", "—", "—", "—", "no link (by design)"};
   for (int i = 0; i < 5; i++) {
     lv_obj_t *r = make_line_row(list, 48);
-    lv_obj_t *nm = Llm(r, 16, &font_b24, C_TEXT, rs[i].name);
-    lv_obj_t *v = Lrm(r, -16, &font_m20, C_MUT, rs[i].init);
-    row_pair_fit(nm, v, 320, 16, 16, &font_m20, worst[i]);
+    lv_obj_t *nm = Llm(r, 16, &font_body, C_TEXT, rs[i].name);
+    lv_obj_t *v = Lrm(r, -16, &font_value, C_MUT, rs[i].init);
+    row_pair_fit(nm, v, 320, 16, 16, &font_value, worst[i]);
     if (rs[i].val) *rs[i].val = v;
   }
   Lfootnote(list, "No radio in this build — flashing is by USB cable.");
-  make_bottom_bar(scr, -1);
+  make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
 }
 
 /* ================= SETTINGS ================= */
@@ -1961,45 +1972,45 @@ static void build_settings(void) {
    * moved Brightness / Volume / Wi-Fi / Statistics / Voice /
    * Doorbell / About out of the General list's Panel section). */
   lv_obj_t *rb = make_row(list, 54);
-  lv_obj_t *rbn = Llm(rb, 16, &font_b24, C_TEXT, "Brightness");
-  set_val_bright = Lrm(rb, -40, &font_m20, C_MUT, "Auto");
-  row_pair_fit(rbn, set_val_bright, 320, 16, 40, &font_m20, "100%");
+  lv_obj_t *rbn = Llm(rb, 16, &font_body, C_TEXT, "Brightness");
+  set_val_bright = Lrm(rb, -40, &font_value, C_MUT, "Auto");
+  row_pair_fit(rbn, set_val_bright, 320, 16, 40, &font_value, "100%");
   row_chev(rb);
   lv_obj_add_event_cb(rb, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_BRIGHTNESS);
 
   lv_obj_t *tn = make_line_row(list, 54);
-  name_cap(Llm(tn, 16, &font_b24, C_TEXT, "Night mode"), 216);
+  name_cap(Llm(tn, 16, &font_body, C_TEXT, "Night mode"), 216);
   make_toggle(tn, 240, 11, &tog_night, TG_NIGHT, "On");
 
   lv_obj_t *ts = make_line_row(list, 54);
-  name_cap(Llm(ts, 16, &font_b24, C_TEXT, "Touch sounds"), 216);
+  name_cap(Llm(ts, 16, &font_body, C_TEXT, "Touch sounds"), 216);
   make_toggle(ts, 240, 11, &tog_snd, TG_SND, "Off");
 
   lv_obj_t *rv = make_row(list, 54);
-  lv_obj_t *rvn = Llm(rv, 16, &font_b24, C_TEXT, "Doorbell volume");
-  set_val_vol = Lrm(rv, -40, &font_m20, C_MUT, "70%");
-  row_pair_fit(rvn, set_val_vol, 320, 16, 40, &font_m20, "100%");
+  lv_obj_t *rvn = Llm(rv, 16, &font_body, C_TEXT, "Doorbell volume");
+  set_val_vol = Lrm(rv, -40, &font_value, C_MUT, "70%");
+  row_pair_fit(rvn, set_val_vol, 320, 16, 40, &font_value, "100%");
   row_chev(rv);
   lv_obj_add_event_cb(rv, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_VOLUME);
 
   lv_obj_t *tp2 = make_line_row(list, 54);
-  name_cap(Llm(tp2, 16, &font_b24, C_TEXT, "PIN lock"), 216);
+  name_cap(Llm(tp2, 16, &font_body, C_TEXT, "PIN lock"), 216);
   make_toggle(tp2, 240, 11, &tog_pin, TG_PIN, "Off");
 
   lv_obj_t *rp = make_row(list, 54);
-  Llm(rp, 16, &font_b24, C_TEXT, "Change PIN");
+  Llm(rp, 16, &font_body, C_TEXT, "Change PIN");
   row_chev(rp);
   lv_obj_add_event_cb(rp, pin_change_cb, LV_EVENT_CLICKED, nullptr);
 
   lv_obj_t *un = make_line_row(list, 54);
-  lv_obj_t *unn = Llm(un, 16, &font_b24, C_TEXT, "Units");
-  lv_obj_t *unv = Lrm(un, -16, &font_m20, C_MUT, "°F");
-  row_pair_fit(unn, unv, 320, 16, 16, &font_m20, "°F");
+  lv_obj_t *unn = Llm(un, 16, &font_body, C_TEXT, "Units");
+  lv_obj_t *unv = Lrm(un, -16, &font_value, C_MUT, "°F");
+  row_pair_fit(unn, unv, 320, 16, 16, &font_value, "°F");
 
   lv_obj_t *rw = make_row(list, 54);
-  lv_obj_t *rwn = Llm(rw, 16, &font_b24, C_TEXT, "Wi-Fi");
-  menu_val_wifi = Lrm(rw, -40, &font_m20, C_MUT, "—");
-  row_pair_fit(rwn, menu_val_wifi, 320, 16, 40, &font_m20, "—");
+  lv_obj_t *rwn = Llm(rw, 16, &font_body, C_TEXT, "Wi-Fi");
+  menu_val_wifi = Lrm(rw, -40, &font_value, C_MUT, "—");
+  row_pair_fit(rwn, menu_val_wifi, 320, 16, 40, &font_value, "—");
   row_chev(rw);
   lv_obj_add_event_cb(rw, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_WIFI);
 
@@ -2042,12 +2053,12 @@ static void build_about(void) {
     lv_obj_set_width(r, lv_pct(100)); lv_obj_set_height(r, 50); lv_obj_set_flex_grow(r, 0);
     style_rowbtn(r, DIVIDER);
     lv_obj_set_scrollable(r, false);
-    lv_obj_t *nm = Llm(r, 16, &font_b24, C_TEXT, rs[i].name);
-    lv_obj_t *v = Lrm(r, -16, &font_m20, C_MUT, rs[i].init);
-    row_pair_fit(nm, v, 320, 16, 16, &font_m20, worst[i]);
+    lv_obj_t *nm = Llm(r, 16, &font_body, C_TEXT, rs[i].name);
+    lv_obj_t *v = Lrm(r, -16, &font_value, C_MUT, rs[i].init);
+    row_pair_fit(nm, v, 320, 16, 16, &font_value, worst[i]);
     if (rs[i].val) *rs[i].val = v;
   }
-  make_bottom_bar(scr, -1);
+  make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
 }
 
 /* ================= STATS ================= */
@@ -2067,13 +2078,13 @@ static void build_stats(void) {
   static const char *worst[4] = {"99999 min", "99999 min", "99999 min", "99999"};
   for (int i = 0; i < 4; i++) {
     lv_obj_t *r = make_line_row(list, 50);
-    lv_obj_t *nm = Llm(r, 16, &font_b24, C_TEXT, rs[i].name);
-    *rs[i].val = Lrm(r, -16, &font_m20, C_MUT, rs[i].init);
-    row_pair_fit(nm, *rs[i].val, 320, 16, 16, &font_m20, worst[i]);
+    lv_obj_t *nm = Llm(r, 16, &font_body, C_TEXT, rs[i].name);
+    *rs[i].val = Lrm(r, -16, &font_value, C_MUT, rs[i].init);
+    row_pair_fit(nm, *rs[i].val, 320, 16, 16, &font_value, worst[i]);
   }
   Lfootnote(list,
       "Bench counters: a call is counted from room temperature against the setpoints. Full statistics — stages, CFM, run hours — arrive when the panel joins the bus.");
-  make_bottom_bar(scr, -1);
+  make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
 }
 
 /* ================= PIN =================
@@ -2193,7 +2204,7 @@ static void build_pin(void) {
    * running under Cancel (owner defect 2026-12-07: "Repeat new
    * PIN" collided with it — "PINancel"; same fixed-zone rule as
    * the name/value rows). Widest title is "Repeat new PIN". */
-  pin_title = LctrW(scr, 0, 16, 216, &font_b32, C_TEXT, "Enter PIN");
+  pin_title = LctrW(scr, 0, 16, 216, &font_title, C_TEXT, "Enter PIN");
   lv_label_set_long_mode(pin_title, LV_LABEL_LONG_DOT);
   lv_obj_t *cancel = mk_btn(scr);
   lv_obj_set_size(cancel, 84, 40); lv_obj_set_pos(cancel, 228, 12);
@@ -2455,10 +2466,8 @@ void refresh_ui(bool force) {
         lv_obj_set_style_border_color(bar_ring_objs[i], run_col, 0);
         lv_obj_set_style_text_color(bar_temp_lbls[i], run_col, 0);
       }
-      if (bar_page_active[i] != 1) {
-        for (int k = 0; k < 5; k++) {
-          if (bar_fan_objs[i][k]) lv_obj_set_style_line_color(bar_fan_objs[i][k], fan_col, 0);
-        }
+      if (bar_page_active[i] != 1 && bar_fan_lbls[i]) {
+        lv_obj_set_style_text_color(bar_fan_lbls[i], fan_col, 0);
       }
     }
   }
@@ -2499,13 +2508,13 @@ void refresh_ui(bool force) {
         lv_obj_set_style_text_color(sp_val, acc, LV_PART_MAIN);
         if (m == 1) {
           lv_obj_set_style_text_color(sp_icon, C_HEAT, LV_PART_MAIN);
-          lv_label_set_text(sp_icon, "\uE80E");
+          lv_label_set_text(sp_icon, "\uEF55");
           lv_obj_set_hidden(sp_icon, false);
           lv_obj_align(sp_val, LV_ALIGN_CENTER, 12, 0);
           snprintf(buf, sizeof(buf), "%d", eh);
         } else if (m == 2) {
           lv_obj_set_style_text_color(sp_icon, C_COOL, LV_PART_MAIN);
-          lv_label_set_text(sp_icon, "\uE3AC");
+          lv_label_set_text(sp_icon, "\uEB3B");
           lv_obj_set_hidden(sp_icon, false);
           lv_obj_align(sp_val, LV_ALIGN_CENTER, 12, 0);
           snprintf(buf, sizeof(buf), "%d", ec);
@@ -2545,6 +2554,10 @@ void refresh_ui(bool force) {
       lv_obj_set_style_border_color(adj_p_btn, acc, LV_PART_MAIN);
     }
     lv_label_set_text(adj_note, S.vac_on ? "Vacation setpoint" : "Hold until I change it manually");
+    /* the note stays attached under the visible block: the
+     * dual block reaches 24 px lower than the single one
+     * (widened Heat/Cool gap), so the note follows it down */
+    lv_obj_set_y(adj_note, (m == 3) ? 348 : 322);
   }
   if (act == g_scr[SCR_SYSTEM]) {
     /* ---------- SYSTEM (ecobee frame) ---------- */

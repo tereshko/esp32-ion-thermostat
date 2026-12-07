@@ -38,6 +38,21 @@
  * the same completion contract the sync path always gave LVGL.
  * See the long comment at g_lcd_done_sem.
  *
+ * Build 2 experiment (2026-12-07, PANEL_FLUSH_ASYNC below): an
+ * async double-buffered flush that overlaps rendering with the
+ * wire — disp_flush_async() queues the band and returns, and
+ * LVGL's flush_wait_cb (disp_flush_wait) blocks on the same
+ * completion semaphore when LVGL needs the busy buffer back.
+ * This is NOT the banned ISR-flush_ready design: flush_ready is
+ * never called by the async path at all — LVGL clears its own
+ * flushing flag after the wait callback returns (lv_refr.c,
+ * wait_for_flushing), and draw_buf_flush waits BEFORE every
+ * flush, so at most one transfer is ever in flight and a draw
+ * buffer is never rendered into while its DMA is outstanding.
+ * The serialized flush remains the PANEL_FLUSH_ASYNC 0 path,
+ * byte-for-byte; flip the define and rebuild if the bench
+ * shows any tearing.
+ *
  * The fallback flush swaps the RGB565 bytes IN PLACE with
  * lv_draw_sw_rgb565_swap, then pushes the buffer with the
  * SYNCHRONOUS tft.pushImage() between startWrite()/endWrite()
@@ -74,6 +89,17 @@
  * 0 and rebuild — no other change is needed. */
 #ifndef PANEL_FLUSH_ESP_LCD_DMA
 #define PANEL_FLUSH_ESP_LCD_DMA 1
+#endif
+
+/* Async flush experiment (Build 2, 2026-12-07); only meaningful
+ * with PANEL_FLUSH_ESP_LCD_DMA 1. 1: two 20-line draw buffers,
+ * disp_flush_async queues each band and returns without waiting
+ * (rendering of the next band overlaps the DMA), and
+ * disp_flush_wait blocks on the completion semaphore when LVGL
+ * reclaims the busy buffer. 0: the serialized flush, unchanged.
+ * See the file header for why this is not the banned design. */
+#ifndef PANEL_FLUSH_ASYNC
+#define PANEL_FLUSH_ASYNC 1
 #endif
 
 /* SPI clock of the esp_lcd path, in one place on purpose.
@@ -203,7 +229,16 @@ static uint32_t g_perf_win_frames = 0;
 /* ================= LVGL glue (bench-proven flush, see header) ================= */
 static const uint32_t SCR_W = 320;
 static const uint32_t SCR_H = 480;
-static const uint32_t BUF_LINES = 40;
+/* Draw-buffer geometry: the serialized flush uses ONE 40-line
+ * buffer (its flush waits for its own completion, so LVGL can
+ * never render ahead of the wire). The async flush splits the
+ * same 25 600 B into TWO 20-line buffers so rendering and DMA
+ * overlap; the total internal SRAM is identical either way. */
+#if PANEL_FLUSH_ESP_LCD_DMA && PANEL_FLUSH_ASYNC
+static const uint32_t BUF_LINES = 20;   /* per buffer; two buffers */
+#else
+static const uint32_t BUF_LINES = 40;   /* single buffer */
+#endif
 
 #if PANEL_FLUSH_ESP_LCD_DMA
 /* ================= esp_lcd SPI + DMA queue (panel-dma-fw backend C) ================= */
@@ -249,13 +284,28 @@ static volatile PendItem g_pend[16];
 static volatile uint8_t g_pend_head = 0;  /* ISR pops */
 static volatile uint8_t g_pend_tail = 0;  /* flush pushes */
 
+#if PERF_LOG && PANEL_FLUSH_ASYNC
+/* Async perf: the completion ISR counts frame completions here
+ * (a plain volatile store — the ISR must not call into ui.cpp,
+ * which lives in flash); disp_async_perf_pump() drains the
+ * count in loop(), in task context, and does the actual
+ * perf_screen_done() bookkeeping there. */
+static volatile uint32_t g_async_frame_done = 0;
+#endif
+
 static bool IRAM_ATTR lcd_done_cb(esp_lcd_panel_io_handle_t io,
                                   esp_lcd_panel_io_event_data_t *edata,
                                   void *user_ctx) {
   (void)io; (void)edata; (void)user_ctx;
   if (g_pend_head != g_pend_tail) {
     uint32_t pt0 = g_pend[g_pend_head].t0;        /* field copy: g_pend is volatile */
+#if PERF_LOG && PANEL_FLUSH_ASYNC
+    bool plast = g_pend[g_pend_head].is_last;     /* field copy, same reason */
+#endif
     g_pend_head = (g_pend_head + 1) & 15;
+#if PERF_LOG && PANEL_FLUSH_ASYNC
+    if (plast) g_async_frame_done = g_async_frame_done + 1;   /* volatile: no ++ */
+#endif
 #if PERF_LOG
     /* ISR-side perf is limited to these plain counter stores
      * (B5 closure, 2026-12-07): the callback runs in IRAM and
@@ -350,7 +400,19 @@ static void esp_panel_init(uint32_t pclk_hz) {
   buscfg.max_transfer_sz = SCR_W * BUF_LINES * 2;
   ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO));
 
-  if (!g_lcd_done_sem) g_lcd_done_sem = xSemaphoreCreateBinary();
+  if (!g_lcd_done_sem) {
+#if PANEL_FLUSH_ASYNC
+    /* Counting: one token per completed color transfer, taken
+     * by disp_flush_wait (and re-posted by disp_flush_async
+     * itself for a band the driver refused, so the accounting
+     * stays balanced). The max count is headroom only — LVGL's
+     * draw_buf_flush waits before every flush, so at most one
+     * transfer is ever in flight. */
+    g_lcd_done_sem = xSemaphoreCreateCounting(16, 0);
+#else
+    g_lcd_done_sem = xSemaphoreCreateBinary();
+#endif
+  }
 
   esp_lcd_panel_io_spi_config_t io_cfg = {};
   io_cfg.dc_gpio_num = (gpio_num_t)PIN_DC;
@@ -441,6 +503,105 @@ static void panel_set_brightness(uint8_t b) {
 }
 
 #if PANEL_FLUSH_ESP_LCD_DMA
+#if PANEL_FLUSH_ASYNC
+/* ================= async flush (Build 2 experiment) =================
+ * The LVGL 9 double-buffer pattern, against this panel's queue:
+ * disp_flush_async() swaps the bytes, sets the window, queues
+ * the color transfer and RETURNS — no wait, and no
+ * lv_display_flush_ready() call anywhere in this path. LVGL
+ * renders the next band into the other draw buffer while the
+ * DMA is on the wire; when it needs the busy buffer back,
+ * draw_buf_flush calls wait_for_flushing, which runs
+ * disp_flush_wait() below and then clears LVGL's flushing flag
+ * itself (lv_refr.c). Because the wait happens BEFORE every
+ * flush, at most one color transfer is ever in flight, the
+ * esp_lcd queue stays in FIFO order, and a buffer is never
+ * rendered into while its DMA is outstanding — the invariants
+ * the serialized path enforces by waiting are enforced here by
+ * LVGL's own buffer rotation. The completion ISR is unchanged:
+ * it only times the transfer and posts the counting semaphore. */
+static void disp_flush_async(lv_display_t *display, const lv_area_t *area, uint8_t *data) {
+  uint32_t w = lv_area_get_width(area);
+  uint32_t h = lv_area_get_height(area);
+  lv_draw_sw_rgb565_swap(data, w * h);            /* panel wants swapped RGB565 */
+#if PERF_LOG
+  uint32_t sync_t0 = micros();
+#endif
+  uint8_t caset[4] = {(uint8_t)(area->x1 >> 8), (uint8_t)area->x1,
+                      (uint8_t)(area->x2 >> 8), (uint8_t)area->x2};
+  uint8_t raset[4] = {(uint8_t)(area->y1 >> 8), (uint8_t)area->y1,
+                      (uint8_t)(area->y2 >> 8), (uint8_t)area->y2};
+  /* Same return-checking rule as the serialized path (B5): a
+   * band the driver refused never produces a completion. */
+  esp_err_t err = esp_lcd_panel_io_tx_param(g_io, 0x2A, caset, 4);
+  if (err == ESP_OK) err = esp_lcd_panel_io_tx_param(g_io, 0x2B, raset, 4);
+  if (err == ESP_OK) {
+    uint8_t nt = (g_pend_tail + 1) & 15;
+    if (nt != g_pend_head) {                      /* ring full: drop timing, never block */
+      g_pend[g_pend_tail].t0 = micros();
+      g_pend[g_pend_tail].is_last = lv_display_flush_is_last(display);
+      g_pend_tail = nt;
+    }
+    err = esp_lcd_panel_io_tx_color(g_io, 0x2C, data, w * h * 2);
+  }
+  if (err != ESP_OK) {
+    static uint32_t last_err_log_ms = 0;
+    uint32_t now_ms = millis();
+    if (now_ms - last_err_log_ms >= 1000) {
+      last_err_log_ms = now_ms;
+      Serial.printf("[panel-fw][lcd] async flush queue failed: %s — band dropped\n",
+                    esp_err_to_name(err));
+    }
+    /* No completion will ever arrive for a refused band, but
+     * LVGL's wait accounting expects one token per flush:
+     * post it here so disp_flush_wait never blocks on a
+     * transfer that does not exist. */
+    if (g_lcd_done_sem) xSemaphoreGive(g_lcd_done_sem);
+  }
+#if PERF_LOG
+  g_perf_xfer_total_us += micros() - sync_t0;     /* queueing cost only; the wire time is the ISR's counters */
+#endif
+}
+
+/* LVGL calls this (via lv_display_set_flush_wait_cb) when it
+ * needs the buffer whose transfer is still in flight. Block
+ * until the oldest outstanding color transfer completes — the
+ * counting semaphore's tokens are exactly the completions, in
+ * order. The 100 ms bound is the same watchdog philosophy as
+ * the serialized path: a lost completion degrades to one
+ * logged hitch instead of a frozen UI. LVGL clears its
+ * flushing flag when this returns; nothing here may call
+ * lv_display_flush_ready(). */
+static void disp_flush_wait(lv_display_t *display) {
+  (void)display;
+  if (!g_lcd_done_sem) return;
+  if (xSemaphoreTake(g_lcd_done_sem, pdMS_TO_TICKS(100)) != pdTRUE) {
+    static uint32_t last_to_log_ms = 0;
+    uint32_t now_ms = millis();
+    if (now_ms - last_to_log_ms >= 1000) {
+      last_to_log_ms = now_ms;
+      Serial.printf("[panel-fw][lcd] async flush wait timeout — proceeding anyway\n");
+    }
+  }
+}
+
+#if PERF_LOG
+/* loop() hook: turn the ISR's frame-completion count into the
+ * bookkeeping the serialized path does inside disp_flush.
+ * perf_screen_done() measures to the moment it runs, so in
+ * async mode the printed screen-change time overstates the
+ * true redraw by the loop latency after the last band lands
+ * (bounded by the loop's 20 ms cap); the per-band xfer figures
+ * stay ISR-measured and exact in both modes. */
+static void disp_async_perf_pump(void) {
+  while (g_async_frame_done) {
+    g_async_frame_done = g_async_frame_done - 1;   /* volatile: no -- */
+    g_perf_win_frames++;
+    perf_screen_done();
+  }
+}
+#endif
+#else
 static void disp_flush(lv_display_t *display, const lv_area_t *area, uint8_t *data) {
   uint32_t w = lv_area_get_width(area);
   uint32_t h = lv_area_get_height(area);
@@ -506,6 +667,7 @@ static void disp_flush(lv_display_t *display, const lv_area_t *area, uint8_t *da
    * this buffer from here on, and not a moment sooner. */
   lv_display_flush_ready(display);
 }
+#endif /* PANEL_FLUSH_ASYNC */
 #else
 static void disp_flush(lv_display_t *display, const lv_area_t *area, uint8_t *data) {
   uint32_t w = lv_area_get_width(area);
@@ -717,7 +879,7 @@ void pin_code_save(const char *code) {
   }
 }
 struct PersistPack {
-  int32_t i[32];
+  int32_t i[33];
   float f[3];
 };
 static void pack_persist(PersistPack &p) {
@@ -734,6 +896,7 @@ static void pack_persist(PersistPack &p) {
   p.i[k++] = S.bright_auto; p.i[k++] = S.night_mode; p.i[k++] = S.snd_touch;
   p.i[k++] = S.pin_enabled; p.i[k++] = S.vol_pct;
   p.i[k++] = S.wd_noheat; p.i[k++] = S.wd_long; p.i[k++] = S.alert_low; p.i[k++] = S.alert_hum;
+  p.i[k++] = S.active_profile;
   p.f[0] = S.bright_man; p.f[1] = S.filter_hours; p.f[2] = S.sht40_cal_offset;
 }
 /* Enum-like values are used as array indices in ui.cpp (mode_en[4],
@@ -762,6 +925,12 @@ static void load_state(void) {
   S.eve_h = prefs.getInt("eh", S.eve_h);     S.eve_c = prefs.getInt("ec", S.eve_c);
   S.night_h = prefs.getInt("nh", S.night_h); S.night_c = prefs.getInt("nc", S.night_c);
   S.profiles_on = prefs.getInt("prof", S.profiles_on);
+  /* active_profile persists since the Touch-N-Go rule
+   * (owner, 2026-12-07): a manual override must survive a
+   * reboot together with the pair it edited — before this,
+   * the field was runtime-only and the activity label fell
+   * back to Home while the manual pair stayed in effect. */
+  S.active_profile = prefs.getInt("aprof", S.active_profile);
   S.vac_on = prefs.getInt("vac", S.vac_on);
   S.vac_days = prefs.getInt("vd", S.vac_days);
   S.vac_h = prefs.getInt("vh", S.vac_h);
@@ -795,9 +964,9 @@ static void load_state(void) {
   S.sht40_cal_offset = prefs.getFloat("cal", S.sht40_cal_offset);
   prefs.end();
   /* Validate enum-like values used as array indices (see nvs_clamp).
-   * active_profile / prof_edit are runtime-only (not persisted),
-   * but they index prof_names[7] / pn[3], so they are checked at
-   * the same point. circ_min is not an index but a fixed option
+   * prof_edit is runtime-only (not persisted); active_profile
+   * persists (see load_state) — both index prof_names[7] / pn[3],
+   * so they are checked at the same point. circ_min is not an index but a fixed option
    * set (the Fan circulation picker values). */
   nvs_clamp("ui_mode", S.ui_mode, 0, 3, 0);              /* -> Off */
   nvs_clamp("fan_mode", S.fan_mode, 0, 3, 0);            /* -> Auto */
@@ -933,6 +1102,7 @@ static void save_state_if_changed(void) {
   ok &= prefs.putInt("eh", S.eve_h) > 0; ok &= prefs.putInt("ec", S.eve_c) > 0;
   ok &= prefs.putInt("nh", S.night_h) > 0; ok &= prefs.putInt("nc", S.night_c) > 0;
   ok &= prefs.putInt("prof", S.profiles_on) > 0;
+  ok &= prefs.putInt("aprof", S.active_profile) > 0;
   ok &= prefs.putInt("vac", S.vac_on) > 0; ok &= prefs.putInt("vd", S.vac_days) > 0;
   ok &= prefs.putInt("vh", S.vac_h) > 0; ok &= prefs.putInt("vc", S.vac_c) > 0;
   ok &= prefs.putInt("ref", S.ref_source) > 0;
@@ -1126,35 +1296,56 @@ void setup(void) {
 #else
   g_disp = lv_display_create(tft.width(), tft.height());
 #endif
+#if PANEL_FLUSH_ESP_LCD_DMA && PANEL_FLUSH_ASYNC
+  lv_display_set_flush_cb(g_disp, disp_flush_async);
+  lv_display_set_flush_wait_cb(g_disp, disp_flush_wait);
+#else
   lv_display_set_flush_cb(g_disp, disp_flush);
+#endif
 #if PANEL_FLUSH_ESP_LCD_DMA
   esp_panel_init(PANEL_LCD_SPI_HZ);      /* needs g_disp: the done callback's user_ctx */
   Serial.printf("[panel-fw][cp] display init done\n");
   Serial.printf("[panel-fw] panel %ux%u rotation 0 (esp_lcd DMA, SPI %u MHz)\n",
                 (unsigned)SCR_W, (unsigned)SCR_H, (unsigned)(PANEL_LCD_SPI_HZ / 1000000u));
 #endif
-  /* ONE partial draw buffer in internal (DMA-capable) RAM.
-   * It MUST land in internal SRAM (never PSRAM): the SPI DMA
-   * reads it while the panel clocks data out, and PSRAM
+  /* Partial draw buffers in internal (DMA-capable) RAM.
+   * They MUST land in internal SRAM (never PSRAM): the SPI DMA
+   * reads them while the panel clocks data out, and PSRAM
    * bandwidth/latency over the Dupont bench wiring is the other
-   * half of the right-edge garbage story. A second buffer used
-   * to be allocated here, but the serialized flush (disp_flush
-   * waits for its own completion before returning) means LVGL
-   * never renders into a second buffer concurrently — buf2 was
-   * dead weight, dropped 2026-12-07 (frees 25 600 B of SRAM).
-   * Prove the placement in the boot log; a failed allocation is
-   * fatal here, not a silent NULL handed to LVGL. */
+   * half of the right-edge garbage story. Serialized flush: ONE
+   * 40-line buffer — disp_flush waits for its own completion
+   * before returning, so LVGL never renders into a second
+   * buffer concurrently (a second buffer there was dead
+   * weight, dropped 2026-12-07). Async flush: TWO 20-line
+   * buffers, the same 25 600 B total, split so LVGL renders
+   * one while the DMA sends the other. Prove the placement in
+   * the boot log; a failed allocation is fatal here, not a
+   * silent NULL handed to LVGL. */
   static uint8_t *buf1 = (uint8_t *)heap_caps_malloc(SCR_W * BUF_LINES * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+#if PANEL_FLUSH_ESP_LCD_DMA && PANEL_FLUSH_ASYNC
+  static uint8_t *buf2 = (uint8_t *)heap_caps_malloc(SCR_W * BUF_LINES * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+  Serial.printf("[panel-fw][cp] draw buffers: buf1 %p buf2 %p internal=%d/%d (%u bytes each, async pair)\n",
+                (void *)buf1, (void *)buf2,
+                buf1 ? (int)esp_ptr_internal(buf1) : -1,
+                buf2 ? (int)esp_ptr_internal(buf2) : -1,
+                (unsigned)(SCR_W * BUF_LINES * 2));
+  if (!buf1 || !buf2) {
+#else
   Serial.printf("[panel-fw][cp] draw buffer: buf1 %p internal=%d (%u bytes, single)\n",
                 (void *)buf1, buf1 ? (int)esp_ptr_internal(buf1) : -1,
                 (unsigned)(SCR_W * BUF_LINES * 2));
   if (!buf1) {
+#endif
     Serial.printf("[panel-fw][FATAL] draw buffer allocation failed — restarting in 2 s\n");
     Serial.flush();
     delay(2000);
     ESP.restart();
   }
+#if PANEL_FLUSH_ESP_LCD_DMA && PANEL_FLUSH_ASYNC
+  lv_display_set_buffers(g_disp, buf1, buf2, SCR_W * BUF_LINES * 2, LV_DISPLAY_RENDER_MODE_PARTIAL);
+#else
   lv_display_set_buffers(g_disp, buf1, NULL, SCR_W * BUF_LINES * 2, LV_DISPLAY_RENDER_MODE_PARTIAL);
+#endif
 
   lv_indev_t *indev = lv_indev_create();
   lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
@@ -1197,6 +1388,9 @@ void loop(void) {
 #endif
   uint32_t wait_ms = lv_timer_handler();
 #if PERF_LOG
+#if PANEL_FLUSH_ESP_LCD_DMA && PANEL_FLUSH_ASYNC
+  disp_async_perf_pump();       /* async: frame completions land in the ISR; record them here, in task context */
+#endif
   perf_screen_print_pending();  /* recorded by disp_flush during the handler; printed here, outside the SPI transaction */
   uint32_t hdl_us = micros() - hdl_t0;
   uint32_t in_hdl_xfer_us = g_perf_xfer_total_us - xfer_before;

@@ -19,7 +19,7 @@ struct PanelState {
   int home_h, home_c, away_h, away_c, sleep_h, sleep_c;
   int day_h, day_c, eve_h, eve_c, night_h, night_c;
   int last_period;    /* runtime: -1 none, else 4 Day 5 Evening 6 Night */
-  int active_profile; /* runtime: 0 Home 1 Away 2 Sleep 3 Manual 4 Day 5 Evening 6 Night */
+  int active_profile; /* persisted: 0 Home 1 Away 2 Sleep 3 Manual 4 Day 5 Evening 6 Night */
   int profiles_on;
   int prof_edit;      /* runtime: 0 Day 1 Evening 2 Night */
   int vac_on, vac_days, vac_h, vac_c;
