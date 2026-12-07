@@ -131,10 +131,14 @@ static bool g_pending_nav_scheduled = false;
  * request, including the entry it pushed (review remark
  * 2026-12-07: the pushed entry survived the cancel, and the next
  * X press popped it onto the same screen — back looked dead).
- * Every queueing request overwrites the record, so with several
- * requests in one pass the last one wins. go_tab() records 0:
- * its stack reset is unconditional, and a cancel must not
- * resurrect the pre-tab stack. -1 = no pending transition. */
+ * With several requests in one pass the TARGET follows the last
+ * request, but the DEPTH stays with the first: a later request
+ * captured its "before" depth only after the first one had
+ * already pushed, so letting it overwrite the record would
+ * strand the first push in the stack (review remark 2026-12-07,
+ * follow-up). go_tab() is the one exception: its stack reset is
+ * unconditional, so it forces the record to 0 — a cancel must
+ * not resurrect the pre-tab stack. -1 = no pending transition. */
 static int g_pending_nav_sp = -1;
 
 static void nav_load_async_cb(void *user_data) {
@@ -149,8 +153,12 @@ static void nav_load_async_cb(void *user_data) {
 }
 
 static void nav_load(int idx, int restore_sp) {
-  g_pending_nav_idx = idx;
-  g_pending_nav_sp = restore_sp;
+  g_pending_nav_idx = idx;   /* the latest request retargets the load */
+  /* The restore depth belongs to the FIRST queued request: a later
+   * request in the same pass captured its depth after the first
+   * one had already pushed, so it must not overwrite the record
+   * (see the comment on g_pending_nav_sp). */
+  if (g_pending_nav_sp < 0) g_pending_nav_sp = restore_sp;
 }
 
 /* A navigation request that resolves to the screen already showing
@@ -217,6 +225,10 @@ static void go_tab(int idx) {
     nav_cancel_pending(); refresh_ui(true); return;
   }
   nav_load(idx, 0);
+  /* The tab reset above is unconditional, so the restore record
+   * follows it even over a depth an earlier request queued in the
+   * same pass — nav_load() alone would have kept the older one. */
+  g_pending_nav_sp = 0;
 }
 
 static void go_back(void) {
