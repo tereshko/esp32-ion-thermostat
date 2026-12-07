@@ -126,9 +126,15 @@ globals:
     type: int
     restore_value: false
     initial_value: '0'
+  # Fan-circulation ownership: WE put the manual fan byte to
+  # LOW and owe the wall the restore to AUTO. Persisted —
+  # deliberately unlike the RAM-only state around it — so a
+  # reboot mid-circulation cannot strand the wall on LOW:
+  # after the reboot the flag still says the LOW is ours, and
+  # the normal end-of-window stop restores AUTO.
   - id: fan_we_set_it
     type: bool
-    restore_value: false
+    restore_value: true
     initial_value: 'false'
   - id: steer_episode_active
     type: bool
@@ -858,8 +864,17 @@ interval:
 # miscount is bounded by the target and benign.
 # Ownership rules: claim AUTO -> LOW only
 # if the byte is AUTO and not ours; never touch the wall's own
-# Low/Med/High; restore AUTO only if we set the Low; ownership
-# in RAM so a reboot can't strand a restore. Byte 30 is still
+# Low/Med/High; restore AUTO only if we set the Low — and drop
+# ownership only once the restore write is ACCEPTED (or the
+# byte no longer holds our Low): a refused restore keeps
+# ownership and retries next tick, otherwise a guard refusal
+# (rate limit, stale cache, unhealthy bus) would strand the
+# wall on Low forever. Ownership is persisted (see the
+# fan_we_set_it global) so a reboot mid-circulation cannot
+# strand it either. The decisions live in the pure core
+# (infinitesp_core::circ_step, pinned by
+# tests/test_circulation.cpp); the lambda below is a thin
+# adapter — tick, minute accounting, write calls. Byte 30 is still
 # behind BOTH switches (byte 30's first live test is still
 # an attended first test).
 # ============================================================
@@ -881,46 +896,63 @@ interval:
           int rpm = id(infinitesp_hub).get_blower_rpm();
           int target = (int) id(fan_minutes).state;
           bool gates = id(automations_enabled) && id(fan_circ_switch).state && id(fan_enable_switch).state;
-          if (id(fan_we_set_it)) {
-            // We own the fan byte (LOW). Never touch the byte
-            // while a call drives the blower: a
-            // compressor minute counts as call credit and we
-            // simply keep ownership until the call ends.
-            if (comp == 1) {
-              if (id(circ_credit_min) < 60) id(circ_credit_min)++;
-              return;
-            }
+          bool owned = id(fan_we_set_it);
+          // Call detection is asymmetric: while we own the byte
+          // the blower turns on OUR Low, so only the compressor
+          // proves a call; while we don't, a turning blower on
+          // an AUTO byte proves one too.
+          bool call_active = (comp == 1) || (!owned && rpm > 0 && fan == 0);
+          // Minute accounting: a call minute is credited toward
+          // the target; a minute our circulation ran counts as
+          // ran. (A heat call that starts while our Low is on
+          // the byte is indistinguishable from our own
+          // circulation by these signals and counts as ran -
+          // bounded by the target and benign, see above.)
+          if (call_active) {
+            if (id(circ_credit_min) < 60) id(circ_credit_min)++;
+          } else if (owned) {
             if (id(circ_ran_min) < 60) id(circ_ran_min)++;
-            int have_o = id(circ_credit_min) + id(circ_ran_min);
-            if (!gates || have_o >= target) {
-              if (fan == 1) id(infinitesp_hub).write_activity_fan(4, 0);
+          }
+          int have = id(circ_credit_min) + id(circ_ran_min);
+          bool window_active = gates && have < target;
+          // Ownership and write decisions live in the pure core
+          // (infinitesp_core::circ_step, pinned by
+          // tests/test_circulation.cpp). This adapter performs
+          // the actions the machine hands back: at most one
+          // write per tick, settled by a second step.
+          auto pending = infinitesp_core::CircAction::kNone;
+          int write_result = -1;
+          for (int i = 0; i < 4; i++) {
+            auto d = id(infinitesp_hub).circ_step(window_active, fan, owned, call_active, pending, write_result);
+            if (d.action == infinitesp_core::CircAction::kWriteLow) {
+              write_result = id(infinitesp_hub).write_activity_fan(4, 1) ? 1 : 0;
+              pending = infinitesp_core::CircAction::kWriteLow;
+              continue;
+            }
+            if (d.action == infinitesp_core::CircAction::kWriteAuto) {
+              write_result = id(infinitesp_hub).write_activity_fan(4, 0) ? 1 : 0;
+              pending = infinitesp_core::CircAction::kWriteAuto;
+              continue;
+            }
+            if (d.action == infinitesp_core::CircAction::kClaim) {
+              id(fan_we_set_it) = true;
+              owned = true;
+              ESP_LOGI(TAG, "circulation start: manual fan AUTO -> LOW (credit %d + ran %d < target %d)",
+                       id(circ_credit_min), id(circ_ran_min), target);
+            } else if (d.action == infinitesp_core::CircAction::kRelease) {
               id(fan_we_set_it) = false;
+              owned = false;
               ESP_LOGI(TAG, "circulation stop (credit %d + ran %d of target %d): ownership cleared%s",
                        id(circ_credit_min), id(circ_ran_min), target,
                        fan == 1 ? ", manual fan restored to AUTO" : "");
-            }
-            return;
-          }
-          // Not ours. A call minute is credited and circulation
-          // stays out of the way.
-          bool call = (comp == 1) || (rpm > 0 && fan == 0);
-          if (call) {
-            if (id(circ_credit_min) < 60) id(circ_credit_min)++;
-            return;
-          }
-          if (!gates) return;
-          int have = id(circ_credit_min) + id(circ_ran_min);
-          if (have >= target) return;  // hour already satisfied by calls
-          if (fan == 0) {
-            if (id(infinitesp_hub).write_activity_fan(4, 1)) {
-              id(fan_we_set_it) = true;
-              ESP_LOGI(TAG, "circulation start: manual fan AUTO -> LOW (credit %d + ran %d < target %d)",
+            } else if (d.stop_refused) {
+              // The wall still runs our Low and ownership is
+              // kept: the next tick re-runs the stop.
+              ESP_LOGW(TAG, "circulation stop refused by a hub guard (credit %d + ran %d of target %d): ownership kept, will retry next tick",
                        id(circ_credit_min), id(circ_ran_min), target);
             }
+            break;
           }
-          // fan == 1 && !ours: the wall's own Low runs the fan
-          // continuously - circulation is satisfied, leave it.
-          // fan == 2/3: the wall's Med/High - never written.
 
 # ============================================================
 # DEAD-MAN RETURN (60 s tick). The sensorless half

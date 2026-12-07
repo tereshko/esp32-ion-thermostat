@@ -900,6 +900,20 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
     return infinitesp_core::steer_pair(state, target_f);
   }
   // ============================================================
+  // FAN CIRCULATION OWNERSHIP — thin wrapper over the pure core
+  // (infinitesp_core.h), exposed for the thermostat.yaml
+  // circulation lambda. The state machine lives in the core and
+  // is pinned by tests/test_circulation.cpp; the lambda keeps
+  // the tick, the minute accounting, and the write calls, and
+  // only performs the actions the machine hands back.
+  // ============================================================
+  infinitesp_core::CircDecision circ_step(bool window_active, int fan_byte, bool owned,
+                                          bool call_active, infinitesp_core::CircAction pending,
+                                          int write_result) const {
+    return infinitesp_core::circ_step(window_active, fan_byte, owned, call_active, pending,
+                                      write_result);
+  }
+  // ============================================================
   // SYSTEM MODE CONTROL (2026-12-01 — NOT part of upstream
   // InfinitESP; exists only in this fork). The thermostat's
   // SYSCTRL row 0x4605 carries the requested system mode at

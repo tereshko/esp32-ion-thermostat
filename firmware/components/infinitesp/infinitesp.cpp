@@ -207,7 +207,8 @@ void InfinitESPComponent::loop() {
   // Fire debounced timed-hold sets from the setter entities (see
   // queue_hold_set): one write per zone after the target settles.
   for (uint8_t z = 0; z < 8; z++) {
-    if (pending_hold_sets_[z].active && millis() >= pending_hold_sets_[z].until_ms) {
+    if (pending_hold_sets_[z].active &&
+        (int32_t) (millis() - pending_hold_sets_[z].until_ms) >= 0) {
       pending_hold_sets_[z].active = false;
       ESP_LOGI("InfinitESP", "Zone %u hold set -> %u min", z + 1, pending_hold_sets_[z].minutes);
       set_zone_hold(z + 1, pending_hold_sets_[z].minutes, pending_hold_sets_[z].source);

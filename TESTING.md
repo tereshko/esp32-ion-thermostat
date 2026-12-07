@@ -38,6 +38,10 @@ rests on them, not the other way around.
   target, start/stop thresholds.
 - Cache freshness semantics: a write never refreshes a row's timestamp.
 - Write guards: deadband, rate limit, bus-health gate.
+- Fan circulation ownership: ownership is claimed only on an
+  accepted LOW write and dropped only on an accepted AUTO
+  restore (or when the byte no longer holds our Low) — a
+  refused restore keeps ownership and retries next tick.
 - CI compile gate (`.github/workflows/esphome-compile.yml`): the
   node firmware must compile on every push, dummy secrets.
 - Host-platform scenario (`tests/host/`): the whole production

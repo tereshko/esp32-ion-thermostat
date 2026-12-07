@@ -3,7 +3,8 @@
 // infinitesp_core.h — the PURE core of the InfinitESP fork:
 // bus frame codec + CRC, the 400A comfort-row codec, the 4605
 // SYSCTRL mode codec, the cache-freshness policy, the write
-// guards, and the nursery steering law (owner decision D12).
+// guards, the nursery steering law (owner decision D12), and
+// the fan circulation ownership state machine.
 //
 // No ESPHome, UART, or Home Assistant dependencies: this header
 // compiles on any host with a C++17 compiler, which is what
@@ -355,6 +356,116 @@ inline std::pair<int, int> steer_pair(int state, float target_f) {
     ph = pc - 3;
   }
   return {ph, pc};
+}
+
+// ------------------------------------------------------------
+// Fan circulation ownership (the write side of the fan-circ
+// automation in thermostat.yaml). Circulation puts fan LOW on
+// the manual slot's fan byte to top up the hour's blower
+// minutes; ownership is the promise that WE put the LOW there
+// and WE owe the wall its restore to AUTO. The byte itself
+// cannot say whose LOW it is, so the ownership flag is the
+// only thing standing between a finished circulation window
+// and a fan that runs forever: it may be dropped ONLY when
+// the restore write was accepted or the byte no longer holds
+// our LOW.
+//
+// The machine runs in two phases per tick. Decision phase
+// (pending == kNone): pick the next action from the inputs.
+// Settlement phase (pending == the write a previous step this
+// same tick asked for): fold the write's outcome back in — an
+// accepted start claims ownership, an accepted stop releases
+// it, and a REFUSED stop keeps ownership so the next tick
+// retries the restore. (The 2026-12-07 review bug: the yaml
+// used to clear ownership unconditionally after issuing the
+// stop write, so a guard refusal — rate limit, stale cache,
+// unhealthy bus — stranded the wall on LOW forever.)
+// ------------------------------------------------------------
+enum class CircAction : int {
+  kNone = 0,     // do nothing this step
+  kWriteLow,     // write fan LOW to the manual slot (start)
+  kWriteAuto,    // write fan AUTO to the manual slot (stop)
+  kClaim,        // take ownership: our LOW is on the byte
+  kRelease,      // drop ownership: the byte is no longer ours
+};
+
+struct CircDecision {
+  CircAction action{CircAction::kNone};
+  // Settlement only: the stop write was refused by a hub
+  // guard. Ownership is kept (action kNone) and the stop is
+  // retried on the next tick; the adapter logs the retry.
+  bool stop_refused{false};
+};
+
+// One step of the circulation state machine.
+//   window_active: the circulation window is open — the
+//     automation gates are on AND the hour's minute budget is
+//     not yet met. The adapter folds its credit/ran minute
+//     accounting into this one boolean; the accounting itself
+//     stays in the adapter.
+//   fan_byte: the manual slot's current fan byte (kFanAuto ..
+//     kFanHigh); a negative value means the row is not cached
+//     yet and no decision is possible.
+//   owned: we own the byte (we put the LOW there). The flag is
+//     persisted across reboots by the adapter, so a restored
+//     true lands here exactly like a live one.
+//   call_active: a real call drives the blower this minute.
+//     The detection is asymmetric and the adapter computes it:
+//     while owned, only the compressor proves a call (the
+//     blower turns on OUR Low); while not owned, a turning
+//     blower on an AUTO byte proves one too.
+//   pending / write_result: settlement inputs — the write
+//     action a previous step this same tick asked for
+//     (kNone on the first step of a tick) and its outcome
+//     (< 0 none reported, 0 refused by a hub guard,
+//     > 0 accepted).
+inline CircDecision circ_step(bool window_active, int fan_byte, bool owned, bool call_active,
+                              CircAction pending, int write_result) {
+  // Settlement phase: fold a write outcome back in.
+  if (pending == CircAction::kWriteLow) {
+    // Start: accepted — the LOW on the byte is ours. Refused —
+    // no ownership; while the window stays open and the byte
+    // stays AUTO, a later tick retries the start by itself.
+    if (write_result > 0)
+      return {CircAction::kClaim, false};
+    return {CircAction::kNone, false};
+  }
+  if (pending == CircAction::kWriteAuto) {
+    // Stop: accepted — the byte is restored, release. Refused —
+    // the wall still runs our LOW: KEEP ownership and let the
+    // next tick retry the restore. Releasing here is the bug
+    // this machine exists to prevent.
+    if (write_result > 0)
+      return {CircAction::kRelease, false};
+    return {CircAction::kNone, true};
+  }
+  // Decision phase.
+  if (fan_byte < 0)
+    return {CircAction::kNone, false};
+  if (owned) {
+    // A call owns the blower, not us: keep ownership and wait
+    // it out (the adapter credits the call minute).
+    if (call_active)
+      return {CircAction::kNone, false};
+    // Window still open: keep circulating.
+    if (window_active)
+      return {CircAction::kNone, false};
+    // Stop: restore AUTO while our LOW is still on the byte.
+    // If the byte already moved off LOW there is nothing to
+    // write — ownership simply ends.
+    if (fan_byte == kFanLow)
+      return {CircAction::kWriteAuto, false};
+    return {CircAction::kRelease, false};
+  }
+  // Not owned: a call or a closed window keeps us out entirely.
+  if (call_active || !window_active)
+    return {CircAction::kNone, false};
+  // Start only from AUTO. The wall's own Low/Med/High on the
+  // byte is never touched (a standing Low satisfies the window
+  // by itself).
+  if (fan_byte == kFanAuto)
+    return {CircAction::kWriteLow, false};
+  return {CircAction::kNone, false};
 }
 
 }  // namespace infinitesp_core
