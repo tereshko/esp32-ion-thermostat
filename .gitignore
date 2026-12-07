@@ -1,8 +1,12 @@
 # Secrets — never commit real credentials
 **/secrets.yaml
+**/secrets.h
 
 # ESPHome build state
 .esphome/
+
+# PlatformIO build state (panel-fw, panel-calib-fw)
+.pio/
 **/__pycache__/
 
 # Host unit-test build output (tests/run.sh)

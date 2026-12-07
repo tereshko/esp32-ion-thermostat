@@ -30,29 +30,27 @@ failover design, hardware/wiring/power, and what is still unknown.
 The full wiki behind it — evidence, derivations, verification — is mapped
 below.
 
-## Status (2026-11-26)
+## Status (2026-12-07)
 
 - **Protocol: fully mapped and independently re-verified** — frame layer,
   schedule, boot, served tables and the complete control law were extracted
   from the thermostat firmware image and re-derived from primary artifacts
   in a 20-way independent verification pass.
-- **Working today (honest status, 2026-11-26):** setpoint control via
-  the 400A comfort table is proven live (phase 3, in service
-  2026-11-03 → 2026-11-24). The node is currently **off the bus** —
-  disconnected after the 2026-11-24 power incident and running on
-  USB — and the unified firmware (`firmware/thermostat.yaml`) is
-  written but **not yet compiled or flashed**. Returning to the bus
-  is gated on the power-supply decision; full status, decisions and
-  the plan: [`docs/STATUS-AND-PLAN.md`](docs/STATUS-AND-PLAN.md).
-- **Next:** a shadow (mirror) node on ESP32-S3 that runs the full control
-  law in parallel with the stock thermostat, logs divergences, and takes
-  over only if the stock control goes silent (measured safe window:
-  between >36 s and ~2 min of silence; the stock control always wins the
-  bus back the moment it speaks).
-- **Open items are data, not code:** the equipment class word and several
-  control-law constants cannot be read off the unit and will be calibrated
-  in shadow mode; sustained part-load cooling behaviour awaits a summer
-  capture.
+- **Node: live on the bus since 2026-11-30.** The unified firmware
+  (`firmware/thermostat.yaml`) is flashed and validated: guarded 400A
+  setpoint writes, nursery steering from a BLE room sensor, and full bus
+  telemetry in Home Assistant. The node is powered from the bus through
+  an isolated supply.
+- **HVAC mode control proven 2026-12-01:** the system mode (Auto / Heat /
+  Cool / Off) is written through table 4605 and switched live from Home
+  Assistant.
+- **Wall panel (`panel-fw/`): in bench testing.** ESP32-S3 + LVGL UI
+  running on local state and the panel's own sensors (no bus link yet);
+  display output runs on the esp_lcd SPI DMA path at 60 MHz.
+- **Not built yet:** the failover/shadow takeover (designed in the wiki)
+  and the panel's bus link. Open decisions and review findings are
+  tracked in [`TODO-REVIEW-2026-12-05.md`](TODO-REVIEW-2026-12-05.md)
+  and [`TODO-REVIEW-2026-12-07.md`](TODO-REVIEW-2026-12-07.md).
 
 ## The knowledge base (wiki)
 

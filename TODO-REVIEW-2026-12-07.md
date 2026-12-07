@@ -73,9 +73,21 @@ closes the pending-token case), touch "no count check" (zero-count rejection exi
 - secrets.yaml.example points at the "infinitesp directory" — belongs in firmware/.
 - docs/ holds exactly 93 files with no currency index.
 
-## Fix order (proposed)
-1. A3 (.gitignore), B2 (NVS write checks), B1 (go_back in PIN flow) — quick, real risk.
-2. A2 (pin ref:), B6 + NOTICE (docs sync; panel-fw README currently instructs against DMA).
-3. Owner decisions: A1 (passwords/encryption), B3 (PIN at boot), B7 (sensor range, live node).
-4. B4 + B5 (panel robustness batch: LVGL log/assert, restart-on-fatal, flush return checks,
-   perf accounting out of the ISR).
+## Fix order — status (2026-12-07)
+- Batch A3 / B2 / B1 / A2 / B6 / NOTICE: approved by the owner 2026-12-07 and
+  IMPLEMENTED (working tree, pending commit). A3: .gitignore now covers **/secrets.h
+  and .pio/ (check-ignore verified). B2: every put* return is checked in
+  save_state_if_changed (state stays dirty on any failure) and pin_code_save logs
+  "stored" only on a successful write. B1: PIN-change success and PIN-cancel abort
+  now exit via go_back(). A2: esphome-uart-link pinned to commit
+  9c45e71b2f80982463045a089f944617f835a49b (repo HEAD as of 2026-12-07; no tags
+  published). B6: panel-fw README rewritten to the esp_lcd DMA truth (60 MHz
+  default, sync fallback), TODO-PANEL DMA stage marked DONE, firmware/README
+  object_id claim corrected, thermostat.yaml cache comment fixed to 90 s, root
+  README status replaced with the 2026-12-07 status. NOTICE: Nunito (SIL OFL 1.1)
+  and Material Icons (Apache 2.0) credited.
+- A1, B3, B7: remain OWNER DECISIONS, recorded above (A1 also = TODO-REVIEW-2026-12-05
+  #12). Not implemented.
+- B4 + B5 (panel robustness batch: LVGL log/assert, restart-on-fatal, flush return
+  checks, perf accounting out of the ISR) and the LOW group: remain in TODO,
+  not scheduled.

@@ -64,6 +64,16 @@ gofinity — Bryant Evolution protocol implementation and boot capture.
 ESPHome — the firmware framework all configurations target.
   Source: https://esphome.io
 
+Nunito — the panel UI font (panel-fw, panel-calib-fw), baked into the
+firmware as lv_font_conv subsets.
+  License: SIL Open Font License 1.1
+  Source: https://fonts.google.com/specimen/Nunito
+
+Material Icons — icon glyphs used by the panel UI, baked into the
+firmware as lv_font_conv subsets.
+  License: Apache License 2.0
+  Source: https://fonts.google.com/icons
+
 Carrier, Bryant, Heil, Infinity and Ion are trademarks of their respective
 owners. This is an independent interoperability research project, not
 affiliated with or endorsed by Carrier Corporation or ICP.

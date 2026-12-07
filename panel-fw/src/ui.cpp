@@ -2036,7 +2036,7 @@ static void pin_digit_cb(lv_event_t *e) {
           S.pin_buf[0] = 0;
           S.pin_mode = 0;
           refresh_ui(true);
-          go(SCR_SETTINGS);
+          go_back();   /* return to Settings via the stack, do not push PIN (B1) */
           return;
         }
         S.pin_note = 2;
@@ -2055,7 +2055,7 @@ static void pin_cancel_cb(lv_event_t *e) {
   S.pin_new[0] = 0;
   if (S.pin_mode != 0) {           /* abort the change flow */
     S.pin_mode = 0;
-    go(SCR_SETTINGS);
+    go_back();                     /* back to Settings, do not push PIN (B1) */
   } else {
     go(SCR_STANDBY);
   }

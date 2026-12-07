@@ -14,8 +14,9 @@ written directly on LovyanGFX + LVGL.
 ## Hardware
 
 - ESP32-S3 **N8R8** dev board (8 MB flash, 8 MB octal PSRAM)
-- ST7796 320x480 SPI display module (MSP3526 class), portrait, 40 MHz SPI
-- FT6336 capacitive touch (I2C, via LovyanGFX Touch_FT5x06)
+- ST7796 320x480 SPI display module (MSP3526 class), portrait, 60 MHz SPI
+- FT6336 capacitive touch (I2C; raw reader on the default display
+  path, LovyanGFX Touch_FT5x06 on the fallback path)
 - SHT40 temperature/humidity sensor (I2C 0x44) and TSL2591 light
   sensor (I2C 0x29) on the aux bus (SDA GPIO15, SCL GPIO16)
 
@@ -24,15 +25,25 @@ Pin map and wiring notes: see [`../docs/PANEL.md`](../docs/PANEL.md).
 ## Stack
 
 - PlatformIO, Arduino framework for ESP32-S3
-- LovyanGFX (display + touch drivers)
+- ESP-IDF `esp_lcd` (default display output) + LovyanGFX (fallback
+  display path, touch driver)
 - LVGL 9.6 (UI), CLIB malloc, portrait 320x480
 - Nunito fonts (baked with lv_font_conv, `--no-compress`), Material
   Icons glyphs for icons
 
-Display output uses the **synchronous** `pushImage` flush on purpose:
-the DMA flush path (`pushImageDMA`) panics on this memory
-configuration (root cause documented in `src/main.cpp`). Do not
-"restore" the DMA flush without a bench in front of you.
+Display output defaults to the **esp_lcd SPI DMA** path with a
+**serialized flush**: each strip waits for its own DMA completion
+before LVGL may reuse the buffer (the fully asynchronous variant
+tore frames on screen changes — two screens composited in bands).
+The SPI clock is `PANEL_LCD_SPI_HZ` in `src/main.cpp`, default
+**60 MHz** (owner's decision 2026-12-07: 40 MHz ran clean on the
+bench's loose Dupont wiring, 80 MHz showed intermittent transfer
+corruption there; the final PCB, with the display on short board
+traces, may revisit 80 MHz). The LovyanGFX **synchronous**
+`pushImage` flush is kept as a fallback — set
+`PANEL_FLUSH_ESP_LCD_DMA` to `0` in `src/main.cpp`. The LovyanGFX
+*DMA* flush (`pushImageDMA`) stays banned: it panics on this memory
+configuration (root cause documented in `src/main.cpp`).
 
 ## Build
 

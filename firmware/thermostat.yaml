@@ -192,6 +192,9 @@ external_components:
   - source:
       type: git
       url: https://github.com/nebulous/esphome-uart-link
+      # Pinned (A2): the commit our builds use (repo HEAD as of
+      # 2026-12-07; the project publishes no tags). Bump deliberately.
+      ref: 9c45e71b2f80982463045a089f944617f835a49b
   - source:
       type: local
       path: components
@@ -346,7 +349,7 @@ binary_sensor:
 # (home 0 / away 1 / sleep 2 / wake 3 / manual 4). Setting one in
 # HA runs its set_action ONCE: a guarded write through the hub
 # write-core (write_activity_heat/cool — guards: SAM on, range,
-# fresh cache <= 10 min, deadband on the resulting pair, equality
+# fresh cache <= 90 s, deadband on the resulting pair, equality
 # no-op, bus-health gate, global 10 s rate limit). After the
 # attempt the number re-publishes the STORED byte, so a refused
 # write visibly snaps back to the truth instead of showing a

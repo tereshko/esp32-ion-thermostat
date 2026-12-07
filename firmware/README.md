@@ -64,7 +64,10 @@ YAML**, not of the code. Therefore, permanently:
   `apply_activity`, `command_setpoint_half`, …) from YAML lambdas —
   every write goes through `write_activity_*` / the write-core.
 
-The ten setpoint numbers carry explicit `object_id:` pins so their
-Home Assistant entity ids (`number.diy_thermostat_manual_heat_setpoint`
-etc.) are deterministic and do not depend on how the "°F" in their
-names would be sanitised.
+The ten setpoint numbers carry **no** `object_id:` pins —
+`thermostat.yaml` contains none. Their Home Assistant entity ids are
+whatever ESPHome derives from the device and entity names, and the
+HA package (`home-assistant.yaml`) relies on those ids being exactly
+what they are today: they are hardcoded there (see
+`TODO-REVIEW-2026-12-05.md` in the repository root). Renaming the
+device or the numbers in the YAML will silently break the package.

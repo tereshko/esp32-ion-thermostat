@@ -647,9 +647,13 @@ char g_pin_code[5] = "1234";
 void pin_code_save(const char *code) {
   snprintf(g_pin_code, sizeof(g_pin_code), "%s", code);
   if (prefs.begin("panel", false)) {
-    prefs.putString("pincode", g_pin_code);
+    size_t n = prefs.putString("pincode", g_pin_code);
     prefs.end();
-    Serial.printf("[pin] code updated and stored\n");
+    if (n > 0) {
+      Serial.printf("[pin] code updated and stored\n");
+    } else {
+      Serial.printf("[pin] WARNING: NVS write FAILED — new code kept in RAM only, will revert on reboot\n");
+    }
   } else {
     Serial.printf("[pin] WARNING: NVS open failed — new code kept in RAM only\n");
   }
@@ -829,32 +833,39 @@ static void save_state_if_changed(void) {
   pack_persist(cur);
   if (have_last && memcmp(&cur, &last, sizeof(cur)) == 0) return;
   /* last/have_last are updated only after a fully written save
-   * (F-15): if the NVS open fails, the state stays dirty and the
-   * next 1 s call retries instead of believing the save happened. */
+   * (F-15): if the NVS open fails — or any single put* writes
+   * nothing — the state stays dirty and the next 1 s call retries
+   * instead of believing the save happened. Every put* return is
+   * checked; ok &= never short-circuits, so all writes run. */
   if (!prefs.begin("panel", false)) {
     Serial.printf("[cp] NVS save: prefs.begin failed — will retry\n");
     return;
   }
-  prefs.putInt("mode", S.ui_mode); prefs.putInt("fan", S.fan_mode); prefs.putInt("circ", S.circ_min);
-  prefs.putInt("hsp", S.heat_sp); prefs.putInt("csp", S.cool_sp);
-  prefs.putInt("hh", S.home_h); prefs.putInt("hc", S.home_c);
-  prefs.putInt("ah", S.away_h); prefs.putInt("ac", S.away_c);
-  prefs.putInt("sh", S.sleep_h); prefs.putInt("sc", S.sleep_c);
-  prefs.putInt("dh", S.day_h); prefs.putInt("dc", S.day_c);
-  prefs.putInt("eh", S.eve_h); prefs.putInt("ec", S.eve_c);
-  prefs.putInt("nh", S.night_h); prefs.putInt("nc", S.night_c);
-  prefs.putInt("prof", S.profiles_on);
-  prefs.putInt("vac", S.vac_on); prefs.putInt("vd", S.vac_days);
-  prefs.putInt("vh", S.vac_h); prefs.putInt("vc", S.vac_c);
-  prefs.putInt("ref", S.ref_source);
-  prefs.putFloat("bman", S.bright_man); prefs.putInt("bauto", S.bright_auto);
-  prefs.putInt("night", S.night_mode); prefs.putInt("snd", S.snd_touch);
-  prefs.putInt("pin", S.pin_enabled); prefs.putInt("vol", S.vol_pct);
-  prefs.putFloat("filt", S.filter_hours);
-  prefs.putInt("wdnh", S.wd_noheat); prefs.putInt("wdlg", S.wd_long);
-  prefs.putInt("alow", S.alert_low); prefs.putInt("ahum", S.alert_hum);
-  prefs.putFloat("cal", S.sht40_cal_offset);
+  bool ok = true;
+  ok &= prefs.putInt("mode", S.ui_mode) > 0; ok &= prefs.putInt("fan", S.fan_mode) > 0; ok &= prefs.putInt("circ", S.circ_min) > 0;
+  ok &= prefs.putInt("hsp", S.heat_sp) > 0; ok &= prefs.putInt("csp", S.cool_sp) > 0;
+  ok &= prefs.putInt("hh", S.home_h) > 0; ok &= prefs.putInt("hc", S.home_c) > 0;
+  ok &= prefs.putInt("ah", S.away_h) > 0; ok &= prefs.putInt("ac", S.away_c) > 0;
+  ok &= prefs.putInt("sh", S.sleep_h) > 0; ok &= prefs.putInt("sc", S.sleep_c) > 0;
+  ok &= prefs.putInt("dh", S.day_h) > 0; ok &= prefs.putInt("dc", S.day_c) > 0;
+  ok &= prefs.putInt("eh", S.eve_h) > 0; ok &= prefs.putInt("ec", S.eve_c) > 0;
+  ok &= prefs.putInt("nh", S.night_h) > 0; ok &= prefs.putInt("nc", S.night_c) > 0;
+  ok &= prefs.putInt("prof", S.profiles_on) > 0;
+  ok &= prefs.putInt("vac", S.vac_on) > 0; ok &= prefs.putInt("vd", S.vac_days) > 0;
+  ok &= prefs.putInt("vh", S.vac_h) > 0; ok &= prefs.putInt("vc", S.vac_c) > 0;
+  ok &= prefs.putInt("ref", S.ref_source) > 0;
+  ok &= prefs.putFloat("bman", S.bright_man) > 0; ok &= prefs.putInt("bauto", S.bright_auto) > 0;
+  ok &= prefs.putInt("night", S.night_mode) > 0; ok &= prefs.putInt("snd", S.snd_touch) > 0;
+  ok &= prefs.putInt("pin", S.pin_enabled) > 0; ok &= prefs.putInt("vol", S.vol_pct) > 0;
+  ok &= prefs.putFloat("filt", S.filter_hours) > 0;
+  ok &= prefs.putInt("wdnh", S.wd_noheat) > 0; ok &= prefs.putInt("wdlg", S.wd_long) > 0;
+  ok &= prefs.putInt("alow", S.alert_low) > 0; ok &= prefs.putInt("ahum", S.alert_hum) > 0;
+  ok &= prefs.putFloat("cal", S.sht40_cal_offset) > 0;
   prefs.end();
+  if (!ok) {
+    Serial.printf("[cp] NVS save: a put* write failed — will retry\n");
+    return;
+  }
   last = cur;
   have_last = true;
 }
