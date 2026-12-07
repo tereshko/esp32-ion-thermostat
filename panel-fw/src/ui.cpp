@@ -577,11 +577,16 @@ static void x_cb(lv_event_t *e) {
   go_back();
 }
 
-/* ecobee header pattern (owner ref photos): X top-left, screen
- * title ExtraBold and centered, section subtitle under it.
- * Menu-section screens use "Main Menu" as the title and the
- * section name as the subtitle. The X is BACK (nav stack), not
- * home — on hub pages the stack is empty, so it lands home. */
+/* ecobee header pattern (owner ref photos): a nav control
+ * top-left, screen title ExtraBold and centered, section
+ * subtitle under it. Menu-section screens use "Main Menu" as
+ * the title and the section name as the subtitle.
+ * Owner rule (2026-12-05): ROOT screens (hub pages and other
+ * top-level entries) get a close X; SUB screens — anything
+ * opened from a menu list — get a back chevron. Both controls
+ * are the same button with the same handler (go_back: on hub
+ * pages the stack is empty, so it lands home); only the glyph
+ * differs. */
 static void make_x_btn(lv_obj_t *scr) {
   lv_obj_t *x = mk_btn(scr);
   lv_obj_set_size(x, 48, 44);
@@ -599,8 +604,25 @@ static void make_x_btn(lv_obj_t *scr) {
   lv_obj_t *x2 = mk_line(x, xp2, 2, 4, C_TEXT);
   lv_obj_set_pos(x2, 13, 11);
 }
-static lv_obj_t *make_menu_header(lv_obj_t *scr, const char *subtitle) {
-  make_x_btn(scr);
+/* back chevron for sub screens: identical button geometry,
+ * position, stroke and handler as the X — only the glyph
+ * changes. Drawn (Nunito has no arrow glyphs): a left chevron
+ * in the same 20x20 box the X occupies. */
+static void make_back_btn(lv_obj_t *scr) {
+  lv_obj_t *b = mk_btn(scr);
+  lv_obj_set_size(b, 48, 44);
+  lv_obj_set_pos(b, 4, 4);
+  lv_obj_set_ext_click_area(b, 10);
+  lv_obj_set_style_bg_opa(b, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(b, 0, 0);
+  lv_obj_set_style_radius(b, 0, 0);
+  lv_obj_add_event_cb(b, x_cb, LV_EVENT_CLICKED, nullptr);
+  static const lv_point_precise_t bp[3] = {{17, 2}, {3, 10}, {17, 18}};
+  lv_obj_t *l = mk_line(b, bp, 3, 4, C_TEXT);
+  lv_obj_set_pos(l, 13, 11);
+}
+static lv_obj_t *make_menu_header(lv_obj_t *scr, const char *subtitle, bool sub) {
+  if (sub) make_back_btn(scr); else make_x_btn(scr);
   LctrW(scr, 0, 8, 320, &font_b32, C_TEXT, "Main Menu");
   return LctrW(scr, 0, 44, 320, &font_m20, C_TEXT, subtitle);
 }
@@ -1253,7 +1275,7 @@ static void build_menu(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_MENU] = scr;
   style_screen_grad(scr);
-  make_menu_header(scr, "General");
+  make_menu_header(scr, "General", false);
   lv_obj_t *list = make_list(scr);
 
   /* the manual's tree, in its order — and nothing else */
@@ -1315,7 +1337,7 @@ static void build_system(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_SYSTEM] = scr;
   style_screen_grad(scr);
-  make_menu_header(scr, "System");
+  make_menu_header(scr, "System", false);
 
   LctrW(scr, 0, 100, 320, &font_b24, C_TEXT, "System Mode");
   sys_pill(scr, 132, &sys_mode_val, "Heat", sys_mode_pill_cb);
@@ -1366,7 +1388,7 @@ static void build_fan(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_FAN] = scr;
   style_screen_grad(scr);
-  make_menu_header(scr, "Fan Mode");
+  make_menu_header(scr, "Fan Mode", false);
 
   /* segmented control [Auto | On], 250x48 centered */
   lv_obj_t *seg = lv_obj_create(scr);
@@ -1427,7 +1449,7 @@ static void build_schedule(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_SCHEDULE] = scr;
   style_screen_grad(scr);
-  make_menu_header(scr, "Schedule");
+  make_menu_header(scr, "Schedule", true);
   static const char *dn[7] = {"Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"};
   for (int i = 0; i < 7; i++)
     sch_d[i] = LctrW(scr, 8 + i * 44, 80, 44, &font_20, C_MUT, dn[i]);
@@ -1475,7 +1497,7 @@ static void build_profedit(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_PROFEDIT] = scr;
   style_screen_grad(scr);
-  pe_title = make_menu_header(scr, "Day");
+  pe_title = make_menu_header(scr, "Day", true);
 
   /* centered ecobee detail pattern: bold label, stepper pill row under it */
   LctrW(scr, 0, 88, 320, &font_b24, C_HEAT, "Heat");
@@ -1506,7 +1528,7 @@ static void build_comfort(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_COMFORT] = scr;
   style_screen_grad(scr);
-  make_menu_header(scr, "Comfort");
+  make_menu_header(scr, "Comfort", true);
   struct C { const char *name; lv_obj_t **val; const char *init; int y; };
   C cs[3] = {
     {"Home", &com_t_home, "72° / 76°", 84},
@@ -1546,7 +1568,7 @@ static void build_sensors(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_SENSORS] = scr;
   style_screen_grad(scr);
-  make_menu_header(scr, "Sensors");
+  make_menu_header(scr, "Sensors", true);
   lv_obj_t *list = make_list(scr);
   struct R { const char *name; lv_obj_t **val; const char *init; };
   R rs[4] = {
@@ -1575,7 +1597,7 @@ static void build_vacation(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_VACATION] = scr;
   style_screen_grad(scr);
-  make_menu_header(scr, "Vacation");
+  make_menu_header(scr, "Vacation", true);
   lv_obj_t *list = make_list(scr);
 
   lv_obj_t *trow = make_line_row(list, 54);
@@ -1610,7 +1632,7 @@ static void build_reminders(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_REMINDERS] = scr;
   style_screen_grad(scr);
-  make_menu_header(scr, "Reminders");
+  make_menu_header(scr, "Reminders", true);
   lv_obj_t *list = make_list(scr);
 
   lv_obj_t *frow = make_line_row(list, 50);
@@ -1669,7 +1691,7 @@ static void build_weather(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_WEATHER] = scr;
   style_screen_grad(scr);
-  make_menu_header(scr, "Weather");
+  make_menu_header(scr, "Weather", false);
   LctrW(scr, 0, 120, 320, &font_44, C_TEXT, "--");
   LctrW(scr, 0, 182, 320, &font_m20, C_MUT, "No weather source");
   lv_obj_t *n = LctrW(scr, 30, 224, 260, &font_18, C_DIM,
@@ -1699,7 +1721,7 @@ static void build_brightness(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_BRIGHTNESS] = scr;
   style_screen_grad(scr);
-  make_menu_header(scr, "Brightness");
+  make_menu_header(scr, "Brightness", true);
   lv_obj_t *list = make_list(scr);
   lv_obj_t *srow = lv_obj_create(list);
   lv_obj_set_width(srow, lv_pct(100)); lv_obj_set_height(srow, 60); lv_obj_set_flex_grow(srow, 0);
@@ -1733,7 +1755,7 @@ static void build_volume(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_VOLUME] = scr;
   style_screen_grad(scr);
-  make_menu_header(scr, "Volume");
+  make_menu_header(scr, "Volume", true);
   lv_obj_t *list = make_list(scr);
   lv_obj_t *srow = lv_obj_create(list);
   lv_obj_set_width(srow, lv_pct(100)); lv_obj_set_height(srow, 60); lv_obj_set_flex_grow(srow, 0);
@@ -1756,7 +1778,7 @@ static void build_wifi(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_WIFI] = scr;
   style_screen_grad(scr);
-  make_menu_header(scr, "Wi-Fi");
+  make_menu_header(scr, "Wi-Fi", true);
   lv_obj_t *list = make_list(scr);
   struct R { const char *name; lv_obj_t **val; const char *init; };
   R rs[5] = {
@@ -1786,7 +1808,7 @@ static void build_settings(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_SETTINGS] = scr;
   style_screen_grad(scr);
-  make_menu_header(scr, "Settings");
+  make_menu_header(scr, "Settings", true);
   lv_obj_t *list = make_list(scr);
 
   /* The panel's own settings live HERE, under the General
@@ -1852,7 +1874,7 @@ static void build_about(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_ABOUT] = scr;
   style_screen_grad(scr);
-  make_menu_header(scr, "About");
+  make_menu_header(scr, "About", true);
   lv_obj_t *list = make_list(scr);
   struct R { const char *name; lv_obj_t **val; const char *init; };
   R rs[9] = {
@@ -1889,7 +1911,7 @@ static void build_stats(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_STATS] = scr;
   style_screen_grad(scr);
-  make_menu_header(scr, "Statistics");
+  make_menu_header(scr, "Statistics", true);
   lv_obj_t *list = make_list(scr);
   struct R { const char *name; lv_obj_t **val; const char *init; };
   R rs[4] = {
