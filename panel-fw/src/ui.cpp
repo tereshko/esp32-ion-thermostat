@@ -24,8 +24,8 @@ PanelState S = {
   0.0f,                     /* filter_hours */
   15, 45, 55, 60,           /* wd_noheat, wd_long, alert_low, alert_hum */
   0.0f,                     /* sht40_cal_offset */
-  0, 0, 0, 0,               /* stat_heat_min, stat_fan_min, stat_cycles, prev_call */
-  "", 0, 0                  /* pin_buf, pin_err, pin_ok */
+  0, 0, 0, 0, -1,           /* stat_heat_min, stat_cool_min, stat_fan_min, stat_cycles, prev_call (unknown at boot) */
+  "", "", 0, 0, 0, 0        /* pin_buf, pin_new, pin_mode, pin_note, pin_fails, pin_lock_until */
 };
 
 lv_obj_t *g_scr[SCR_COUNT] = {0};
@@ -137,6 +137,13 @@ static void nav_load(int idx) {
   g_pending_nav_idx = idx;
 }
 
+/* A navigation request that resolves to the screen already showing
+ * cancels any queued transition: the user steered back to where
+ * they already are, so the pending load must not fire afterwards.
+ * If the async callback is already armed it reads the cleared
+ * target and loads nothing. */
+static void nav_cancel_pending(void) { g_pending_nav_idx = -1; }
+
 void nav_pump(void) {
   if (g_pending_nav_idx < 0 || g_pending_nav_scheduled) return;
   if (lv_async_call(nav_load_async_cb, nullptr) == LV_RESULT_OK) {
@@ -163,7 +170,7 @@ void go(int idx) {
     return;
   }
   int cur = nav_current();
-  if (idx == cur) { refresh_ui(true); return; }
+  if (idx == cur) { nav_cancel_pending(); refresh_ui(true); return; }
   if (idx == SCR_MAIN || nav_is_hub(idx)) {
     nav_sp = 0;                       /* root jump */
   } else if (cur >= 0 && nav_sp < 16 && (nav_sp == 0 || nav_stack[nav_sp - 1] != cur)) {
@@ -178,17 +185,22 @@ static void go_tab(int idx) {
     return;
   }
   nav_sp = 0;
-  if (idx == nav_current()) { refresh_ui(true); return; }
+  if (idx == nav_current()) { nav_cancel_pending(); refresh_ui(true); return; }
   nav_load(idx);
 }
 
 static void go_back(void) {
+  int cur = nav_current();
   while (nav_sp > 0) {
     int t = nav_stack[--nav_sp];
-    if (nav_can(t)) { nav_load(t); return; }
+    if (nav_can(t)) {
+      if (t == cur) { nav_cancel_pending(); refresh_ui(true); return; }
+      nav_load(t);
+      return;
+    }
   }
-  if (nav_current() != SCR_MAIN && nav_can(SCR_MAIN)) nav_load(SCR_MAIN);
-  else refresh_ui(true);
+  if (cur != SCR_MAIN && nav_can(SCR_MAIN)) nav_load(SCR_MAIN);
+  else { nav_cancel_pending(); refresh_ui(true); }
 }
 
 /* ================= colors (ECOBEE-DESIGN-TOKENS.md) ================= */
@@ -966,8 +978,8 @@ static lv_obj_t *lbl_lux_val, *set_val_bright, *set_val_vol, *lbl_vol_val;
 static lv_obj_t *menu_val_comfort, *menu_val_system;
 static lv_obj_t *lbl_wifi_status, *lbl_wifi_ssid, *lbl_wifi_sig, *lbl_wifi_ip, *menu_val_wifi;
 static lv_obj_t *about_ver, *about_ip, *about_up;
-static lv_obj_t *st_heat, *st_fan, *st_cyc;
-static lv_obj_t *pin_dots_c[4], *pin_msg;
+static lv_obj_t *st_heat, *st_cool, *st_fan, *st_cyc;
+static lv_obj_t *pin_dots_c[4], *pin_msg, *pin_title;
 
 /* animated setpoint numbers: declarations (impl. near refresh_ui) */
 struct NumAnim { int *disp; lv_obj_t *label; };
@@ -1086,7 +1098,14 @@ static void build_main(void) {
 /* ================= STANDBY ================= */
 static void standby_tap_cb(lv_event_t *e) {
   (void)e;
-  go(S.pin_enabled ? SCR_PIN : SCR_MAIN);
+  if (S.pin_enabled) {
+    S.pin_mode = 0;
+    S.pin_buf[0] = 0;
+    S.pin_note = 0;
+    go(SCR_PIN);
+  } else {
+    go(SCR_MAIN);
+  }
 }
 static void build_standby(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
@@ -1718,6 +1737,8 @@ static void build_wifi(void) {
 }
 
 /* ================= SETTINGS ================= */
+static void pin_change_cb(lv_event_t *e);   /* PIN section below */
+
 static void build_settings(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_SETTINGS] = scr;
@@ -1754,6 +1775,11 @@ static void build_settings(void) {
   lv_obj_t *tp2 = make_line_row(list, 54);
   name_cap(Llm(tp2, 16, &font_b24, C_TEXT, "PIN lock"), 216);
   make_toggle(tp2, 240, 11, &tog_pin, TG_PIN, "Off");
+
+  lv_obj_t *rp = make_row(list, 54);
+  Llm(rp, 16, &font_b24, C_TEXT, "Change PIN");
+  row_chev(rp);
+  lv_obj_add_event_cb(rp, pin_change_cb, LV_EVENT_CLICKED, nullptr);
 
   lv_obj_t *un = make_line_row(list, 54);
   lv_obj_t *unn = Llm(un, 16, &font_b24, C_TEXT, "Units");
@@ -1823,13 +1849,14 @@ static void build_stats(void) {
   make_menu_header(scr, "Statistics");
   lv_obj_t *list = make_list(scr);
   struct R { const char *name; lv_obj_t **val; const char *init; };
-  R rs[3] = {
+  R rs[4] = {
     {"Heating", &st_heat, "0 min"},
+    {"Cooling", &st_cool, "0 min"},
     {"Fan", &st_fan, "0 min"},
-    {"Heat cycles", &st_cyc, "0"},
+    {"Cycles", &st_cyc, "0"},
   };
-  static const char *worst[3] = {"99999 min", "99999 min", "99999"};
-  for (int i = 0; i < 3; i++) {
+  static const char *worst[4] = {"99999 min", "99999 min", "99999 min", "99999"};
+  for (int i = 0; i < 4; i++) {
     lv_obj_t *r = make_line_row(list, 50);
     lv_obj_t *nm = Llm(r, 16, &font_b24, C_TEXT, rs[i].name);
     *rs[i].val = Lrm(r, -16, &font_m20, C_MUT, rs[i].init);
@@ -1842,27 +1869,96 @@ static void build_stats(void) {
 }
 
 /* ================= PIN =================
- * Dots are drawn circles: Nunito has no U+25CB/U+25CF glyphs. */
+ * Dots are drawn circles: Nunito has no U+25CB/U+25CF glyphs.
+ *
+ * One screen, four jobs (S.pin_mode): 0 unlock, 1 verify the
+ * current code (change flow from Settings), 2 enter the new code,
+ * 3 repeat the new code. The code itself lives in Preferences
+ * under its own key (main.cpp), factory default 1234, and is
+ * changed in Settings -> Change PIN.
+ *
+ * Brute-force guard (F-14): five consecutive failures — a wrong
+ * unlock code, or a wrong "current" code in the change flow —
+ * lock the keypad for 60 s; this screen shows the countdown.
+ * A success resets the counter. Counter and lockout are RAM-only.
+ * A confirmation mismatch is not a failure: it restarts the
+ * change flow at "enter new" without touching the counter. */
+static long pin_lock_seconds(void) {
+  if (!S.pin_lock_until) return 0;
+  int32_t rem_ms = (int32_t)(S.pin_lock_until - millis());
+  if (rem_ms <= 0) { S.pin_lock_until = 0; return 0; }
+  return (long)((rem_ms + 999) / 1000);
+}
+static void pin_fail(void) {
+  S.pin_note = 1;
+  S.pin_buf[0] = 0;
+  S.pin_fails++;
+  if (S.pin_fails >= 5) {
+    S.pin_fails = 0;
+    S.pin_lock_until = millis() + 60000;
+    Serial.printf("[pin] 5 failed attempts — keypad locked for 60 s\n");
+  }
+}
+static void pin_change_cb(lv_event_t *e) {
+  (void)e;
+  S.pin_mode = 1;
+  S.pin_buf[0] = 0;
+  S.pin_new[0] = 0;
+  S.pin_note = 0;
+  refresh_ui(true);
+  go(SCR_PIN);
+}
 static void pin_digit_cb(lv_event_t *e) {
   char d = (char)(intptr_t)lv_event_get_user_data(e);
-  S.pin_err = 0;
+  if (pin_lock_seconds() > 0) { refresh_ui(true); return; }
   if (d == 'C') {
     S.pin_buf[0] = 0;
+    S.pin_note = 0;
   } else if (d == '<') {
     size_t n = strlen(S.pin_buf);
     if (n) S.pin_buf[n - 1] = 0;
+    S.pin_note = 0;
   } else {
+    S.pin_note = 0;
     size_t n = strlen(S.pin_buf);
     if (n < 4) { S.pin_buf[n] = d; S.pin_buf[n + 1] = 0; }
     if (strlen(S.pin_buf) == 4) {
-      if (strcmp(S.pin_buf, "1234") == 0) {
+      if (S.pin_mode == 0) {                    /* unlock */
+        if (strcmp(S.pin_buf, g_pin_code) == 0) {
+          S.pin_fails = 0;
+          S.pin_buf[0] = 0;
+          refresh_ui(true);
+          go(SCR_MAIN);
+          return;
+        }
+        pin_fail();
+      } else if (S.pin_mode == 1) {             /* verify current */
+        if (strcmp(S.pin_buf, g_pin_code) == 0) {
+          S.pin_fails = 0;
+          S.pin_buf[0] = 0;
+          S.pin_mode = 2;
+        } else {
+          pin_fail();                           /* counts as a failed attempt */
+        }
+      } else if (S.pin_mode == 2) {             /* enter new */
+        strcpy(S.pin_new, S.pin_buf);
         S.pin_buf[0] = 0;
-        refresh_ui(true);
-        go(SCR_MAIN);
-        return;
+        S.pin_mode = 3;
+      } else {                                  /* repeat new */
+        if (strcmp(S.pin_buf, S.pin_new) == 0) {
+          pin_code_save(S.pin_new);
+          S.pin_new[0] = 0;
+          S.pin_buf[0] = 0;
+          S.pin_mode = 0;
+          refresh_ui(true);
+          go(SCR_SETTINGS);
+          return;
+        }
+        S.pin_note = 2;
+        S.pin_new[0] = 0;
+        S.pin_buf[0] = 0;
+        S.pin_mode = 2;
       }
-      S.pin_err = 1;
-      S.pin_buf[0] = 0;
     }
   }
   refresh_ui(true);
@@ -1870,14 +1966,20 @@ static void pin_digit_cb(lv_event_t *e) {
 static void pin_cancel_cb(lv_event_t *e) {
   (void)e;
   S.pin_buf[0] = 0;
-  S.pin_err = 0;
-  go(SCR_STANDBY);
+  S.pin_note = 0;
+  S.pin_new[0] = 0;
+  if (S.pin_mode != 0) {           /* abort the change flow */
+    S.pin_mode = 0;
+    go(SCR_SETTINGS);
+  } else {
+    go(SCR_STANDBY);
+  }
 }
 static void build_pin(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_PIN] = scr;
   style_screen_grad(scr);
-  LctrW(scr, 0, 16, 320, &font_b32, C_TEXT, "Enter PIN");
+  pin_title = LctrW(scr, 0, 16, 320, &font_b32, C_TEXT, "Enter PIN");
   lv_obj_t *cancel = mk_btn(scr);
   lv_obj_set_size(cancel, 84, 40); lv_obj_set_pos(cancel, 228, 12);
   lv_obj_set_ext_click_area(cancel, 8);
@@ -1992,8 +2094,8 @@ bool build_all_screens(void) {
   };
   for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
     steps[i].fn();
-    if (!g_scr[steps[i].idx]) {
-      Serial.printf("[panel-fw][FATAL] screen %s failed to build (allocation?)\n",
+    if (!g_scr[steps[i].idx] || lv_obj_get_child_count(g_scr[steps[i].idx]) == 0) {
+      Serial.printf("[panel-fw][FATAL] screen %s failed to build (allocation? / no children)\n",
                     kScrName[steps[i].idx]);
       return false;
     }
@@ -2081,8 +2183,9 @@ void refresh_ui(bool force) {
     mix(S.alert_low); mix(S.alert_hum);
     mix(S.bright_auto); mix((long)(S.bright_man * 100.0f)); mix(S.night_mode);
     mix(S.snd_touch); mix(S.pin_enabled); mix(S.vol_pct);
-    mix(S.stat_heat_min); mix(S.stat_fan_min); mix(S.stat_cycles);
-    mix((long)strlen(S.pin_buf)); mix(S.pin_err ? 1 : 0);
+    mix(S.stat_heat_min); mix(S.stat_cool_min); mix(S.stat_fan_min); mix(S.stat_cycles);
+    mix((long)strlen(S.pin_buf)); mix(S.pin_note); mix(S.pin_mode);
+    mix(pin_lock_seconds());   /* countdown ticks the PIN screen every second */
     mix(sht_ok ? 1 : 0); mix(hum_ok ? 1 : 0); mix(tsl_ok ? 1 : 0);
     mix((long)(g_uptime_s / 60));
     g_age++;
@@ -2324,6 +2427,7 @@ void refresh_ui(bool force) {
   if (act == g_scr[SCR_STATS]) {
     /* ---------- STATS ---------- */
     snprintf(buf, sizeof(buf), "%d min", S.stat_heat_min); lv_label_set_text(st_heat, buf);
+    snprintf(buf, sizeof(buf), "%d min", S.stat_cool_min); lv_label_set_text(st_cool, buf);
     snprintf(buf, sizeof(buf), "%d min", S.stat_fan_min); lv_label_set_text(st_fan, buf);
     snprintf(buf, sizeof(buf), "%d", S.stat_cycles); lv_label_set_text(st_cyc, buf);
   }
@@ -2346,12 +2450,28 @@ void refresh_ui(bool force) {
     }
   }
   if (act == g_scr[SCR_PIN]) {
-    /* ---------- PIN dots (drawn circles) ---------- */
+    /* ---------- PIN: title by flow step, dots, message ---------- */
+    static const char *pin_titles[4] = {
+      "Enter PIN", "Current PIN", "New PIN", "Repeat new PIN"
+    };
+    lv_label_set_text(pin_title, pin_titles[S.pin_mode & 3]);
     int len = (int)strlen(S.pin_buf);
     for (int i = 0; i < 4; i++) {
       lv_obj_set_style_bg_opa(pin_dots_c[i], (i < len) ? LV_OPA_COVER : LV_OPA_TRANSP, LV_PART_MAIN);
     }
-    if (S.pin_err) lv_obj_set_hidden(pin_msg, false);
-    else lv_obj_set_hidden(pin_msg, true);
+    long lock_s = pin_lock_seconds();
+    if (lock_s > 0) {
+      snprintf(buf, sizeof(buf), "Locked — try again in %ld s", lock_s);
+      lv_label_set_text(pin_msg, buf);
+      lv_obj_set_hidden(pin_msg, false);
+    } else if (S.pin_note == 1) {
+      lv_label_set_text(pin_msg, "Wrong PIN");
+      lv_obj_set_hidden(pin_msg, false);
+    } else if (S.pin_note == 2) {
+      lv_label_set_text(pin_msg, "PINs do not match");
+      lv_obj_set_hidden(pin_msg, false);
+    } else {
+      lv_obj_set_hidden(pin_msg, true);
+    }
   }
 }

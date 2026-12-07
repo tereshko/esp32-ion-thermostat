@@ -319,6 +319,22 @@ static void sht_cycle(uint32_t now) {
 
 /* ================= state persistence (NVS) ================= */
 static Preferences prefs;
+
+/* Lock-screen PIN (F-14): stored under its own Preferences key,
+ * outside the PersistPack layout, so the pack format is untouched.
+ * Factory default 1234 until changed in Settings. Loaded by
+ * load_state(); written by pin_code_save(). */
+char g_pin_code[5] = "1234";
+void pin_code_save(const char *code) {
+  snprintf(g_pin_code, sizeof(g_pin_code), "%s", code);
+  if (prefs.begin("panel", false)) {
+    prefs.putString("pincode", g_pin_code);
+    prefs.end();
+    Serial.printf("[pin] code updated and stored\n");
+  } else {
+    Serial.printf("[pin] WARNING: NVS open failed — new code kept in RAM only\n");
+  }
+}
 struct PersistPack {
   int32_t i[32];
   float f[3];
@@ -375,6 +391,20 @@ static void load_state(void) {
   S.night_mode = prefs.getInt("night", S.night_mode);
   S.snd_touch = prefs.getInt("snd", S.snd_touch);
   S.pin_enabled = prefs.getInt("pin", S.pin_enabled);
+  /* PIN (F-14): own key, not part of PersistPack. A stored code
+   * must be exactly 4 digits; anything else (missing/corrupt)
+   * falls back to the factory default. */
+  if (prefs.getString("pincode", g_pin_code, sizeof(g_pin_code)) == 0)
+    strcpy(g_pin_code, "1234");
+  {
+    bool ok = strlen(g_pin_code) == 4;
+    for (int i = 0; ok && i < 4; i++)
+      ok = g_pin_code[i] >= '0' && g_pin_code[i] <= '9';
+    if (!ok) {
+      strcpy(g_pin_code, "1234");
+      Serial.printf("[cp] stored PIN invalid -> default 1234\n");
+    }
+  }
   S.vol_pct = prefs.getInt("vol", S.vol_pct);
   S.filter_hours = prefs.getFloat("filt", S.filter_hours);
   S.wd_noheat = prefs.getInt("wdnh", S.wd_noheat);
@@ -415,8 +445,9 @@ static void load_state(void) {
  * slider 15..100 %; wd_noheat 5..60; wd_long 15..120;
  * alert_low 40..65; alert_hum 40..80. Floats must be finite;
  * filter_hours is a plain counter (finite, not negative);
- * sht40_cal_offset has no UI control, so finiteness is its only
- * check. Every fix is logged; corrected values are written back
+ * sht40_cal_offset has no UI control; it must be finite and is
+ * clamped to +/-10.0 C — a larger offset is a corrupt entry, not
+ * a calibration. Every fix is logged; corrected values are written back
  * by the next save_state_if_changed(). */
 static void nvs_range(const char *field, int &v, int lo, int hi) {
   int nv = v < lo ? lo : (v > hi ? hi : v);
@@ -465,6 +496,11 @@ static void validate_state(void) {
   if (!isfinite(S.sht40_cal_offset)) {
     Serial.printf("[cp] NVS validate: sht40_cal_offset not finite -> 0\n");
     S.sht40_cal_offset = 0.0f;
+  } else if (S.sht40_cal_offset < -10.0f || S.sht40_cal_offset > 10.0f) {
+    float nv = S.sht40_cal_offset < -10.0f ? -10.0f : 10.0f;
+    Serial.printf("[cp] NVS validate: sht40_cal_offset=%.3f -> %.3f\n",
+                  (double)S.sht40_cal_offset, (double)nv);
+    S.sht40_cal_offset = nv;
   }
 }
 static void save_state_if_changed(void) {
@@ -473,9 +509,13 @@ static void save_state_if_changed(void) {
   PersistPack cur;
   pack_persist(cur);
   if (have_last && memcmp(&cur, &last, sizeof(cur)) == 0) return;
-  last = cur;
-  have_last = true;
-  prefs.begin("panel", false);
+  /* last/have_last are updated only after a fully written save
+   * (F-15): if the NVS open fails, the state stays dirty and the
+   * next 1 s call retries instead of believing the save happened. */
+  if (!prefs.begin("panel", false)) {
+    Serial.printf("[cp] NVS save: prefs.begin failed — will retry\n");
+    return;
+  }
   prefs.putInt("mode", S.ui_mode); prefs.putInt("fan", S.fan_mode); prefs.putInt("circ", S.circ_min);
   prefs.putInt("hsp", S.heat_sp); prefs.putInt("csp", S.cool_sp);
   prefs.putInt("hh", S.home_h); prefs.putInt("hc", S.home_c);
@@ -496,6 +536,8 @@ static void save_state_if_changed(void) {
   prefs.putInt("alow", S.alert_low); prefs.putInt("ahum", S.alert_hum);
   prefs.putFloat("cal", S.sht40_cal_offset);
   prefs.end();
+  last = cur;
+  have_last = true;
 }
 
 /* ================= backlight engine (YAML 2 s interval) ================= */
@@ -531,22 +573,42 @@ static void backlight_tick(void) {
 
 /* ================= bench counters (YAML 60 s interval) =================
  * The time-profile boundary switching from the same YAML interval
- * needs a valid clock and stays inert in this build (kTimeValid). */
+ * needs a valid clock and stays inert in this build (kTimeValid).
+ *
+ * Counter semantics (F-03):
+ *  - Demand is split by side. Heat mode demands heat only, Cool mode
+ *    cool only; Auto demands whichever side of the setpoint pair the
+ *    room temperature is on; Off demands neither.
+ *  - stat_heat_min accrues heat demand minutes only, stat_cool_min
+ *    cool demand minutes only.
+ *  - filter_hours accrues any equipment call (heat or cool): the
+ *    filter sees total HVAC runtime.
+ *  - stat_cycles counts equipment starts (see the F-08 policy below).
+ *
+ * Sensor-outage policy (F-08): the call state is three-valued.
+ * prev_call is -1 (unknown), 0 (known off) or 1 (known on). A cycle
+ * counts only on a KNOWN off -> on transition of the combined call.
+ * While the SHT40 reading is NAN the state is unknown: the outage
+ * accrues no minutes and counts no cycles, and the first valid
+ * reading afterwards only re-establishes the baseline — a front out
+ * of unknown is not a cycle. Boot also starts unknown. */
 static void counters_tick(void) {
-  if (isnan(g_temp_c)) return;
+  if (isnan(g_temp_c)) { S.prev_call = -1; return; }
   float rtf = g_temp_c * 9.0f / 5.0f + 32.0f;
   int eh = eff_heat();
   int ec = eff_cool();
   int m = S.ui_mode;
-  bool call = (m == 1 && rtf < eh - 0.3f) || (m == 2 && rtf > ec + 0.3f)
-           || (m == 3 && (rtf < eh - 0.3f || rtf > ec + 0.3f));
-  if (call) {
+  bool heat_call = (m == 1 || m == 3) && rtf < eh - 0.3f;
+  bool cool_call = (m == 2 || m == 3) && rtf > ec + 0.3f;
+  bool hvac_call = heat_call || cool_call;
+  if (heat_call) S.stat_heat_min += 1;
+  if (cool_call) S.stat_cool_min += 1;
+  if (hvac_call) {
     S.filter_hours += 1.0f / 60.0f;
-    S.stat_heat_min += 1;
-    if (!S.prev_call) S.stat_cycles += 1;
+    if (S.prev_call == 0) S.stat_cycles += 1;
   }
-  if (call || S.fan_mode != 0) S.stat_fan_min += 1;
-  S.prev_call = call ? 1 : 0;
+  if (hvac_call || S.fan_mode != 0) S.stat_fan_min += 1;
+  S.prev_call = hvac_call ? 1 : 0;
 }
 
 /* ================= Arduino ================= */

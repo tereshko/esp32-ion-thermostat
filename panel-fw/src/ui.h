@@ -31,13 +31,20 @@ struct PanelState {
   float filter_hours;
   int wd_noheat, wd_long, alert_low, alert_hum;
   float sht40_cal_offset;
-  int stat_heat_min, stat_fan_min, stat_cycles, prev_call; /* runtime */
-  char pin_buf[5];    /* runtime */
-  int pin_err, pin_ok;/* runtime */
+  int stat_heat_min, stat_cool_min, stat_fan_min, stat_cycles; /* runtime */
+  int prev_call; /* runtime: -1 unknown (boot / sensor outage), 0 off, 1 on */
+  char pin_buf[5];    /* runtime: digits entered so far */
+  char pin_new[5];    /* runtime: candidate code in the change-PIN flow */
+  int pin_mode;       /* runtime: 0 unlock, 1 verify current, 2 enter new, 3 repeat new */
+  int pin_note;       /* runtime: 0 none, 1 wrong code, 2 codes do not match */
+  int pin_fails;      /* runtime: consecutive failed attempts (RAM only) */
+  uint32_t pin_lock_until; /* runtime: millis() input-lockout deadline, 0 = open */
 };
 extern PanelState S;
 
 /* ---------------- sensors / clock (main.cpp) ---------------- */
+extern char g_pin_code[5]; /* stored lock-screen PIN (main.cpp, own Preferences key) */
+void pin_code_save(const char *code); /* persist a new PIN (main.cpp) */
 extern float g_temp_c;  /* SHT40 temperature, deg C incl. cal offset; NAN = no signal */
 extern float g_hum;     /* SHT40 humidity %; NAN = no signal */
 extern float g_lux;     /* TSL2591 lux; NAN = sensor absent */
