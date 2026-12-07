@@ -55,5 +55,41 @@ extern const lv_font_t font_m24;
 extern const lv_font_t font_icon;
 extern const lv_font_t font_icon24;
 extern const lv_font_t font_mic_big;
+/* Material Symbols Rounded (Build 2, 2026-12-07): ONE icon set
+ * for the chrome that used to mix the old Material Icons file
+ * with hand-drawn lines. Variable font instanced at FILL 0,
+ * GRAD 0, opsz 24, wght 500 (tools/fonts/
+ * MaterialSymbolsRounded-500.ttf), subset at 28 px / bpp 4:
+ * mic_off E02B, arrow_back_ios_new E2EA, mic E31D,
+ * chevron_right E5CC, menu E5D2, home E88A, settings E8B8,
+ * ac_unit EB3B, local_fire_department EF55, thermostat F076,
+ * mode_fan F168. Every codepoint verified against the instanced
+ * font's cmap AND by decoding the generated bitmaps back to
+ * shapes. MSR glyphs sit optically centered in their em box
+ * (ink bbox centers within 1 px of the label center), so labels
+ * center the ink directly. The old font_icon/font_icon24 stay
+ * for the glyphs not migrated (bar mic, weather-era marks). */
+extern const lv_font_t font_msr;
+
+/* Text role scale (Build 2, 2026-12-07): list/menu typography
+ * no longer rides the size-named legacy fonts.
+ *   font_caption  Nunito 400, 18 px — list footnotes (Lfootnote/Lwrap)
+ *   font_value    Nunito 500, 22 px — list-row values (Lrm rows,
+ *                 measured by row_pair_fit) and the menu rows'
+ *                 current-value sub-lines
+ *   font_body     Nunito 600, 24 px — list-row labels
+ *   font_title    Nunito 700, 28 px — screen titles (the header
+ *                 helpers, plus the PIN screen's own title)
+ * 500/600 are instanced from the Nunito variable font
+ * (tools/fonts/Nunito-500.ttf, Nunito-600.ttf); 400/700 are
+ * the project statics. Same character range as the legacy
+ * text fonts (0x20-0x7E + deg/middot/dashes/quotes/minus).
+ * Big display numerals (font_44/font_120/font_huge) and
+ * one-off labels outside the row/title/footnote helpers stay
+ * on the legacy fonts by design. */
+extern const lv_font_t font_caption;
+extern const lv_font_t font_value;
+extern const lv_font_t font_body;
+extern const lv_font_t font_title;
 
 #endif /* PANEL_FONTS_H */
