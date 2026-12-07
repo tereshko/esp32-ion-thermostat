@@ -49,4 +49,17 @@
  * with lv_tick_inc(). */
 #define LV_TICK_CUSTOM 0
 
+/* Diagnostics (B4 closure, 2026-12-07): LVGL logging at WARN plus
+ * the NULL / MALLOC / OBJ assert set, so a bad object or a failed
+ * LVGL-side allocation surfaces in the serial log instead of
+ * failing silently or corrupting state. LV_LOG_PRINTF stays 0:
+ * bare printf is not the panel's log channel — setup() registers
+ * a print callback that writes to Serial (see main.cpp). */
+#define LV_USE_LOG 1
+#define LV_LOG_LEVEL LV_LOG_LEVEL_WARN
+#define LV_LOG_PRINTF 0
+#define LV_USE_ASSERT_NULL 1
+#define LV_USE_ASSERT_MALLOC 1
+#define LV_USE_ASSERT_OBJ 1
+
 #endif /* LV_CONF_H */

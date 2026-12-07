@@ -13,11 +13,14 @@
  * Display glue: the default output path is esp_lcd (ESP-IDF) SPI
  * with a DMA queue — panel-dma-fw backend C, ported here after
  * the owner's live bench run 2026-12-07 (full redraw 128 ms ->
- * 60 ms against the old sync path). The clock ships at 60 MHz
- * (PANEL_LCD_SPI_HZ below): at 80 MHz the bench panel showed
- * intermittent transfer artifacts over its loose Dupont wiring
- * while 40 MHz runs clean; 80 MHz stays the target for the
- * finished panel, which sits on one PCB with short traces.
+ * 60 ms against the old sync path). The clock ships at a real
+ * 80 MHz (PANEL_LCD_SPI_HZ below, owner's decision 2026-12-07)
+ * with ladder step 1 applied (full GPIO drive strength, CS
+ * pre-transaction delay); the earlier "60 MHz" setting in fact
+ * ran at 40 MHz — see the define's comment for the divider
+ * ladder. The bench verdict on 80 MHz over the loose Dupont
+ * wiring is still pending; the finished panel sits on one PCB
+ * with short traces, where 80 MHz is the design point.
  * Panel init is the manual ST7796 sequence copied byte-for-byte
  * from panel-dma-fw (= LovyanGFX
  * Panel_ST7796 list0, gamma set B + INVON). PANEL_FLUSH_ESP_LCD_DMA
@@ -70,14 +73,19 @@
 #endif
 
 /* SPI clock of the esp_lcd path, in one place on purpose.
- * 60000000 is the shipping default by the owner's decision
- * (2026-12-07): at 80 MHz the DMA build showed intermittent
- * transfer artifacts over the bench's Dupont wiring, while
- * 40 MHz runs clean; 60 MHz is the chosen middle. The final
- * PCB, where the display sits on short board traces instead
- * of loose wires, may revisit this — changing this one
- * define is the whole change. */
-#define PANEL_LCD_SPI_HZ 60000000u
+ * The ESP32-S3 SPI clock derives from the 80 MHz APB clock by
+ * integer division, and ESP-IDF takes the direct (undivided)
+ * path only for requests strictly above 60 MHz, so the
+ * achievable ladder near the top is 80 / 40 / 26.7 MHz — a
+ * request of exactly 60000000 silently ran at 40 MHz (the
+ * earlier "60 MHz" default; verified against the ESP-IDF
+ * divider code 2026-12-07). 80000000 is the owner's decision
+ * (2026-12-07): real 80 MHz, with ladder step 1 for signal
+ * integrity (GPIO_DRIVE_CAP_3 on SCK/MOSI/CS + cs_ena_pretrans,
+ * see esp_panel_init). The bench verdict on 80 MHz over the
+ * Dupont wiring is pending; 40 MHz is the proven-clean fallback
+ * and is one edit of this define away. */
+#define PANEL_LCD_SPI_HZ 80000000u
 
 #if PANEL_FLUSH_ESP_LCD_DMA
 #include "driver/gpio.h"
@@ -177,7 +185,11 @@ static lv_display_t *g_disp = nullptr;
  * summary line every 5 s in loop(). PERF_LOG 0 strips it all. */
 #if PERF_LOG
 static uint32_t g_perf_xfer_total_us = 0;  /* monotonic: loop() deltas it per handler call */
-static uint32_t g_perf_win_xfer_sum = 0, g_perf_win_xfer_max = 0, g_perf_win_bands = 0;
+/* The xfer window counters are written by the completion ISR
+ * (lcd_done_cb) and drained by loop(): volatile, so the ISR
+ * only ever touches volatile storage (B5 closure, 2026-12-07).
+ * The remaining window counters are task-side only. */
+static volatile uint32_t g_perf_win_xfer_sum = 0, g_perf_win_xfer_max = 0, g_perf_win_bands = 0;
 static uint32_t g_perf_win_hdl_sum = 0, g_perf_win_hdl_max = 0, g_perf_win_hdl_calls = 0;
 static uint32_t g_perf_win_rnd_sum = 0, g_perf_win_rnd_max = 0;
 static uint32_t g_perf_win_frames = 0;
@@ -238,20 +250,21 @@ static bool IRAM_ATTR lcd_done_cb(esp_lcd_panel_io_handle_t io,
   (void)io; (void)edata; (void)user_ctx;
   if (g_pend_head != g_pend_tail) {
     uint32_t pt0 = g_pend[g_pend_head].t0;        /* field copy: g_pend is volatile */
-    bool plast = g_pend[g_pend_head].is_last;
     g_pend_head = (g_pend_head + 1) & 15;
 #if PERF_LOG
+    /* ISR-side perf is limited to these plain counter stores
+     * (B5 closure, 2026-12-07): the callback runs in IRAM and
+     * must not call into flash. perf_screen_done() used to be
+     * called here on the last band; it lives in ui.cpp (flash),
+     * so the frame/screen bookkeeping moved to disp_flush(),
+     * which knows its own completion and is_last from task
+     * context and records the same numbers there. */
     uint32_t dt = micros() - pt0;
     g_perf_win_xfer_sum += dt;
     if (dt > g_perf_win_xfer_max) g_perf_win_xfer_max = dt;
     g_perf_win_bands++;
-    if (plast) {
-      g_perf_win_frames++;
-      perf_screen_done();   /* records only (plain stores), the
-                             * dma-fw note_frame_done pattern */
-    }
 #else
-    (void)pt0; (void)plast;
+    (void)pt0;
 #endif
   }
   /* Post the completion; disp_flush() is blocked on this semaphore
@@ -288,7 +301,11 @@ static void bl_set(uint8_t duty) {
 }
 
 static void lcd_cmd(uint8_t cmd, const uint8_t *data, size_t n, uint32_t delay_ms) {
-  esp_lcd_panel_io_tx_param(g_io, cmd, data, n);
+  esp_err_t err = esp_lcd_panel_io_tx_param(g_io, cmd, data, n);
+  if (err != ESP_OK) {
+    Serial.printf("[panel-fw][lcd] init tx_param cmd 0x%02X failed: %s\n",
+                  cmd, esp_err_to_name(err));
+  }
   if (delay_ms) delay(delay_ms);
 }
 #define LCD_CMD1(cmd, v, dly) do { const uint8_t _v = (v); lcd_cmd((cmd), &_v, 1, (dly)); } while (0)
@@ -328,10 +345,26 @@ static void esp_panel_init(uint32_t pclk_hz) {
   io_cfg.lcd_cmd_bits = 8;
   io_cfg.lcd_param_bits = 8;
   io_cfg.spi_mode = 0;
+  io_cfg.cs_ena_pretrans = 2;   /* ladder step 1: CS settles 2 bit-cycles before the first clock edge */
   io_cfg.trans_queue_depth = 10;
   io_cfg.on_color_trans_done = lcd_done_cb;
   io_cfg.user_ctx = g_disp;
   ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)SPI2_HOST, &io_cfg, &g_io));
+
+  /* Ladder step 1 (signal integrity at 80 MHz, code-only): full
+   * pad drive strength on the SPI outputs. The S3 datasheet
+   * gives GPIO18 — our SCK — a default drive of only 10 mA
+   * (half the usual 20 mA), into a Dupont run and the module's
+   * input capacitance; CAP_3 (~40 mA) restores the edge rate.
+   * Set after the driver has configured the pins, which is
+   * what esp_lcd_new_panel_io_spi just did. */
+  {
+    esp_err_t d1 = gpio_set_drive_capability((gpio_num_t)PIN_SCK, GPIO_DRIVE_CAP_3);
+    esp_err_t d2 = gpio_set_drive_capability((gpio_num_t)PIN_MOSI, GPIO_DRIVE_CAP_3);
+    esp_err_t d3 = gpio_set_drive_capability((gpio_num_t)PIN_CS, GPIO_DRIVE_CAP_3);
+    Serial.printf("[panel-fw][lcd] SPI drive strength CAP_3 on SCK/MOSI/CS: %s\n",
+                  (d1 == ESP_OK && d2 == ESP_OK && d3 == ESP_OK) ? "ok" : "FAILED");
+  }
 
   static const uint8_t B6[]  = {0x80, 0x22, 0x3B};
   static const uint8_t E8[]  = {0x40, 0x8A, 0x00, 0x00, 0x29, 0x19, 0xA5, 0x33};
@@ -421,27 +454,49 @@ static void disp_flush(lv_display_t *display, const lv_area_t *area, uint8_t *da
                       (uint8_t)(area->x2 >> 8), (uint8_t)area->x2};
   uint8_t raset[4] = {(uint8_t)(area->y1 >> 8), (uint8_t)area->y1,
                       (uint8_t)(area->y2 >> 8), (uint8_t)area->y2};
-  esp_lcd_panel_io_tx_param(g_io, 0x2A, caset, 4);
-  esp_lcd_panel_io_tx_param(g_io, 0x2B, raset, 4);
-  uint8_t nt = (g_pend_tail + 1) & 15;
-  if (nt != g_pend_head) {                        /* ring full: drop timing, never block */
-    g_pend[g_pend_tail].t0 = micros();
-    g_pend[g_pend_tail].is_last = lv_display_flush_is_last(display);
-    g_pend_tail = nt;
+  /* Every queue call's return is checked (B5 closure,
+   * 2026-12-07): a band the driver refused will never produce a
+   * completion, so on error the band is treated as failed —
+   * logged (rate-limited: a dead bus must not flood the log at
+   * frame rate) and released to LVGL at once instead of waiting
+   * out the watchdog for a completion that cannot come. */
+  esp_err_t err = esp_lcd_panel_io_tx_param(g_io, 0x2A, caset, 4);
+  if (err == ESP_OK) err = esp_lcd_panel_io_tx_param(g_io, 0x2B, raset, 4);
+  if (err == ESP_OK) {
+    uint8_t nt = (g_pend_tail + 1) & 15;
+    if (nt != g_pend_head) {                      /* ring full: drop timing, never block */
+      g_pend[g_pend_tail].t0 = micros();
+      g_pend[g_pend_tail].is_last = lv_display_flush_is_last(display);
+      g_pend_tail = nt;
+    }
+    err = esp_lcd_panel_io_tx_color(g_io, 0x2C, data, w * h * 2);
   }
-  esp_lcd_panel_io_tx_color(g_io, 0x2C, data, w * h * 2);
-  /* Wait until this flush's pixel DMA has actually completed
-   * (lcd_done_cb posts the semaphore from the completion ISR).
-   * A strip is 25 600 B — 5.2 ms on the wire at 40 MHz — so the
-   * 100 ms timeout is a watchdog, not a schedule: if a completion
-   * were ever lost, the UI degrades to one logged hitch instead
-   * of freezing mid-frame on LVGL's `while (disp->flushing);`. */
-  if (g_lcd_done_sem &&
-      xSemaphoreTake(g_lcd_done_sem, pdMS_TO_TICKS(100)) != pdTRUE) {
-    Serial.printf("[panel-fw][lcd] flush completion timeout — signalling ready anyway\n");
+  if (err != ESP_OK) {
+    static uint32_t last_err_log_ms = 0;
+    uint32_t now_ms = millis();
+    if (now_ms - last_err_log_ms >= 1000) {
+      last_err_log_ms = now_ms;
+      Serial.printf("[panel-fw][lcd] flush queue failed: %s — band dropped\n",
+                    esp_err_to_name(err));
+    }
+  } else {
+    /* Wait until this flush's pixel DMA has actually completed
+     * (lcd_done_cb posts the semaphore from the completion ISR).
+     * A strip is 25 600 B — 2.6 ms on the wire at 80 MHz — so the
+     * 100 ms timeout is a watchdog, not a schedule: if a completion
+     * were ever lost, the UI degrades to one logged hitch instead
+     * of freezing mid-frame on LVGL's `while (disp->flushing);`. */
+    if (g_lcd_done_sem &&
+        xSemaphoreTake(g_lcd_done_sem, pdMS_TO_TICKS(100)) != pdTRUE) {
+      Serial.printf("[panel-fw][lcd] flush completion timeout — signalling ready anyway\n");
+    }
   }
 #if PERF_LOG
   g_perf_xfer_total_us += micros() - sync_t0;     /* queue + completion wait; the ISR split stays in lcd_done_cb */
+  if (err == ESP_OK && lv_display_flush_is_last(display)) {
+    g_perf_win_frames++;
+    perf_screen_done();   /* task context (B5): the ISR no longer calls into flash */
+  }
 #endif
   /* Exactly one flush_ready per flush, in order, from task
    * context, after the pixels are on the wire — LVGL may reuse
@@ -970,6 +1025,15 @@ static void counters_tick(void) {
  * itself; loop() no longer advances the tick with lv_tick_inc(). */
 static uint32_t tick_millis_cb(void) { return (uint32_t)millis(); }
 
+#if LV_USE_LOG
+/* LVGL log sink (B4): LVGL formats the line, Serial owns the
+ * channel — same "[panel-fw]" stream as everything else. */
+static void lvgl_log_cb(lv_log_level_t level, const char *buf) {
+  (void)level;
+  Serial.print(buf);
+}
+#endif
+
 static const char *reset_reason_str(void) {
   switch (esp_reset_reason()) {
     case ESP_RST_POWERON:   return "power-on";
@@ -1028,6 +1092,9 @@ void setup(void) {
 
   lv_init();
   lv_tick_set_cb(tick_millis_cb);
+#if LV_USE_LOG
+  lv_log_register_print_cb(lvgl_log_cb);
+#endif
   Serial.printf("[panel-fw][cp] lv_init done\n");
 
 #if PANEL_FLUSH_ESP_LCD_DMA
@@ -1042,24 +1109,28 @@ void setup(void) {
   Serial.printf("[panel-fw] panel %ux%u rotation 0 (esp_lcd DMA, SPI %u MHz)\n",
                 (unsigned)SCR_W, (unsigned)SCR_H, (unsigned)(PANEL_LCD_SPI_HZ / 1000000u));
 #endif
-  /* Partial draw buffers in internal (DMA-capable) RAM */
+  /* ONE partial draw buffer in internal (DMA-capable) RAM.
+   * It MUST land in internal SRAM (never PSRAM): the SPI DMA
+   * reads it while the panel clocks data out, and PSRAM
+   * bandwidth/latency over the Dupont bench wiring is the other
+   * half of the right-edge garbage story. A second buffer used
+   * to be allocated here, but the serialized flush (disp_flush
+   * waits for its own completion before returning) means LVGL
+   * never renders into a second buffer concurrently — buf2 was
+   * dead weight, dropped 2026-12-07 (frees 25 600 B of SRAM).
+   * Prove the placement in the boot log; a failed allocation is
+   * fatal here, not a silent NULL handed to LVGL. */
   static uint8_t *buf1 = (uint8_t *)heap_caps_malloc(SCR_W * BUF_LINES * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-  static uint8_t *buf2 = (uint8_t *)heap_caps_malloc(SCR_W * BUF_LINES * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-  /* Draw buffers MUST land in internal DMA-capable SRAM (never
-   * PSRAM): the SPI DMA reads them while the panel clocks data
-   * out, and PSRAM bandwidth/latency over the Dupont bench wiring
-   * is the other half of the right-edge garbage story. Prove the
-   * placement in the boot log; a failed allocation is fatal here,
-   * not a silent NULL handed to LVGL. */
-  Serial.printf("[panel-fw][cp] draw buffers: buf1 %p internal=%d, buf2 %p internal=%d (%u bytes each)\n",
+  Serial.printf("[panel-fw][cp] draw buffer: buf1 %p internal=%d (%u bytes, single)\n",
                 (void *)buf1, buf1 ? (int)esp_ptr_internal(buf1) : -1,
-                (void *)buf2, buf2 ? (int)esp_ptr_internal(buf2) : -1,
                 (unsigned)(SCR_W * BUF_LINES * 2));
-  if (!buf1 || !buf2) {
-    Serial.printf("[panel-fw][FATAL] draw buffer allocation failed — halting\n");
-    while (true) delay(1000);
+  if (!buf1) {
+    Serial.printf("[panel-fw][FATAL] draw buffer allocation failed — restarting in 2 s\n");
+    Serial.flush();
+    delay(2000);
+    ESP.restart();
   }
-  lv_display_set_buffers(g_disp, buf1, buf2, SCR_W * BUF_LINES * 2, LV_DISPLAY_RENDER_MODE_PARTIAL);
+  lv_display_set_buffers(g_disp, buf1, NULL, SCR_W * BUF_LINES * 2, LV_DISPLAY_RENDER_MODE_PARTIAL);
 
   lv_indev_t *indev = lv_indev_create();
   lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
@@ -1069,10 +1140,15 @@ void setup(void) {
   Serial.printf("[panel-fw][cp] display+buffers+indev ready, building screens\n");
   if (!build_all_screens()) {
     /* A missing screen would crash or strand the UI later; stop
-     * here with the failing screen already named by the builder,
-     * same halt pattern as the draw-buffer FATAL above. */
-    Serial.printf("[panel-fw][FATAL] screen build incomplete — halting\n");
-    while (true) delay(1000);
+     * here with the failing screen already named by the builder.
+     * Restart rather than hang (B4 closure, 2026-12-07): a hung
+     * panel is a black screen until someone power-cycles it,
+     * while a restart at least retries with a clean heap and
+     * leaves the FATAL line in the boot log. */
+    Serial.printf("[panel-fw][FATAL] screen build incomplete — restarting in 2 s\n");
+    Serial.flush();
+    delay(2000);
+    ESP.restart();
   }
   Serial.printf("[panel-fw][cp] all screens built\n");
   lv_screen_load(g_scr[SCR_MAIN]);
