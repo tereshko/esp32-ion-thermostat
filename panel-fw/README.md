@@ -13,7 +13,7 @@ written directly on LovyanGFX + LVGL.
 
 ## Hardware
 
-- ESP32-S3 **N16R8** dev board (16 MB flash, 8 MB octal PSRAM)
+- ESP32-S3 **N8R8** dev board (8 MB flash, 8 MB octal PSRAM)
 - ST7796 320x480 SPI display module (MSP3526 class), portrait, 40 MHz SPI
 - FT6336 capacitive touch (I2C, via LovyanGFX Touch_FT5x06)
 - SHT40 temperature/humidity sensor (I2C 0x44) and TSL2591 light
@@ -48,9 +48,11 @@ configuration (root cause documented in `src/main.cpp`). Do not
    pio run -t upload
    ```
 
-The partition table is `default_16MB.csv` (the board is N16R8 — a
-16 MB part). The physical flash size is confirmed by the
-`Detected flash size` line printed by esptool on the first upload.
+The partition table is `default_8MB.csv`. Flash size note: the bench
+board's chip is 8 MB — bootloader-verified 2026-12-07 (a 16 MB
+partition table failed verification against flash chip size
+0x800000 and the board boot-looped). The module marking says
+N16R8 (16 MB) — trust the bootloader, not the marking.
 
 By design this build has **no Wi-Fi, no OTA and no Home Assistant
 link**: flashing is by USB and all state lives on the panel (NVS).

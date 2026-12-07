@@ -12,13 +12,13 @@ a captured gamma table C, color inversion on/off, plus GAMSET curve
 cycling — so the picture settings can be chosen by eye on the real
 glass. The selection persists in NVS across reboots.
 
-Same hardware and stack as panel-fw: ESP32-S3 N16R8, ST7796 320x480
+Same hardware and stack as panel-fw: ESP32-S3 N8R8, ST7796 320x480
 over SPI, FT6336 touch, LovyanGFX + LVGL 9.6, synchronous
 `pushImage` flush (DMA flush is prohibited in this project family —
 see `src/main.cpp` in panel-fw).
 
-Build exactly like panel-fw (PlatformIO, `default_16MB.csv`, flash
-over USB; no Wi-Fi / OTA). The physical flash size is confirmed by
-the `Detected flash size` line printed by esptool on the first
-upload. Usage: see
+Build exactly like panel-fw (PlatformIO, `default_8MB.csv`, flash
+over USB; no Wi-Fi / OTA). Flash size is bootloader-verified 8 MB
+on the bench board (2026-12-07; the module marking says 16 MB —
+trust the bootloader, not the marking). Usage: see
 [`CALIB-INSTRUCTION.md`](CALIB-INSTRUCTION.md).
