@@ -231,6 +231,29 @@ static void go_tab(int idx) {
   g_pending_nav_sp = 0;
 }
 
+/* Root transition to a non-hub screen: the same stack reset a
+ * hub jump performs (nav_sp = 0, and the pending-restore record
+ * forced to 0 so a cancel cannot resurrect the old stack), for
+ * exits that must not leave the current screen on the back
+ * stack. First user: the PIN unlock screen's Cancel (B1 tail,
+ * 2026-12-07) — go(SCR_STANDBY) pushed PIN on every
+ * standby -> PIN -> Cancel cycle (+2 stack entries per cycle
+ * up to the cap of 16); a successful unlock already leaves via
+ * the SCR_MAIN root jump and clears the stack the same way. */
+static void go_root(int idx) {
+  if (!nav_can(idx)) {
+    Serial.printf("[panel-fw][cp] screen -> REFUSED (root %d)\n", idx);
+    return;
+  }
+  nav_sp = 0;
+  if (idx == nav_current()) {
+    g_pending_nav_sp = 0;
+    nav_cancel_pending(); refresh_ui(true); return;
+  }
+  nav_load(idx, 0);
+  g_pending_nav_sp = 0;
+}
+
 static void go_back(void) {
   int cur = nav_current();
   int sp_before = nav_sp;   /* depth a cancel of this request restores */
@@ -257,6 +280,11 @@ static void go_back(void) {
                                            * menu sub-lines, humidity, bar icons, pills */
 #define C_HEAT   lv_color_hex(0xF58220)   /* ecobee heating orange (full saturation;
                                            * official Lite render strokes over black: #C24C19) */
+#define C_COOL   lv_color_hex(0x4DA3FF)   /* bright cool blue for cool-STATE coloring
+                                           * only (UI report 2026-12-07: 8.0:1 on black,
+                                           * on par with C_HEAT, where C_CYAN measures
+                                           * 4.0:1). The chrome/selection accent stays
+                                           * C_CYAN; only state sites use C_COOL. */
 #define C_GREEN  lv_color_hex(0x7FD08A)
 #define C_RED    lv_color_hex(0xFF6B6B)
 #define BG_TOP   0x000000                 /* BLACK — corrected 2026-12-04: the blue background
@@ -505,7 +533,9 @@ static void make_droplet(lv_obj_t *p, int x, int y, lv_color_t col) {
  * around a small hub ring, in a 24x24 box centered on (cx,cy).
  * Petal outline points are computed once into static buffers
  * (lv_line keeps the pointer). */
-static void make_fan_icon(lv_obj_t *p, int cx, int cy, lv_color_t col) {
+/* If rec is non-NULL it receives the 5 line objects (4 blades +
+ * hub ring) so refresh can recolor the icon by fan state (F3). */
+static void make_fan_icon(lv_obj_t *p, int cx, int cy, lv_color_t col, lv_obj_t **rec) {
   static lv_point_precise_t blade[4][7];
   static lv_point_precise_t hub[9];
   static bool init = false;
@@ -532,9 +562,11 @@ static void make_fan_icon(lv_obj_t *p, int cx, int cy, lv_color_t col) {
   for (int k = 0; k < 4; k++) {
     lv_obj_t *l = mk_line(p, blade[k], 7, 2, col);
     lv_obj_set_pos(l, cx - 12, cy - 12);
+    if (rec) rec[k] = l;
   }
   lv_obj_t *h = mk_line(p, hub, 9, 2, col);
   lv_obj_set_pos(h, cx - 12, cy - 12);
+  if (rec) rec[4] = h;
 }
 
 /* weather icon for the main screen top-left slot (owner photo
@@ -661,6 +693,17 @@ static void make_title_header(lv_obj_t *scr, const char *title) {
  * all of them current with one write loop. */
 static lv_obj_t *bar_temp_lbls[24];
 static int bar_temp_count = 0;
+/* Running-state registries (F3, UI report 2026-12-07): one entry
+ * per built bar, in the same order as bar_temp_lbls — slot 0's
+ * temperature ring object, slot 1's fan line objects, and the
+ * page index the bar was built active for. refresh_ui recolors
+ * ring + label and the fan lines by actual demand; a bar whose
+ * own page is active keeps its filled-disc build colors (the
+ * page-active presentation wins on its own page). */
+static lv_obj_t *bar_ring_objs[24];
+static lv_obj_t *bar_fan_objs[24][5];
+static int bar_page_active[24];
+static int bar_reg_count = 0;
 
 static void make_bottom_bar(lv_obj_t *scr, int active) {
   static const int targets[4] = {SCR_SYSTEM, SCR_FAN, SCR_VOICE, SCR_MENU};
@@ -674,6 +717,8 @@ static void make_bottom_bar(lv_obj_t *scr, int active) {
   lv_obj_set_style_radius(bar, 0, 0);
   lv_obj_set_style_pad_all(bar, 0, 0);
   lv_obj_set_scrollable(bar, false);
+  int bi = (bar_reg_count < 24) ? bar_reg_count++ : -1;
+  if (bi >= 0) bar_page_active[bi] = active;
   for (int i = 0; i < 4; i++) {
     lv_obj_t *b = mk_btn(bar);
     lv_obj_set_size(b, 80, 48);
@@ -713,8 +758,9 @@ static void make_bottom_bar(lv_obj_t *scr, int active) {
       lv_obj_set_clickable(circ, false);
       lv_obj_t *tl = Lctr(circ, &font_m20, ic, "--");
       if (bar_temp_count < 24) bar_temp_lbls[bar_temp_count++] = tl;
+      if (bi >= 0) bar_ring_objs[bi] = circ;
     } else if (i == 1) {
-      make_fan_icon(b, 40, 24, ic);
+      make_fan_icon(b, 40, 24, ic, bi >= 0 ? bar_fan_objs[bi] : nullptr);
     } else if (i == 2) {
       Lctr(b, &font_icon24, ic, "\uE31D");
     } else {
@@ -735,10 +781,21 @@ static lv_obj_t *make_list(lv_obj_t *scr) {
   lv_obj_set_pos(list, 0, 78);
   style_plain_obj(list);
   lv_obj_set_scrollable(list, true);
-  lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_AUTO);
+  /* No visible scrollbar on the menu/list pages (UI report
+   * 2026-12-07: the Settings list showed a scrollbar although
+   * the page is a menu, not a document). Scrolling itself is
+   * unchanged — touch drag still moves the list; only the bar
+   * is not drawn. */
+  lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_OFF);
   lv_obj_set_layout(list, LV_LAYOUT_FLEX);
   lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
   lv_obj_set_style_pad_row(list, 0, 0);
+  /* Footnote clearance (same report: the last footnote line sat
+   * on the bottom bar's divider): the list ends flush at the
+   * bar (y=432), so give the column 16 px of bottom padding —
+   * scrolled to the end, the footnote keeps that gap above the
+   * bar instead of touching it. */
+  lv_obj_set_style_pad_bottom(list, 16, 0);
   return list;
 }
 
@@ -1211,7 +1268,7 @@ static void build_main(void) {
       }
       pts_r[n++] = {37, 27};
     }
-    mode_pill_half_l = mk_line(mode_btn, pts_l, 15, 2, C_CYAN);
+    mode_pill_half_l = mk_line(mode_btn, pts_l, 15, 2, C_COOL);
     mode_pill_half_r = mk_line(mode_btn, pts_r, 15, 2, C_HEAT);
     lv_obj_set_hidden(mode_pill_half_l, true);
     lv_obj_set_hidden(mode_pill_half_r, true);
@@ -1339,8 +1396,8 @@ static void build_adjust(void) {
   adj_h_val = LctrW(adj_dual, 0, 75 - lv_font_get_line_height(&font_44) / 2, 320,
                     &font_44, C_TEXT, "70");
   na_h.label = adj_h_val;
-  L(adj_dual, 20, 122, &font_icon, C_CYAN, "\uE3AC");
-  L(adj_dual, 56, 128, &font_b24, C_CYAN, "Cool");
+  L(adj_dual, 20, 122, &font_icon, C_COOL, "\uE3AC");
+  L(adj_dual, 56, 128, &font_b24, C_COOL, "Cool");
   stepper_btns_col(adj_dual, 20, 166, 46, &font_24, A_ADJC_M, A_ADJC_P, 234, 0x1668DC, nullptr, nullptr);
   adj_c_val = LctrW(adj_dual, 0, 189 - lv_font_get_line_height(&font_44) / 2, 320,
                     &font_44, C_TEXT, "76");
@@ -2123,7 +2180,7 @@ static void pin_cancel_cb(lv_event_t *e) {
     S.pin_mode = 0;
     go_back();                     /* back to Settings, do not push PIN (B1) */
   } else {
-    go(SCR_STANDBY);
+    go_root(SCR_STANDBY);          /* unlock cancel: root exit, do not push PIN (B1 tail) */
   }
 }
 static void build_pin(void) {
@@ -2313,6 +2370,23 @@ void refresh_ui(bool force) {
   int m = S.ui_mode;
   int eh = eff_heat();
   int ec = eff_cool();
+  /* Running state from demand (F3): the same formula and
+   * thresholds counters_tick() in main.cpp accrues the bench
+   * statistics on — Heat/Auto demand heat below eh - 0.3 F,
+   * Cool/Auto demand cool above ec + 0.3 F. PanelState stores
+   * only the combined prev_call, and only at the counters'
+   * 60 s cadence, so refresh derives the split here at its own
+   * 1 s cadence from the same inputs. -1 = sensor out
+   * (unknown), 0 idle, 1 heating, 2 cooling. Fan running is a
+   * call or a continuous fan setting — the same condition
+   * stat_fan_min accrues on. */
+  int run_state = -1;
+  if (sht_ok) {
+    bool heat_call = (m == 1 || m == 3) && rtf < eh - 0.3f;
+    bool cool_call = (m == 2 || m == 3) && rtf > ec + 0.3f;
+    run_state = heat_call ? 1 : (cool_call ? 2 : 0);
+  }
+  bool fan_running = (run_state > 0) || (S.fan_mode != 0);
   static const char *mode_en[4] = {"Off", "Heat", "Cool", "Auto"};
   static const char *mode_sb[4] = {"Off", "Heating", "Cooling", "Auto"};
   static const char *prof_names[7] = {"Home", "Away", "Sleep", "Manual", "Day", "Evening", "Night"};
@@ -2332,6 +2406,7 @@ void refresh_ui(bool force) {
     mix((hum_ok && isfinite(hum)) ? (long)(hum * 2.0f) : -1L);
     mix((tsl_ok && isfinite(luxv)) ? (long)(luxv / 10.0f) : -1L);
     mix(m); mix(eh); mix(ec); mix(S.fan_mode); mix(S.circ_min);
+    mix(run_state + 1); mix(fan_running ? 1 : 0);
     mix(S.active_profile); mix(S.profiles_on); mix(S.vac_on);
     mix(S.vac_days); mix(S.vac_h); mix(S.vac_c);
     mix(S.home_h); mix(S.home_c); mix(S.away_h); mix(S.away_c);
@@ -2365,16 +2440,40 @@ void refresh_ui(bool force) {
     }
   }
 
+  /* ---------- hub bar running-state colors (F3) ----------
+   * Slot 0's ring + label and slot 1's fan follow what is
+   * actually running, not the selected mode: heating C_HEAT,
+   * cooling C_COOL, idle muted; the fan is bright while it
+   * runs, muted while it does not. A bar built active for its
+   * own page (filled light disc in slot 0 or 1) keeps its
+   * build colors — the page-active presentation wins there. */
+  {
+    lv_color_t run_col = (run_state == 1) ? C_HEAT : (run_state == 2) ? C_COOL : C_MUT;
+    lv_color_t fan_col = fan_running ? C_TEXT : C_MUT;
+    for (int i = 0; i < bar_reg_count; i++) {
+      if (bar_page_active[i] != 0 && bar_ring_objs[i]) {
+        lv_obj_set_style_border_color(bar_ring_objs[i], run_col, 0);
+        lv_obj_set_style_text_color(bar_temp_lbls[i], run_col, 0);
+      }
+      if (bar_page_active[i] != 1) {
+        for (int k = 0; k < 5; k++) {
+          if (bar_fan_objs[i][k]) lv_obj_set_style_line_color(bar_fan_objs[i][k], fan_col, 0);
+        }
+      }
+    }
+  }
+
   if (act == g_scr[SCR_MAIN] || act == g_scr[SCR_STANDBY]) {
     /* ---------- MAIN (ecobee frame: mode pill, humidity, big number) ---------- */
     lv_label_set_text(lbl_mode_pill, mode_en[m]);   /* pill size is fixed at build; only the word changes */
     { /* pill colors follow the mode (owner spec 2026-12-07):
-       * Heat = heat orange, Cool = accent blue, Off = white,
-       * border and text alike. Auto keeps white text and the
-       * two-tone outline built into the pill (left half blue,
-       * right half orange); the native border steps aside
-       * (width 0) while the halves are shown. */
-      lv_color_t pc = (m == 1) ? C_HEAT : (m == 2) ? C_CYAN : C_TEXT;
+       * Heat = heat orange, Cool = bright cool blue (C_COOL,
+       * the cool-state color — not the darker chrome accent),
+       * Off = white, border and text alike. Auto keeps white
+       * text and the two-tone outline built into the pill (left
+       * half C_COOL, right half orange); the native border
+       * steps aside (width 0) while the halves are shown. */
+      lv_color_t pc = (m == 1) ? C_HEAT : (m == 2) ? C_COOL : C_TEXT;
       bool auto_mode = (m == 3);
       lv_obj_set_style_border_width(mode_pill_btn, auto_mode ? 0 : 2, 0);
       if (!auto_mode) lv_obj_set_style_border_color(mode_pill_btn, pc, 0);
@@ -2395,9 +2494,9 @@ void refresh_ui(bool force) {
         lv_obj_set_hidden(sp_pill, true);
       } else {
         lv_obj_set_hidden(sp_pill, false);
-        uint32_t acc = (m == 1) ? 0xF58220 : (m == 2) ? 0x1668DC : 0xFFFFFF;
-        lv_obj_set_style_border_color(sp_pill, lv_color_hex(acc), LV_PART_MAIN);
-        lv_obj_set_style_text_color(sp_val, lv_color_hex(acc), LV_PART_MAIN);
+        lv_color_t acc = (m == 1) ? C_HEAT : (m == 2) ? C_COOL : C_TEXT;
+        lv_obj_set_style_border_color(sp_pill, acc, LV_PART_MAIN);
+        lv_obj_set_style_text_color(sp_val, acc, LV_PART_MAIN);
         if (m == 1) {
           lv_obj_set_style_text_color(sp_icon, C_HEAT, LV_PART_MAIN);
           lv_label_set_text(sp_icon, "\uE80E");
@@ -2405,7 +2504,7 @@ void refresh_ui(bool force) {
           lv_obj_align(sp_val, LV_ALIGN_CENTER, 12, 0);
           snprintf(buf, sizeof(buf), "%d", eh);
         } else if (m == 2) {
-          lv_obj_set_style_text_color(sp_icon, C_CYAN, LV_PART_MAIN);
+          lv_obj_set_style_text_color(sp_icon, C_COOL, LV_PART_MAIN);
           lv_label_set_text(sp_icon, "\uE3AC");
           lv_obj_set_hidden(sp_icon, false);
           lv_obj_align(sp_val, LV_ALIGN_CENTER, 12, 0);
@@ -2441,9 +2540,9 @@ void refresh_ui(bool force) {
       lv_obj_set_hidden(adj_single, false);
       lv_obj_set_hidden(adj_dual, true);
       num_show(&na_val, (m == 2) ? ec : eh, snap);
-      uint32_t acc = (m == 2) ? 0x1668DC : 0xF58220;
-      lv_obj_set_style_border_color(adj_m_btn, lv_color_hex(acc), LV_PART_MAIN);
-      lv_obj_set_style_border_color(adj_p_btn, lv_color_hex(acc), LV_PART_MAIN);
+      lv_color_t acc = (m == 2) ? C_COOL : C_HEAT;
+      lv_obj_set_style_border_color(adj_m_btn, acc, LV_PART_MAIN);
+      lv_obj_set_style_border_color(adj_p_btn, acc, LV_PART_MAIN);
     }
     lv_label_set_text(adj_note, S.vac_on ? "Vacation setpoint" : "Hold until I change it manually");
   }
