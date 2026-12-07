@@ -1,5 +1,7 @@
 /* Panel FULL UI — ESP32-S3 + ST7796U + FT6336U
- * Arduino + LovyanGFX (real display/touch drivers) + LVGL 9. No ESPHome.
+ * Arduino + LVGL 9. Display output: esp_lcd SPI DMA by default,
+ * LovyanGFX synchronous flush as compile-time fallback (below).
+ * No ESPHome.
  * Full port of firmware/panel-ui-s3.yaml (22 screens).
  *
  * No Wi-Fi / HA / OTA (owner's rule): flashing by USB, all state is
@@ -8,24 +10,31 @@
  * source, time-dependent behavior stays inert — same as the ESPHome
  * build behaved while its SNTP clock was invalid.
  *
- * Display glue: LGFX pin config comes from panel-fw-test (correct
- * colors and touch map on the real panel). The flush swaps the
- * RGB565 bytes IN PLACE with lv_draw_sw_rgb565_swap, then pushes
- * the buffer with the SYNCHRONOUS tft.pushImage() between
- * startWrite()/endWrite() and signals flush_ready(). DMA flush
+ * Display glue: the default output path is esp_lcd (ESP-IDF) SPI
+ * with a DMA queue at 80 MHz — panel-dma-fw backend C, ported
+ * here after the owner's live bench run 2026-12-07 (full redraw
+ * 128 ms -> 60 ms against the old sync path, pattern clean even
+ * on the bench's loose Dupont wiring; the finished panel sits on
+ * one PCB inside its enclosure, so the wiring argument against
+ * 80 MHz does not apply to it). Panel init is the manual ST7796
+ * sequence copied byte-for-byte from panel-dma-fw (= LovyanGFX
+ * Panel_ST7796 list0, gamma set B + INVON). PANEL_FLUSH_ESP_LCD_DMA
+ * below selects the path; = 0 restores the previous LovyanGFX
+ * synchronous flush, unchanged, as a one-line fallback.
+ *
+ * The fallback flush swaps the RGB565 bytes IN PLACE with
+ * lv_draw_sw_rgb565_swap, then pushes the buffer with the
+ * SYNCHRONOUS tft.pushImage() between startWrite()/endWrite()
+ * and signals flush_ready(). DMA flush through LovyanGFX
  * (pushImageDMA) is PROHIBITED in this project: decoded from a
  * hardware backtrace 2026-12-04 — LovyanGFX _alloc_dmadesc
  * returns NULL unchecked on this memory configuration and the
- * first flush panics (StoreProhibited at NULL+4). Synchronous
- * pushImage only. The LovyanGFX "canon" flush (lgfx::swap565_t
- * at transfer time + endWrite() before flush_ready) is likewise
- * banned: that build came up with a permanently black screen on
- * the real panel. Do not "fix" this flush back to any vendor
- * pattern without a bench in front of you. SPI runs at 40 MHz
- * (kept from the cleanup pass): the bench is wired with loose
- * Dupont jumpers, and 80 MHz over them is the best-fitting
- * explanation for the end-of-transfer garbage blocks the owner
- * photographed on the right side of the panel.
+ * first flush panics (StoreProhibited at NULL+4). The LovyanGFX
+ * "canon" flush (lgfx::swap565_t at transfer time + endWrite()
+ * before flush_ready) is likewise banned: that build came up
+ * with a permanently black screen on the real panel. Do not
+ * "fix" the fallback flush back to any vendor pattern without a
+ * bench in front of you.
  */
 
 #include <Arduino.h>
@@ -38,6 +47,29 @@
 #include <lvgl.h>
 #include <math.h>
 #include "ui.h"
+
+/* ================= display output path selection =================
+ * 1 (default): esp_lcd SPI DMA flush at PANEL_LCD_SPI_HZ —
+ * panel-dma-fw backend C, bench-proven 2026-12-07.
+ * 0: LovyanGFX synchronous pushImage flush (the previous
+ * production path), byte-for-byte unchanged. If the bench ever
+ * shows a black screen on the DMA path, flip this one define to
+ * 0 and rebuild — no other change is needed. */
+#ifndef PANEL_FLUSH_ESP_LCD_DMA
+#define PANEL_FLUSH_ESP_LCD_DMA 1
+#endif
+
+/* SPI clock of the esp_lcd path, in one place on purpose:
+ * 80000000 for the enclosure build; 40000000 is the one-line
+ * retreat if a wiring change ever revives right-edge garbage. */
+#define PANEL_LCD_SPI_HZ 80000000u
+
+#if PANEL_FLUSH_ESP_LCD_DMA
+#include "driver/gpio.h"
+#include "driver/spi_master.h"
+#include "driver/ledc.h"
+#include "esp_lcd_panel_io.h"
+#endif
 
 /* ================= LovyanGFX device (from panel-fw-test) ================= */
 class LGFX : public lgfx::LGFX_Device {
@@ -118,9 +150,12 @@ static LGFX tft;
 static lv_display_t *g_disp = nullptr;
 
 /* ================= perf instrumentation =================
- * [perf] timing split: "transfer" = time inside tft.pushImage in
- * disp_flush; "render" = the rest of the lv_timer_handler call
- * (handler time minus the transfer that happened inside it). One
+ * [perf] timing split: "transfer" = the display path's wire time
+ * (fallback: inside tft.pushImage in disp_flush; esp_lcd: DMA
+ * queue -> on_color_trans_done, accumulated in the callback);
+ * "render" = the rest of the lv_timer_handler call (handler time
+ * minus the in-handler transfer cost — for esp_lcd that cost is
+ * the queueing inside disp_flush, the wire time runs async). One
  * summary line every 5 s in loop(). PERF_LOG 0 strips it all. */
 #if PERF_LOG
 static uint32_t g_perf_xfer_total_us = 0;  /* monotonic: loop() deltas it per handler call */
@@ -135,6 +170,217 @@ static const uint32_t SCR_W = 320;
 static const uint32_t SCR_H = 480;
 static const uint32_t BUF_LINES = 40;
 
+#if PANEL_FLUSH_ESP_LCD_DMA
+/* ================= esp_lcd SPI + DMA queue (panel-dma-fw backend C) ================= */
+static const int PIN_SCK = 18, PIN_MOSI = 21, PIN_CS = 5, PIN_DC = 10;
+static const int PIN_RST = 12, PIN_LED = 11;
+static const int PIN_T_SDA = 8, PIN_T_SCL = 9, PIN_T_INT = 13, PIN_T_RST = 14;
+
+static esp_lcd_panel_io_handle_t g_io = nullptr;
+
+/* Pending-transfer attribution: LVGL flushes complete in FIFO
+ * order, so a small ring of (start time, is_last) pairs is enough
+ * to time every DMA transfer in the done callback. */
+struct PendItem { uint32_t t0; bool is_last; };
+static volatile PendItem g_pend[16];
+static volatile uint8_t g_pend_head = 0;  /* ISR pops */
+static volatile uint8_t g_pend_tail = 0;  /* flush pushes */
+
+static bool IRAM_ATTR lcd_done_cb(esp_lcd_panel_io_handle_t io,
+                                  esp_lcd_panel_io_event_data_t *edata,
+                                  void *user_ctx) {
+  (void)io; (void)edata;
+  lv_display_t *disp = (lv_display_t *)user_ctx;
+  if (g_pend_head != g_pend_tail) {
+    uint32_t pt0 = g_pend[g_pend_head].t0;        /* field copy: g_pend is volatile */
+    bool plast = g_pend[g_pend_head].is_last;
+    g_pend_head = (g_pend_head + 1) & 15;
+#if PERF_LOG
+    uint32_t dt = micros() - pt0;
+    g_perf_win_xfer_sum += dt;
+    if (dt > g_perf_win_xfer_max) g_perf_win_xfer_max = dt;
+    g_perf_win_bands++;
+    if (plast) {
+      g_perf_win_frames++;
+      perf_screen_done();   /* records only (plain stores), the
+                             * dma-fw note_frame_done pattern */
+    }
+#else
+    (void)pt0; (void)plast;
+#endif
+  }
+  lv_display_flush_ready(disp);
+  return false;
+}
+
+/* --- backlight on GPIO11 via LEDC (this path has no LovyanGFX
+ * Light_PWM): same pin, same 44100 Hz, channel 7 as in the LGFX
+ * config, duty = the engine's 0..255 byte at 8-bit resolution. --- */
+static void bl_ledc_init(void) {
+  ledc_timer_config_t timer = {};
+  timer.speed_mode = LEDC_LOW_SPEED_MODE;
+  timer.duty_resolution = LEDC_TIMER_8_BIT;
+  timer.timer_num = LEDC_TIMER_0;
+  timer.freq_hz = 44100;
+  timer.clk_cfg = LEDC_AUTO_CLK;
+  ledc_timer_config(&timer);
+  ledc_channel_config_t ch = {};
+  ch.gpio_num = PIN_LED;
+  ch.speed_mode = LEDC_LOW_SPEED_MODE;
+  ch.channel = LEDC_CHANNEL_7;
+  /* intr_type left zeroed: deprecated in this IDF, driver-managed */
+  ch.timer_sel = LEDC_TIMER_0;
+  ch.duty = 0;                       /* dark until the panel is initialized */
+  ch.hpoint = 0;
+  ledc_channel_config(&ch);
+}
+static void bl_set(uint8_t duty) {
+  ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_7, duty);
+  ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_7);
+}
+
+static void lcd_cmd(uint8_t cmd, const uint8_t *data, size_t n, uint32_t delay_ms) {
+  esp_lcd_panel_io_tx_param(g_io, cmd, data, n);
+  if (delay_ms) delay(delay_ms);
+}
+#define LCD_CMD1(cmd, v, dly) do { const uint8_t _v = (v); lcd_cmd((cmd), &_v, 1, (dly)); } while (0)
+#define LCD_CMDN(cmd, arr, dly) lcd_cmd((cmd), (arr), sizeof(arr), (dly))
+
+/* Manual ST7796 init = LovyanGFX Panel_ST7796 list0 (set B),
+ * byte for byte, in the list's own order, plus the registers
+ * LovyanGFX writes around it: COLMOD 0x55 (RGB565), MADCTL 0x08
+ * (rotation 0 | BGR, per Panel_LCD::update_madctl with
+ * rgb_order=false) and INVON (cfg.invert=true). Copied from
+ * panel-dma-fw, where backends B/C ran exactly this on the real
+ * panel. Needs g_disp to exist: it is the done callback's
+ * user_ctx, so setup() calls this after lv_display_create(). */
+static void esp_panel_init(uint32_t pclk_hz) {
+  /* hardware reset on GPIO12 (active low) */
+  pinMode(PIN_RST, OUTPUT);
+  digitalWrite(PIN_RST, HIGH); delay(5);
+  digitalWrite(PIN_RST, LOW);  delay(20);
+  digitalWrite(PIN_RST, HIGH); delay(120);
+
+  spi_bus_config_t buscfg = {};
+  buscfg.mosi_io_num = (gpio_num_t)PIN_MOSI;
+  buscfg.miso_io_num = GPIO_NUM_NC;
+  buscfg.sclk_io_num = (gpio_num_t)PIN_SCK;
+  buscfg.quadwp_io_num = -1;
+  buscfg.quadhd_io_num = -1;
+  buscfg.max_transfer_sz = SCR_W * BUF_LINES * 2;
+  ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO));
+
+  esp_lcd_panel_io_spi_config_t io_cfg = {};
+  io_cfg.dc_gpio_num = (gpio_num_t)PIN_DC;
+  io_cfg.cs_gpio_num = (gpio_num_t)PIN_CS;
+  io_cfg.pclk_hz = pclk_hz;
+  io_cfg.lcd_cmd_bits = 8;
+  io_cfg.lcd_param_bits = 8;
+  io_cfg.spi_mode = 0;
+  io_cfg.trans_queue_depth = 10;
+  io_cfg.on_color_trans_done = lcd_done_cb;
+  io_cfg.user_ctx = g_disp;
+  ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)SPI2_HOST, &io_cfg, &g_io));
+
+  static const uint8_t B6[]  = {0x80, 0x22, 0x3B};
+  static const uint8_t E8[]  = {0x40, 0x8A, 0x00, 0x00, 0x29, 0x19, 0xA5, 0x33};
+  static const uint8_t E0B[] = {0xF0, 0x09, 0x0B, 0x06, 0x04, 0x15, 0x2F,
+                                0x54, 0x42, 0x3C, 0x17, 0x14, 0x18, 0x1B};
+  static const uint8_t E1B[] = {0xE0, 0x09, 0x0B, 0x06, 0x04, 0x03, 0x2B,
+                                0x43, 0x42, 0x3B, 0x16, 0x14, 0x17, 0x1B};
+  LCD_CMD1(0xF0, 0xC3, 0);            /* CSCON: enable extension part I */
+  LCD_CMD1(0xF0, 0x96, 0);            /* CSCON: enable extension part II */
+  LCD_CMD1(0xB4, 0x01, 0);            /* INVCTR: 1-dot inversion */
+  LCD_CMDN(0xB6, B6, 0);              /* DFUNCTR */
+  LCD_CMDN(0xE8, E8, 0);              /* DOCA */
+  LCD_CMD1(0xC1, 0x06, 0);            /* PWCTR2 */
+  LCD_CMD1(0xC2, 0xA7, 0);            /* PWCTR3 */
+  LCD_CMD1(0xC5, 0x18, 120);          /* VMCTR (VCOM), list0 delay 120 */
+  LCD_CMDN(0xE0, E0B, 0);             /* GMCTRP1 (set B gamma) */
+  LCD_CMDN(0xE1, E1B, 120);           /* GMCTRN1, list0 delay 120 */
+  LCD_CMD1(0xF0, 0x3C, 0);            /* CSCON: disable part I */
+  LCD_CMD1(0xF0, 0x69, 0);            /* CSCON: disable part II */
+  LCD_CMD1(0x3A, 0x55, 0);            /* COLMOD: RGB565 */
+  LCD_CMD1(0x36, 0x08, 0);            /* MADCTL: rotation 0 | BGR */
+  lcd_cmd(0x21, nullptr, 0, 0);       /* INVON */
+  lcd_cmd(0x11, nullptr, 0, 130);     /* SLPOUT, list0 delay 130 */
+  lcd_cmd(0x38, nullptr, 0, 0);       /* IDMOFF */
+  lcd_cmd(0x29, nullptr, 0, 0);       /* DISPON */
+
+  bl_set(217);                        /* backlight 85%, as the old setBrightness(217) */
+}
+
+/* --- touch: raw I2C FT6336 reader (panel-dma-fw's, shared there
+ * by all backends). In this path the LovyanGFX device is never
+ * initialized, so its FT5x06 driver cannot run; the raw reader
+ * talks to the same chip at the same address on the same pins
+ * (Wire: SDA 8, SCL 9 @400 kHz, INT 13, RST 14) and returns the
+ * same native 320x480 coordinates the LGFX touch config maps. --- */
+static void ft6336_init(void) {
+  pinMode(PIN_T_RST, OUTPUT);
+  digitalWrite(PIN_T_RST, HIGH); delay(5);
+  digitalWrite(PIN_T_RST, LOW);  delay(20);       /* vendor reset: 1 -> 0 (20 ms) -> 1 */
+  digitalWrite(PIN_T_RST, HIGH);
+  pinMode(PIN_T_INT, INPUT);
+  Wire.begin(PIN_T_SDA, PIN_T_SCL, 400000);
+  delay(300);                                     /* vendor post-reset settle */
+}
+
+static bool ft6336_read(uint16_t *px, uint16_t *py) {
+  Wire.beginTransmission(0x38);
+  Wire.write(0x02);                               /* TD_STATUS, then point 1 follows */
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(0x38, 5) != 5) return false;
+  uint8_t b[5];
+  for (int i = 0; i < 5; i++) b[i] = Wire.read();
+  if ((b[0] & 0x0F) == 0) return false;
+  uint32_t x = (((uint32_t)b[1] & 0x0F) << 8) | b[2];
+  uint32_t y = (((uint32_t)b[3] & 0x0F) << 8) | b[4];
+  *px = (uint16_t)(x > 319 ? 319 : x);
+  *py = (uint16_t)(y > 479 ? 479 : y);
+  return true;
+}
+#endif /* PANEL_FLUSH_ESP_LCD_DMA */
+
+/* The one brightness actuator both paths share: the backlight
+ * engine (and setup's boot level) speaks in a 0..255 byte; each
+ * path applies it through its own driver. */
+static void panel_set_brightness(uint8_t b) {
+#if PANEL_FLUSH_ESP_LCD_DMA
+  bl_set(b);
+#else
+  tft.setBrightness(b);
+#endif
+}
+
+#if PANEL_FLUSH_ESP_LCD_DMA
+static void disp_flush(lv_display_t *display, const lv_area_t *area, uint8_t *data) {
+  uint32_t w = lv_area_get_width(area);
+  uint32_t h = lv_area_get_height(area);
+  lv_draw_sw_rgb565_swap(data, w * h);            /* panel wants swapped RGB565 */
+#if PERF_LOG
+  uint32_t sync_t0 = micros();
+#endif
+  uint8_t caset[4] = {(uint8_t)(area->x1 >> 8), (uint8_t)area->x1,
+                      (uint8_t)(area->x2 >> 8), (uint8_t)area->x2};
+  uint8_t raset[4] = {(uint8_t)(area->y1 >> 8), (uint8_t)area->y1,
+                      (uint8_t)(area->y2 >> 8), (uint8_t)area->y2};
+  esp_lcd_panel_io_tx_param(g_io, 0x2A, caset, 4);
+  esp_lcd_panel_io_tx_param(g_io, 0x2B, raset, 4);
+  uint8_t nt = (g_pend_tail + 1) & 15;
+  if (nt != g_pend_head) {                        /* ring full: drop timing, never block */
+    g_pend[g_pend_tail].t0 = micros();
+    g_pend[g_pend_tail].is_last = lv_display_flush_is_last(display);
+    g_pend_tail = nt;
+  }
+  esp_lcd_panel_io_tx_color(g_io, 0x2C, data, w * h * 2);
+#if PERF_LOG
+  g_perf_xfer_total_us += micros() - sync_t0;     /* queueing cost; wire time lands in lcd_done_cb */
+#endif
+  /* flush_ready comes from lcd_done_cb when the DMA transfer
+   * actually completes — LVGL must not reuse this buffer sooner. */
+}
+#else
 static void disp_flush(lv_display_t *display, const lv_area_t *area, uint8_t *data) {
   uint32_t w = lv_area_get_width(area);
   uint32_t h = lv_area_get_height(area);
@@ -158,10 +404,15 @@ static void disp_flush(lv_display_t *display, const lv_area_t *area, uint8_t *da
   lv_display_flush_ready(display);
   tft.endWrite();                                  /* close the transaction after ready */
 }
+#endif /* PANEL_FLUSH_ESP_LCD_DMA */
 
 static void touch_read(lv_indev_t *indev, lv_indev_data_t *data) {
   uint16_t x = 0, y = 0;
+#if PANEL_FLUSH_ESP_LCD_DMA
+  if (ft6336_read(&x, &y)) {
+#else
   if (tft.getTouch(&x, &y)) {
+#endif
     data->state = LV_INDEV_STATE_PRESSED;
     data->point.x = x;
     data->point.y = y;
@@ -567,7 +818,7 @@ static void backlight_tick(void) {
                       : (fabsf(target - S.bright_cur) > 0.03f);
   if (apply) {
     S.bright_cur = target;
-    tft.setBrightness(tgt_byte);
+    panel_set_brightness(tgt_byte);
   }
 }
 
@@ -638,7 +889,8 @@ void setup(void) {
    * watchdog vs brownout), then a [cp] line after every init
    * stage (plus one per screen inside build_all_screens), so a
    * crash or hang localizes from a single monitor log. */
-  Serial.printf("[panel-fw] boot — full UI build 1.2 (LovyanGFX + LVGL9, no ESPHome), build %s %s\n",
+  Serial.printf("[panel-fw] boot — full UI build 1.2 (LVGL9, display: %s, no ESPHome), build %s %s\n",
+                PANEL_FLUSH_ESP_LCD_DMA ? "esp_lcd DMA" : "LovyanGFX sync",
                 __DATE__, __TIME__);
   Serial.printf("[panel-fw][cp] reset reason: %d (%s) (1=poweron 3=sw 4=panic 5=int-wdt 6=task-wdt 7=wdt 9=brownout)\n",
                 (int)esp_reset_reason(), reset_reason_str());
@@ -651,6 +903,11 @@ void setup(void) {
   validate_state();
   Serial.printf("[panel-fw][cp] state loaded\n");
 
+#if PANEL_FLUSH_ESP_LCD_DMA
+  bl_ledc_init();                        /* GPIO11 PWM ready, duty 0 until panel init */
+  ft6336_init();                         /* touch: raw FT6336 on Wire (SDA 8, SCL 9) */
+  Serial.printf("[panel-fw][cp] backlight+touch ready (esp_lcd path; panel IO after display create)\n");
+#else
   tft.init();
   Serial.printf("[panel-fw][cp] display init done\n");
   tft.setRotation(0);                    /* portrait 320x480, connector on top.
@@ -659,6 +916,7 @@ void setup(void) {
   tft.setBrightness(217);                /* 85% until the engine takes over */
   Serial.printf("[panel-fw] panel %ldx%ld rotation %d\n",
                 (long)tft.width(), (long)tft.height(), tft.getRotation());
+#endif
 
   wire1_begin();                         /* aux bus: SHT40 + TSL2591 */
   tsl_probe();
@@ -669,8 +927,18 @@ void setup(void) {
   lv_tick_set_cb(tick_millis_cb);
   Serial.printf("[panel-fw][cp] lv_init done\n");
 
+#if PANEL_FLUSH_ESP_LCD_DMA
+  g_disp = lv_display_create(SCR_W, SCR_H);
+#else
   g_disp = lv_display_create(tft.width(), tft.height());
+#endif
   lv_display_set_flush_cb(g_disp, disp_flush);
+#if PANEL_FLUSH_ESP_LCD_DMA
+  esp_panel_init(PANEL_LCD_SPI_HZ);      /* needs g_disp: the done callback's user_ctx */
+  Serial.printf("[panel-fw][cp] display init done\n");
+  Serial.printf("[panel-fw] panel %ux%u rotation 0 (esp_lcd DMA, SPI %u MHz)\n",
+                (unsigned)SCR_W, (unsigned)SCR_H, (unsigned)(PANEL_LCD_SPI_HZ / 1000000u));
+#endif
   /* Partial draw buffers in internal (DMA-capable) RAM */
   static uint8_t *buf1 = (uint8_t *)heap_caps_malloc(SCR_W * BUF_LINES * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
   static uint8_t *buf2 = (uint8_t *)heap_caps_malloc(SCR_W * BUF_LINES * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
