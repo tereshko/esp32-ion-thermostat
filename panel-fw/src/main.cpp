@@ -11,13 +11,15 @@
  * build behaved while its SNTP clock was invalid.
  *
  * Display glue: the default output path is esp_lcd (ESP-IDF) SPI
- * with a DMA queue at 80 MHz — panel-dma-fw backend C, ported
- * here after the owner's live bench run 2026-12-07 (full redraw
- * 128 ms -> 60 ms against the old sync path, pattern clean even
- * on the bench's loose Dupont wiring; the finished panel sits on
- * one PCB inside its enclosure, so the wiring argument against
- * 80 MHz does not apply to it). Panel init is the manual ST7796
- * sequence copied byte-for-byte from panel-dma-fw (= LovyanGFX
+ * with a DMA queue — panel-dma-fw backend C, ported here after
+ * the owner's live bench run 2026-12-07 (full redraw 128 ms ->
+ * 60 ms against the old sync path). The clock ships at 40 MHz
+ * (PANEL_LCD_SPI_HZ below): at 80 MHz the bench panel showed
+ * intermittent transfer artifacts over its loose Dupont wiring
+ * while 40 MHz runs clean; 80 MHz stays the target for the
+ * finished panel, which sits on one PCB with short traces.
+ * Panel init is the manual ST7796 sequence copied byte-for-byte
+ * from panel-dma-fw (= LovyanGFX
  * Panel_ST7796 list0, gamma set B + INVON). PANEL_FLUSH_ESP_LCD_DMA
  * below selects the path; = 0 restores the previous LovyanGFX
  * synchronous flush, unchanged, as a one-line fallback.
@@ -67,10 +69,14 @@
 #define PANEL_FLUSH_ESP_LCD_DMA 1
 #endif
 
-/* SPI clock of the esp_lcd path, in one place on purpose:
- * 80000000 for the enclosure build; 40000000 is the one-line
- * retreat if a wiring change ever revives right-edge garbage. */
-#define PANEL_LCD_SPI_HZ 80000000u
+/* SPI clock of the esp_lcd path, in one place on purpose.
+ * 40000000 is the bench-proven default (owner's bench,
+ * 2026-12-07): at 80 MHz the DMA build showed intermittent
+ * transfer artifacts over the bench's Dupont wiring, while
+ * 40 MHz runs clean. 80 MHz remains the target for the final
+ * PCB, where the display sits on short board traces instead of
+ * loose wires — raising this one define is the whole change. */
+#define PANEL_LCD_SPI_HZ 40000000u
 
 #if PANEL_FLUSH_ESP_LCD_DMA
 #include "driver/gpio.h"
@@ -425,7 +431,7 @@ static void disp_flush(lv_display_t *display, const lv_area_t *area, uint8_t *da
   esp_lcd_panel_io_tx_color(g_io, 0x2C, data, w * h * 2);
   /* Wait until this flush's pixel DMA has actually completed
    * (lcd_done_cb posts the semaphore from the completion ISR).
-   * A strip is 25 600 B — 2.6 ms on the wire at 80 MHz — so the
+   * A strip is 25 600 B — 5.2 ms on the wire at 40 MHz — so the
    * 100 ms timeout is a watchdog, not a schedule: if a completion
    * were ever lost, the UI degrades to one logged hitch instead
    * of freezing mid-frame on LVGL's `while (disp->flushing);`. */

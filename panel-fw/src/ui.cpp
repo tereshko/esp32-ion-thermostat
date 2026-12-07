@@ -50,7 +50,7 @@ int eff_cool(void) { return S.vac_on ? S.vac_c : S.cool_sp; }
  *   go_back() the X button: pops the stack; empty stack = home.
  * Loading the main screen or any hub page is a root jump and
  * clears the stack, so X on a hub page goes home. Explicit home
- * transitions (Adjust Done, PIN ok, door buttons) ride go(MAIN)
+ * transitions (PIN ok, door buttons) ride go(MAIN)
  * and inherit the clear.
  *
  * The decision and stack update happen immediately in the event
@@ -328,6 +328,21 @@ static lv_obj_t *Lwrap(lv_obj_t *p, int x, int y, int w, const char *txt) {
   lv_obj_t *l = L(p, x, y, &font_18, C_DIM, txt);
   lv_obj_set_width(l, w);
   lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+  return l;
+}
+
+/* List footnote rule (owner defect 2026-12-07: the Sensors note
+ * sat glued to the last row's divider). make_list is a flex
+ * column with pad_row 0, so a plain label after the rows lands
+ * flush against the last divider. Every footnote under a list
+ * goes through this helper: a 14 px gap above it (a top margin —
+ * flex ignores set_pos on its children, so the x/y passed to
+ * Lwrap do nothing inside a list), the text inset 16 px to
+ * align with the row names, and a 288 px block. */
+static lv_obj_t *Lfootnote(lv_obj_t *list, const char *txt) {
+  lv_obj_t *l = Lwrap(list, 0, 0, 288, txt);
+  lv_obj_set_style_margin_top(l, 14, 0);
+  lv_obj_set_style_pad_left(l, 16, 0);
   return l;
 }
 
@@ -1025,7 +1040,7 @@ static lv_obj_t *step_val(lv_obj_t *p, int x, int y, int w, const lv_font_t *f, 
 }
 
 /* ================= dynamic widget handles (refresh targets) ================= */
-static lv_obj_t *lbl_mode_pill, *lbl_hum, *lbl_big, *mode_btn_g;
+static lv_obj_t *lbl_mode_pill, *lbl_hum, *lbl_big;
 static Picker pk_main_mode, pk_sys_mode, pk_sys_com, pk_fan_circ;
 static lv_obj_t *sp_pill, *sp_icon, *sp_val;
 static lv_obj_t *sys_mode_val, *sys_com_val, *sys_status;
@@ -1060,7 +1075,8 @@ static NumAnim na_val{&adj_d_val, nullptr}, na_h{&adj_d_h, nullptr}, na_c{&adj_d
  * photo misread this mark as a gear and a whole Quick Changes
  * branch grew from that; the hub's System page covers quick
  * changes, no separate entry is invented), mode pill (opens the
- * modal mode picker), eco sphere (comfort), hamburger (opens
+ * modal mode picker), microphone (opens the Voice screen;
+ * crossed out while the mic is not connected), hamburger (opens
  * the Main Menu hub at its System page). Humidity in accent
  * blue with a droplet under the top row; the current
  * temperature HUGE and light (Nunito Light 128, bare number, no
@@ -1088,6 +1104,13 @@ static lv_obj_t *ghost_btn(lv_obj_t *p, int x, int y, int w, int h) {
   return b;
 }
 
+/* Microphone state — the single flag the main-screen header
+ * icon and the Voice screen both read. The SPH0645 is not
+ * wired in this build, so it starts false (header mic muted
+ * and crossed out, Voice screen on its stub text); the voice
+ * stage flips it when the mic comes online and both follow. */
+static bool g_mic_connected = false;
+
 static void build_main(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_MAIN] = scr;
@@ -1101,28 +1124,32 @@ static void build_main(void) {
   make_weather_icon(wx, 32, 23, C_TEXT);
   lv_obj_add_event_cb(wx, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_WEATHER);
 
-  /* slot 2: mode pill, centered on x=120 (refresh keeps it
-   * centered as its width follows the mode word) */
+  /* slot 2: mode pill, centered on x=120, ONE fixed size for
+   * every mode (owner defect 2026-12-07: the width followed the
+   * mode word, so the pill jumped on every mode change). 74 px
+   * is the widest word's former width ("Heat"/"Auto"), so the
+   * padding is unchanged; refresh only swaps the label text,
+   * which Lctr keeps centered in the fixed pill. */
   lv_obj_t *mode_btn = mk_btn(scr);
-  mode_btn_g = mode_btn;
   lv_obj_set_size(mode_btn, 74, 28); lv_obj_set_pos(mode_btn, 83, 17);
   style_pill(mode_btn, 0xFFFFFF);
   lv_obj_set_style_border_width(mode_btn, 2, 0);
   lbl_mode_pill = Lctr(mode_btn, &font_m20, C_TEXT, "Heat");
   lv_obj_add_event_cb(mode_btn, mode_pill_cb, LV_EVENT_CLICKED, nullptr);
 
-  /* eco sphere: gradient circle, opens Comfort profiles (our eco+) */
-  lv_obj_t *eco = mk_btn(scr);
-  lv_obj_set_size(eco, 28, 28); lv_obj_set_pos(eco, 186, 17);
-  lv_obj_set_style_radius(eco, LV_RADIUS_CIRCLE, 0);
-  lv_obj_set_style_border_width(eco, 0, 0);
-  lv_obj_set_style_shadow_width(eco, 0, 0);
-  lv_obj_set_style_pad_all(eco, 0, 0);
-  lv_obj_set_style_bg_color(eco, lv_color_hex(0x3E8FE8), 0);
-  lv_obj_set_style_bg_grad_color(eco, lv_color_hex(0x35D0A0), 0);
-  lv_obj_set_style_bg_grad_dir(eco, LV_GRAD_DIR_VER, 0);
-  lv_obj_set_style_bg_opa(eco, LV_OPA_COVER, 0);
-  lv_obj_add_event_cb(eco, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_COMFORT);
+  /* slot 3: microphone -> Voice screen, on the same 64x46
+   * ghost hit area as the weather and hamburger slots. While
+   * g_mic_connected is false the glyph is muted and crossed
+   * out with a drawn slash (the Material mic-off look, drawn
+   * because the font subsets carry no mic-off glyph). */
+  lv_obj_t *mic = ghost_btn(scr, 168, 8, 64, 46);
+  Lctr(mic, &font_icon, g_mic_connected ? C_TEXT : C_MUT, "\uE31D");
+  if (!g_mic_connected) {
+    static const lv_point_precise_t slash_pts[2] = {{2, 2}, {24, 24}};
+    lv_obj_t *slash = mk_line(mic, slash_pts, 2, 3, C_MUT);
+    lv_obj_set_pos(slash, 19, 10);
+  }
+  lv_obj_add_event_cb(mic, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_VOICE);
 
   /* slot 4: hamburger -> the Main Menu hub, landing on its
    * System page (owner-confirmed model, ecobee-system-live2.jpg) */
@@ -1232,11 +1259,11 @@ static void build_adjust(void) {
 
   adj_note = LctrW(scr, 0, 322, 320, &font_m20, C_MUT, "Hold until I change it manually");
 
-  lv_obj_t *done = mk_btn(scr);
-  lv_obj_set_size(done, 150, 42); lv_obj_set_pos(done, 85, 392);
-  style_pill(done, 0x1668DC);
-  Lctr(done, &font_20, C_TEXT, "Done");
-  lv_obj_add_event_cb(done, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_MAIN);
+  /* no Done button (owner, 2026-12-07: redundant next to the
+   * header X): it only ever navigated to the main screen, which
+   * the X already does. The steppers apply live on every tap and
+   * save_state_if_changed() persists independently of any exit,
+   * so nothing is lost by removing it. */
 }
 
 /* ================= MENU (ecobee pattern) =================
@@ -1586,9 +1613,8 @@ static void build_sensors(void) {
     sen_chks[i] = row_chk(r, -12, i != 3);
     lv_obj_add_event_cb(r, sensor_row_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
   }
-  lv_obj_t *note = Lwrap(list, 16, 16, 288,
+  Lfootnote(list,
       "No room BLE sensors in this build — the main screen shows the wall (panel SHT40), whatever is picked.");
-  lv_obj_set_style_pad_left(note, 16, 0);
   make_bottom_bar(scr, -1);
 }
 
@@ -1616,9 +1642,8 @@ static void build_vacation(void) {
     stepper_btns(r, 184, 7, 40, &font_24, vs[i].am, vs[i].ap, 88);
     *vs[i].val = step_val(r, 224, 13, 48, &font_24, vs[i].init);
   }
-  lv_obj_t *note = Lwrap(list, 16, 16, 288,
+  Lfootnote(list,
       "While vacation is on, the vacation pair rules the main screen. Turn it off with the same switch.");
-  lv_obj_set_style_pad_left(note, 16, 0);
   make_bottom_bar(scr, -1);
 }
 
@@ -1739,9 +1764,8 @@ static void build_brightness(void) {
   lv_obj_t *trow = make_line_row(list, 54);
   name_cap(Llm(trow, 16, &font_b24, C_TEXT, "Auto from light sensor"), 216);
   make_toggle(trow, 240, 11, &tog_bauto, TG_BAUTO, "On");
-  lv_obj_t *note = Lwrap(list, 16, 16, 288,
+  Lfootnote(list,
       "The slider sets a manual level and turns auto off. Auto uses the TSL2591 light sensor when it is connected.");
-  lv_obj_set_style_pad_left(note, 16, 0);
   make_bottom_bar(scr, -1);
 }
 
@@ -1767,9 +1791,8 @@ static void build_volume(void) {
   style_slider(sld_vol);
   lv_obj_add_event_cb(sld_vol, sld_vol_cb, LV_EVENT_VALUE_CHANGED, nullptr);
   lbl_vol_val = LctrW(list, 0, 8, 320, &font_24, C_TEXT, "70%");
-  lv_obj_t *n = Lwrap(list, 30, 16, 260,
+  Lfootnote(list,
       "Speaker and amplifier are not connected yet — this is the volume of the future doorbell. The value is saved.");
-  lv_obj_set_style_text_align(n, LV_TEXT_ALIGN_CENTER, 0);
   make_bottom_bar(scr, -1);
 }
 
@@ -1796,8 +1819,7 @@ static void build_wifi(void) {
     row_pair_fit(nm, v, 320, 16, 16, &font_m20, worst[i]);
     if (rs[i].val) *rs[i].val = v;
   }
-  lv_obj_t *note = Lwrap(list, 16, 16, 288, "No radio in this build — flashing is by USB cable.");
-  lv_obj_set_style_pad_left(note, 16, 0);
+  Lfootnote(list, "No radio in this build — flashing is by USB cable.");
   make_bottom_bar(scr, -1);
 }
 
@@ -1863,9 +1885,8 @@ static void build_settings(void) {
   menu_row1(list, "Doorbell", SCR_DOOR);
   menu_row1(list, "About", SCR_ABOUT);
 
-  lv_obj_t *note = Lwrap(list, 16, 16, 288,
+  Lfootnote(list,
       "With PIN on, after a minute idle the panel asks for the code before the main screen. Touch sounds come alive with the speaker.");
-  lv_obj_set_style_pad_left(note, 16, 0);
   make_bottom_bar(scr, 3);
 }
 
@@ -1927,9 +1948,8 @@ static void build_stats(void) {
     *rs[i].val = Lrm(r, -16, &font_m20, C_MUT, rs[i].init);
     row_pair_fit(nm, *rs[i].val, 320, 16, 16, &font_m20, worst[i]);
   }
-  lv_obj_t *note = Lwrap(list, 16, 16, 288,
+  Lfootnote(list,
       "Bench counters: a call is counted from room temperature against the setpoints. Full statistics — stages, CFM, run hours — arrive when the panel joins the bus.");
-  lv_obj_set_style_pad_left(note, 16, 0);
   make_bottom_bar(scr, -1);
 }
 
@@ -2044,7 +2064,14 @@ static void build_pin(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_PIN] = scr;
   style_screen_grad(scr);
-  pin_title = LctrW(scr, 0, 16, 320, &font_b32, C_TEXT, "Enter PIN");
+  /* the Cancel pill owns the right zone (button x 228..312,
+   * click area from x=220): the title is centered in the width
+   * that remains and clips with an ellipsis rather than ever
+   * running under Cancel (owner defect 2026-12-07: "Repeat new
+   * PIN" collided with it — "PINancel"; same fixed-zone rule as
+   * the name/value rows). Widest title is "Repeat new PIN". */
+  pin_title = LctrW(scr, 0, 16, 216, &font_b32, C_TEXT, "Enter PIN");
+  lv_label_set_long_mode(pin_title, LV_LABEL_LONG_DOT);
   lv_obj_t *cancel = mk_btn(scr);
   lv_obj_set_size(cancel, 84, 40); lv_obj_set_pos(cancel, 228, 12);
   lv_obj_set_ext_click_area(cancel, 8);
@@ -2102,7 +2129,9 @@ static void build_voice(void) {
   Lctr(circ, &font_mic_big, C_CYAN, "\uE31D");
   LctrW(scr, 0, 224, 320, &font_b24, C_TEXT, "Voice assistant");
   lv_obj_t *n = LctrW(scr, 30, 262, 260, &font_18, C_MUT,
-      "The SPH0645 microphone and speaker are not connected yet. The screen comes alive at the voice stage.");
+      g_mic_connected
+          ? "The SPH0645 microphone is connected."
+          : "The SPH0645 microphone and speaker are not connected yet. The screen comes alive at the voice stage.");
   lv_obj_set_style_text_align(n, LV_TEXT_ALIGN_CENTER, 0);
   lv_label_set_long_mode(n, LV_LABEL_LONG_WRAP);
   make_bottom_bar(scr, 2);
@@ -2272,13 +2301,7 @@ void refresh_ui(bool force) {
 
   if (act == g_scr[SCR_MAIN] || act == g_scr[SCR_STANDBY]) {
     /* ---------- MAIN (ecobee frame: mode pill, humidity, big number) ---------- */
-    lv_label_set_text(lbl_mode_pill, mode_en[m]);
-    { /* the ecobee mode pill hugs its text: width follows the word,
-       * centered on the top-row grid axis x=120 (slot 2) */
-      static const int pill_w[4] = {62, 74, 72, 74}; /* Off Heat Cool Auto */
-      lv_obj_set_width(mode_btn_g, pill_w[m]);
-      lv_obj_set_x(mode_btn_g, 120 - pill_w[m] / 2);
-    }
+    lv_label_set_text(lbl_mode_pill, mode_en[m]);   /* pill size is fixed at build; only the word changes */
     if (hum_ok) snprintf(buf, sizeof(buf), "%.0f%%", hum);
     else snprintf(buf, sizeof(buf), "--%%");
     lv_label_set_text(lbl_hum, buf);
