@@ -762,9 +762,12 @@ static void load_state(void) {
  * a NaN setpoint or an out-of-range threshold into the UI and the
  * control math. Ranges are the UI's own limits (stepper guards in
  * step_cb, slider ranges in the brightness/volume builders), not
- * new policy: setpoint heat 50..85, cool ..99 with the project's
- * deadband rule (cool >= heat + 3, fixed by raising cool, exactly
- * as the steppers do); vac_days 1..30; vol 0..100 %; brightness
+ * new policy: setpoint heat 50..85, cool ..99; the >= 3 F pair
+ * deadband binds only in Auto (owner rule, 2026-12-07), so the
+ * manual and vacation pairs are reconciled at load only when the
+ * saved mode is Auto, while the stored profile pairs keep the
+ * pair rule (they are edited as pairs, not per-mode);
+ * vac_days 1..30; vol 0..100 %; brightness
  * slider 15..100 %; wd_noheat 5..60; wd_long 15..120;
  * alert_low 40..65; alert_hum 40..80. Floats must be finite;
  * filter_hours is a plain counter (finite, not negative);
@@ -788,15 +791,36 @@ static void nvs_pair(const char *hf, int &h, const char *cf, int &c) {
     c = h + 3;
   }
 }
+/* Live pairs (manual, vacation): each setpoint is always
+ * range-clamped on its own; the >= 3 F gap is reconciled only
+ * when the saved mode is Auto — the same one-shot rule the mode
+ * switch applies (raise cool to heat + 3; if that would exceed
+ * cool's max, lower heat to cool - 3 instead). In single modes a
+ * pair saved from the free steppers must survive a reboot
+ * untouched. */
+static void nvs_pair_auto(const char *hf, int &h, const char *cf, int &c) {
+  nvs_range(hf, h, 50, 85);
+  nvs_range(cf, c, 50, 99);
+  if (S.ui_mode != 3 || c >= h + 3) return;
+  if (h + 3 <= 99) {
+    Serial.printf("[cp] NVS validate: %s=%d -> %d (Auto deadband over %s=%d)\n",
+                  cf, c, h + 3, hf, h);
+    c = h + 3;
+  } else {
+    Serial.printf("[cp] NVS validate: %s=%d -> %d (Auto deadband under %s=%d)\n",
+                  hf, h, c - 3, cf, c);
+    h = c - 3;
+  }
+}
 static void validate_state(void) {
-  nvs_pair("heat_sp", S.heat_sp, "cool_sp", S.cool_sp);
+  nvs_pair_auto("heat_sp", S.heat_sp, "cool_sp", S.cool_sp);
   nvs_pair("home_h", S.home_h, "home_c", S.home_c);
   nvs_pair("away_h", S.away_h, "away_c", S.away_c);
   nvs_pair("sleep_h", S.sleep_h, "sleep_c", S.sleep_c);
   nvs_pair("day_h", S.day_h, "day_c", S.day_c);
   nvs_pair("eve_h", S.eve_h, "eve_c", S.eve_c);
   nvs_pair("night_h", S.night_h, "night_c", S.night_c);
-  nvs_pair("vac_h", S.vac_h, "vac_c", S.vac_c);
+  nvs_pair_auto("vac_h", S.vac_h, "vac_c", S.vac_c);
   nvs_range("vac_days", S.vac_days, 1, 30);
   nvs_range("vol_pct", S.vol_pct, 0, 100);
   nvs_range("wd_noheat", S.wd_noheat, 5, 60);

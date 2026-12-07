@@ -917,28 +917,49 @@ enum StepAct {
   A_ADJ_M, A_ADJ_P, A_ADJH_M, A_ADJH_P, A_ADJC_M, A_ADJC_P,
   A_PEH_M, A_PEH_P, A_PEC_M, A_PEC_P,
   A_VD_M, A_VD_P, A_VH_M, A_VH_P, A_VC_M, A_VC_P,
-  A_WN_M, A_WN_P, A_WL_M, A_WL_P, A_AL_M, A_AL_P, A_AH_M, A_AH_P
+  A_WN_M, A_WN_P, A_WL_M, A_WL_P, A_AL_M, A_AL_P, A_AH_M, A_AH_P,
+  A_BR_M, A_BR_P, A_VO_M, A_VO_P
 };
+/* The >= 3 F heat/cool gap binds ONLY in Auto (owner rule,
+ * 2026-12-07). The single-mode steppers below edit their setpoint
+ * over its full own range (heat 50..85, cool 50..99) with no
+ * cross-clamp and no pushing of the other setpoint, so a pair
+ * saved from Heat/Cool/Off may violate the gap. Entering Auto
+ * reconciles the pair once, deterministically: raise cool to
+ * heat + 3; if that would exceed cool's max (99), lower heat to
+ * cool - 3 instead. The dual (Auto) steppers further down keep
+ * the gap by pushing the other setpoint, as before. */
+static void pair_gap_fix(int &h, int &c) {
+  if (c >= h + 3) return;
+  if (h + 3 <= 99) c = h + 3;
+  else h = c - 3;
+}
+static void reconcile_auto_pairs(void) {
+  pair_gap_fix(S.heat_sp, S.cool_sp);
+  pair_gap_fix(S.vac_h, S.vac_c);
+}
+
 static void step_cb(lv_event_t *e) {
   int a = (int)(intptr_t)lv_event_get_user_data(e);
   switch (a) {
-    /* adjust, single (mode-dependent; vacation pair when vac_on) */
+    /* adjust, single (mode-dependent; vacation pair when vac_on).
+     * Single modes only: NO pair gap here — see pair_gap_fix. */
     case A_ADJ_M:
       if (S.vac_on) {
-        if (S.ui_mode == 2) { if (S.vac_c > S.vac_h + 3) S.vac_c -= 1; }
-        else { if (S.vac_h > 50) S.vac_h -= 1; if (S.vac_c < S.vac_h + 3) S.vac_c = S.vac_h + 3; }
+        if (S.ui_mode == 2) { if (S.vac_c > 50) S.vac_c -= 1; }
+        else { if (S.vac_h > 50) S.vac_h -= 1; }
       } else {
-        if (S.ui_mode == 2) { if (S.cool_sp > S.heat_sp + 3) S.cool_sp -= 1; }
-        else { if (S.heat_sp > 50) S.heat_sp -= 1; if (S.cool_sp < S.heat_sp + 3) S.cool_sp = S.heat_sp + 3; }
+        if (S.ui_mode == 2) { if (S.cool_sp > 50) S.cool_sp -= 1; }
+        else { if (S.heat_sp > 50) S.heat_sp -= 1; }
         S.active_profile = 3;
       } break;
     case A_ADJ_P:
       if (S.vac_on) {
         if (S.ui_mode == 2) { if (S.vac_c < 99) S.vac_c += 1; }
-        else { if (S.vac_h < 85 && S.vac_h < S.vac_c - 3) S.vac_h += 1; }
+        else { if (S.vac_h < 85) S.vac_h += 1; }
       } else {
         if (S.ui_mode == 2) { if (S.cool_sp < 99) S.cool_sp += 1; }
-        else { if (S.heat_sp < 85 && S.heat_sp < S.cool_sp - 3) S.heat_sp += 1; }
+        else { if (S.heat_sp < 85) S.heat_sp += 1; }
         S.active_profile = 3;
       } break;
     /* adjust, dual heat */
@@ -998,6 +1019,25 @@ static void step_cb(lv_event_t *e) {
     case A_AL_P: if (S.alert_low < 65) S.alert_low += 1; break;
     case A_AH_M: if (S.alert_hum > 40) S.alert_hum -= 5; break;
     case A_AH_P: if (S.alert_hum < 80) S.alert_hum += 5; break;
+    /* brightness / volume steppers (the sliders are gone, owner
+     * 2026-12-07: no sliders anywhere). Step 5, the ranges the
+     * sliders had (brightness 15..100, volume 0..100). The step
+     * is computed in integer percent, the representation the
+     * slider wrote, so repeated steps cannot drift the float.
+     * A brightness tap that changes the level sets bright_auto
+     * = 0, exactly what the slider's change callback did; a tap
+     * at the rail changes nothing and leaves auto alone, also
+     * like the slider (no change, no callback). */
+    case A_BR_M: {
+      int pct = (int)(S.bright_man * 100.0f + 0.5f);
+      if (pct > 15) { pct = (pct - 5 < 15) ? 15 : pct - 5; S.bright_man = pct / 100.0f; S.bright_auto = 0; }
+    } break;
+    case A_BR_P: {
+      int pct = (int)(S.bright_man * 100.0f + 0.5f);
+      if (pct < 100) { pct = (pct + 5 > 100) ? 100 : pct + 5; S.bright_man = pct / 100.0f; S.bright_auto = 0; }
+    } break;
+    case A_VO_M: if (S.vol_pct > 0) S.vol_pct = (S.vol_pct < 5) ? 0 : S.vol_pct - 5; break;
+    case A_VO_P: if (S.vol_pct < 100) S.vol_pct = (S.vol_pct > 95) ? 100 : S.vol_pct + 5; break;
   }
   refresh_ui(true);
 }
@@ -1041,6 +1081,7 @@ static lv_obj_t *step_val(lv_obj_t *p, int x, int y, int w, const lv_font_t *f, 
 
 /* ================= dynamic widget handles (refresh targets) ================= */
 static lv_obj_t *lbl_mode_pill, *lbl_hum, *lbl_big;
+static lv_obj_t *mode_pill_btn, *mode_pill_half_l, *mode_pill_half_r;
 static Picker pk_main_mode, pk_sys_mode, pk_sys_com, pk_fan_circ;
 static lv_obj_t *sp_pill, *sp_icon, *sp_val;
 static lv_obj_t *sys_mode_val, *sys_com_val, *sys_status;
@@ -1054,7 +1095,7 @@ static lv_obj_t *com_t_home, *com_t_away, *com_t_sleep, *com_active, *com_cards[
 static lv_obj_t *sen_v_wall, *sen_v_avg, *sen_chks[4];
 static lv_obj_t *lbl_vac_days, *lbl_vac_h, *lbl_vac_c;
 static lv_obj_t *lbl_filter_val, *bar_filter, *lbl_wd_noheat, *lbl_wd_long, *lbl_alert_low, *lbl_alert_hum;
-static lv_obj_t *lbl_lux_val, *set_val_bright, *set_val_vol, *lbl_vol_val;
+static lv_obj_t *lbl_lux_val, *set_val_bright, *set_val_vol, *lbl_vol_val, *lbl_bright_val;
 static lv_obj_t *menu_val_comfort, *menu_val_system;
 static lv_obj_t *lbl_wifi_status, *lbl_wifi_ssid, *lbl_wifi_sig, *lbl_wifi_ip, *menu_val_wifi;
 static lv_obj_t *about_ver, *about_ip, *about_up;
@@ -1090,6 +1131,7 @@ static void mode_pill_cb(lv_event_t *e) {
 }
 static void dd_row_cb(lv_event_t *e) {
   S.ui_mode = (int)(intptr_t)lv_event_get_user_data(e);
+  if (S.ui_mode == 3) reconcile_auto_pairs();  /* Auto entry: one-shot gap fix */
   picker_hide(&pk_main_mode);
   refresh_ui(true);
 }
@@ -1130,24 +1172,71 @@ static void build_main(void) {
    * is the widest word's former width ("Heat"/"Auto"), so the
    * padding is unchanged; refresh only swaps the label text,
    * which Lctr keeps centered in the fixed pill. */
-  lv_obj_t *mode_btn = mk_btn(scr);
+  lv_obj_t *mode_btn = mode_pill_btn = mk_btn(scr);
   lv_obj_set_size(mode_btn, 74, 28); lv_obj_set_pos(mode_btn, 83, 17);
   style_pill(mode_btn, 0xFFFFFF);
   lv_obj_set_style_border_width(mode_btn, 2, 0);
   lbl_mode_pill = Lctr(mode_btn, &font_m20, C_TEXT, "Heat");
   lv_obj_add_event_cb(mode_btn, mode_pill_cb, LV_EVENT_CLICKED, nullptr);
 
+  /* Auto's two-tone outline (owner spec 2026-12-07): two
+   * polyline halves tracing the pill's stadium outline —
+   * left half accent blue, right half heat orange, split at
+   * the top/bottom midpoints (x=37). They follow the path
+   * the native 2 px border takes (stroke centerline radius
+   * 13 around the end centers (14,14) and (60,14)), so the
+   * outline stays continuous with the single-color modes;
+   * refresh shows them only in Auto and drops the native
+   * border to width 0 meanwhile. Points are generated once,
+   * the make_gear idiom. */
+  {
+    static lv_point_precise_t pts_l[15], pts_r[15];
+    static bool init = false;
+    if (!init) {
+      init = true;
+      int n = 0;
+      pts_l[n++] = {37, 1};
+      for (int a = 270; a >= 90; a -= 15) {
+        float r = (float)a * (float)M_PI / 180.0f;
+        pts_l[n++] = {(lv_value_precise_t)(14.0f + 13.0f * cosf(r)),
+                      (lv_value_precise_t)(14.0f + 13.0f * sinf(r))};
+      }
+      pts_l[n++] = {37, 27};
+      n = 0;
+      pts_r[n++] = {37, 1};
+      for (int a = 270; a <= 450; a += 15) {
+        float r = (float)a * (float)M_PI / 180.0f;
+        pts_r[n++] = {(lv_value_precise_t)(60.0f + 13.0f * cosf(r)),
+                      (lv_value_precise_t)(14.0f + 13.0f * sinf(r))};
+      }
+      pts_r[n++] = {37, 27};
+    }
+    mode_pill_half_l = mk_line(mode_btn, pts_l, 15, 2, C_CYAN);
+    mode_pill_half_r = mk_line(mode_btn, pts_r, 15, 2, C_HEAT);
+    lv_obj_set_hidden(mode_pill_half_l, true);
+    lv_obj_set_hidden(mode_pill_half_r, true);
+  }
+
   /* slot 3: microphone -> Voice screen, on the same 64x46
    * ghost hit area as the weather and hamburger slots. While
    * g_mic_connected is false the glyph is muted and crossed
    * out with a drawn slash (the Material mic-off look, drawn
-   * because the font subsets carry no mic-off glyph). */
+   * because the font subsets carry no mic-off glyph).
+   * Sizing (owner defect 2026-12-07: too big, off-center):
+   * the glyph comes from font_icon24, whose mic ink is
+   * 14x19 — the weather icon's cloud body is ~21 px of thin
+   * outline and the burger 19x15, while the 30 px font's
+   * solid 18x25 mic ink read oversized next to them. With
+   * Lctr the 24 px advance box centers in the slot and the
+   * ink lands on the slot center (32,23) like its neighbors;
+   * the slash is sized to that ink box (25..39 x 14..33)
+   * and crosses its center. */
   lv_obj_t *mic = ghost_btn(scr, 168, 8, 64, 46);
-  Lctr(mic, &font_icon, g_mic_connected ? C_TEXT : C_MUT, "\uE31D");
+  Lctr(mic, &font_icon24, g_mic_connected ? C_TEXT : C_MUT, "\uE31D");
   if (!g_mic_connected) {
-    static const lv_point_precise_t slash_pts[2] = {{2, 2}, {24, 24}};
+    static const lv_point_precise_t slash_pts[2] = {{0, 0}, {16, 21}};
     lv_obj_t *slash = mk_line(mic, slash_pts, 2, 3, C_MUT);
-    lv_obj_set_pos(slash, 19, 10);
+    lv_obj_set_pos(slash, 24, 13);
   }
   lv_obj_add_event_cb(mic, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_VOICE);
 
@@ -1335,6 +1424,7 @@ static void sys_com_pill_cb(lv_event_t *e) {
 }
 static void sys_dd_mrow_cb(lv_event_t *e) {
   S.ui_mode = (int)(intptr_t)lv_event_get_user_data(e);
+  if (S.ui_mode == 3) reconcile_auto_pairs();  /* Auto entry: one-shot gap fix */
   picker_hide(&pk_sys_mode);
   refresh_ui(true);
 }
@@ -1727,36 +1817,20 @@ static void build_weather(void) {
 }
 
 /* ================= BRIGHTNESS ================= */
-static lv_obj_t *sld_bright;
-static void sld_bright_cb(lv_event_t *e) {
-  S.bright_man = lv_slider_get_value(lv_event_get_target_obj(e)) / 100.0f;
-  S.bright_auto = 0;
-  refresh_ui(true);
-}
-static void style_slider(lv_obj_t *s) {
-  lv_obj_set_style_bg_color(s, lv_color_hex(CARD_BD), LV_PART_MAIN);
-  lv_obj_set_style_radius(s, 15, LV_PART_MAIN);
-  lv_obj_set_style_bg_color(s, C_CYAN, LV_PART_INDICATOR);
-  lv_obj_set_style_radius(s, 15, LV_PART_INDICATOR);
-  lv_obj_set_style_bg_color(s, lv_color_hex(0xFFFFFF), LV_PART_KNOB);
-  lv_obj_set_style_radius(s, LV_RADIUS_CIRCLE, LV_PART_KNOB);
-  lv_obj_set_style_pad_all(s, 10, LV_PART_KNOB);
-}
 static void build_brightness(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_BRIGHTNESS] = scr;
   style_screen_grad(scr);
   make_menu_header(scr, "Brightness", true);
   lv_obj_t *list = make_list(scr);
-  lv_obj_t *srow = lv_obj_create(list);
-  lv_obj_set_width(srow, lv_pct(100)); lv_obj_set_height(srow, 60); lv_obj_set_flex_grow(srow, 0);
-  style_plain_obj(srow);
-  sld_bright = lv_slider_create(srow);
-  lv_obj_set_size(sld_bright, 260, 30); lv_obj_set_pos(sld_bright, 30, 15);
-  lv_slider_set_range(sld_bright, 15, 100);
-  lv_slider_set_value(sld_bright, (int)(S.bright_man * 100.0f), LV_ANIM_OFF);
-  style_slider(sld_bright);
-  lv_obj_add_event_cb(sld_bright, sld_bright_cb, LV_EVENT_VALUE_CHANGED, nullptr);
+  /* stepper row, same layout as the Vacation rows (owner
+   * 2026-12-07: no sliders anywhere). The value is the bare
+   * percent number, like the other stepper values; the Settings
+   * list keeps the "%" form. */
+  lv_obj_t *brow = make_line_row(list, 54);
+  name_cap(Llm(brow, 16, &font_b24, C_TEXT, "Level"), 160);
+  stepper_btns(brow, 184, 7, 40, &font_24, A_BR_M, A_BR_P, 88);
+  lbl_bright_val = step_val(brow, 224, 13, 48, &font_24, "85");
   lv_obj_t *lrow = lv_obj_create(list);
   lv_obj_set_width(lrow, lv_pct(100)); lv_obj_set_height(lrow, 34); lv_obj_set_flex_grow(lrow, 0);
   style_plain_obj(lrow);
@@ -1765,32 +1839,24 @@ static void build_brightness(void) {
   name_cap(Llm(trow, 16, &font_b24, C_TEXT, "Auto from light sensor"), 216);
   make_toggle(trow, 240, 11, &tog_bauto, TG_BAUTO, "On");
   Lfootnote(list,
-      "The slider sets a manual level and turns auto off. Auto uses the TSL2591 light sensor when it is connected.");
+      "A manual level set here turns auto off. Auto uses the TSL2591 light sensor when it is connected.");
   make_bottom_bar(scr, -1);
 }
 
 /* ================= VOLUME ================= */
-static lv_obj_t *sld_vol;
-static void sld_vol_cb(lv_event_t *e) {
-  S.vol_pct = lv_slider_get_value(lv_event_get_target_obj(e));
-  refresh_ui(true);
-}
 static void build_volume(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_VOLUME] = scr;
   style_screen_grad(scr);
   make_menu_header(scr, "Volume", true);
   lv_obj_t *list = make_list(scr);
-  lv_obj_t *srow = lv_obj_create(list);
-  lv_obj_set_width(srow, lv_pct(100)); lv_obj_set_height(srow, 60); lv_obj_set_flex_grow(srow, 0);
-  style_plain_obj(srow);
-  sld_vol = lv_slider_create(srow);
-  lv_obj_set_size(sld_vol, 260, 30); lv_obj_set_pos(sld_vol, 30, 15);
-  lv_slider_set_range(sld_vol, 0, 100);
-  lv_slider_set_value(sld_vol, S.vol_pct, LV_ANIM_OFF);
-  style_slider(sld_vol);
-  lv_obj_add_event_cb(sld_vol, sld_vol_cb, LV_EVENT_VALUE_CHANGED, nullptr);
-  lbl_vol_val = LctrW(list, 0, 8, 320, &font_24, C_TEXT, "70%");
+  /* stepper row, same layout as the Vacation rows (owner
+   * 2026-12-07: no sliders anywhere); bare percent number as
+   * the value, like the other stepper values. */
+  lv_obj_t *vrow = make_line_row(list, 54);
+  name_cap(Llm(vrow, 16, &font_b24, C_TEXT, "Level"), 160);
+  stepper_btns(vrow, 184, 7, 40, &font_24, A_VO_M, A_VO_P, 88);
+  lbl_vol_val = step_val(vrow, 224, 13, 48, &font_24, "70");
   Lfootnote(list,
       "Speaker and amplifier are not connected yet — this is the volume of the future doorbell. The value is saved.");
   make_bottom_bar(scr, -1);
@@ -2302,6 +2368,20 @@ void refresh_ui(bool force) {
   if (act == g_scr[SCR_MAIN] || act == g_scr[SCR_STANDBY]) {
     /* ---------- MAIN (ecobee frame: mode pill, humidity, big number) ---------- */
     lv_label_set_text(lbl_mode_pill, mode_en[m]);   /* pill size is fixed at build; only the word changes */
+    { /* pill colors follow the mode (owner spec 2026-12-07):
+       * Heat = heat orange, Cool = accent blue, Off = white,
+       * border and text alike. Auto keeps white text and the
+       * two-tone outline built into the pill (left half blue,
+       * right half orange); the native border steps aside
+       * (width 0) while the halves are shown. */
+      lv_color_t pc = (m == 1) ? C_HEAT : (m == 2) ? C_CYAN : C_TEXT;
+      bool auto_mode = (m == 3);
+      lv_obj_set_style_border_width(mode_pill_btn, auto_mode ? 0 : 2, 0);
+      if (!auto_mode) lv_obj_set_style_border_color(mode_pill_btn, pc, 0);
+      lv_obj_set_style_text_color(lbl_mode_pill, pc, 0);
+      lv_obj_set_hidden(mode_pill_half_l, !auto_mode);
+      lv_obj_set_hidden(mode_pill_half_r, !auto_mode);
+    }
     if (hum_ok) snprintf(buf, sizeof(buf), "%.0f%%", hum);
     else snprintf(buf, sizeof(buf), "--%%");
     lv_label_set_text(lbl_hum, buf);
@@ -2488,11 +2568,19 @@ void refresh_ui(bool force) {
     /* ---------- BRIGHTNESS / VOLUME ---------- */
     if (tsl_ok) { snprintf(buf, sizeof(buf), "Now: %.0f lx", luxv); lv_label_set_text(lbl_lux_val, buf); }
     else lv_label_set_text(lbl_lux_val, "Light sensor not connected");
+    /* rounded percent: bright_man is a float fraction and the
+     * plain (int) cast shows 69 for a stored 70 (0.7f * 100 is
+     * just under 70); the stepper label and the Settings value
+     * are the same number and must agree */
+    int bright_pct = (int)(S.bright_man * 100.0f + 0.5f);
     if (S.bright_auto) snprintf(buf, sizeof(buf), "Auto");
-    else snprintf(buf, sizeof(buf), "%d%%", (int)(S.bright_man * 100.0f));
+    else snprintf(buf, sizeof(buf), "%d%%", bright_pct);
     lv_label_set_text(set_val_bright, buf);
+    snprintf(buf, sizeof(buf), "%d", bright_pct);
+    lv_label_set_text(lbl_bright_val, buf);
     snprintf(buf, sizeof(buf), "%d%%", S.vol_pct);
     lv_label_set_text(set_val_vol, buf);
+    snprintf(buf, sizeof(buf), "%d", S.vol_pct);
     lv_label_set_text(lbl_vol_val, buf);
   }
   if (act == g_scr[SCR_WIFI] || act == g_scr[SCR_ABOUT] || act == g_scr[SCR_MENU]) {
