@@ -13,7 +13,7 @@
  * Display glue: the default output path is esp_lcd (ESP-IDF) SPI
  * with a DMA queue — panel-dma-fw backend C, ported here after
  * the owner's live bench run 2026-12-07 (full redraw 128 ms ->
- * 60 ms against the old sync path). The clock ships at 40 MHz
+ * 60 ms against the old sync path). The clock ships at 60 MHz
  * (PANEL_LCD_SPI_HZ below): at 80 MHz the bench panel showed
  * intermittent transfer artifacts over its loose Dupont wiring
  * while 40 MHz runs clean; 80 MHz stays the target for the
@@ -70,13 +70,14 @@
 #endif
 
 /* SPI clock of the esp_lcd path, in one place on purpose.
- * 40000000 is the bench-proven default (owner's bench,
- * 2026-12-07): at 80 MHz the DMA build showed intermittent
+ * 60000000 is the shipping default by the owner's decision
+ * (2026-12-07): at 80 MHz the DMA build showed intermittent
  * transfer artifacts over the bench's Dupont wiring, while
- * 40 MHz runs clean. 80 MHz remains the target for the final
- * PCB, where the display sits on short board traces instead of
- * loose wires — raising this one define is the whole change. */
-#define PANEL_LCD_SPI_HZ 40000000u
+ * 40 MHz runs clean; 60 MHz is the chosen middle. The final
+ * PCB, where the display sits on short board traces instead
+ * of loose wires, may revisit this — changing this one
+ * define is the whole change. */
+#define PANEL_LCD_SPI_HZ 60000000u
 
 #if PANEL_FLUSH_ESP_LCD_DMA
 #include "driver/gpio.h"
