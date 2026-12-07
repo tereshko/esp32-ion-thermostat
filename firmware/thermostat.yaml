@@ -822,24 +822,17 @@ interval:
           // itself while the status reads lag behind.
           int comp = id(infinitesp_hub).get_compressor_state();  // -1 unknown, 0 off, 1 running
           int rpm = id(infinitesp_hub).get_blower_rpm();          // -1 unknown
-          int t_i = (int) lroundf(target);
-          int state = id(steer_state);
-          if (comp == 1 && state != 2 && t_s_f > target + 0.3f) state = 2;
-          else if (comp == 0 && rpm > 0 && state == 0 && t_s_f < target - 0.3f && stored_heat > t_i - 2) state = 1;
-          if (state == 1 && t_s_f >= target - 0.3f) state = 0;
-          else if (state == 2 && t_s_f <= target + 0.3f) state = 0;
-          else if (state == 0 && t_s_f <= target - 0.7f) state = 1;
-          else if (state == 0 && t_s_f >= target + 0.7f) state = 2;
+          // (3) STATE and (4) PAIR live in the pure core
+          // (infinitesp_core.h: steer_next_state / steer_pair),
+          // reached through the hub wrappers; the law is pinned
+          // by the host unit tests (tests/, TESTING.md). Do not
+          // re-implement the thresholds or the pair table here.
+          int state = id(infinitesp_hub).steer_next_state(id(steer_state), t_s_f, target, comp, rpm,
+                                                          stored_heat);
           id(steer_state) = state;
-          // (4) PAIR - a pure function of (state, target). The
-          // parked byte sits at the minimum legal separation
-          // (idle separation is 4) and is never a second target.
-          int ph, pc;
-          if (state == 1)      { ph = t_i + 1; pc = t_i + 4; }
-          else if (state == 2) { ph = t_i - 4; pc = t_i - 1; }
-          else                 { ph = t_i - 2; pc = t_i + 2; }
-          if (ph < 50) { ph = 50; pc = ph + 3; }
-          if (pc > 99) { pc = 99; ph = pc - 3; }
+          std::pair<int, int> steer_pr = id(infinitesp_hub).steer_pair(state, target);
+          int ph = steer_pr.first;
+          int pc = steer_pr.second;
           if (ph == stored_heat && pc == stored_cool) return;
           if (id(infinitesp_hub).write_activity_pair(4, (uint8_t) ph, (uint8_t) pc)) {
             ESP_LOGI(TAG, "nursery law: T_s=%.1f F target=%.1f F state=%d -> pair heat %d cool %d",

@@ -1,0 +1,15 @@
+name: tests
+
+# TESTING.md rule 3: the suite runs on every push. A red suite
+# means the code is wrong until the owner says otherwise.
+on:
+  push:
+  pull_request:
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run host unit tests
+        run: bash tests/run.sh

@@ -740,27 +740,26 @@ bool InfinitESPComponent::validate_frame_(uint16_t frame_len) {
   if (frame_len < FRAME_MIN_SIZE || rx_buffer_.size() < frame_len)
     return false;
 
-  uint16_t computed = compute_crc_(rx_buffer_.data(), frame_len - 2);
-  uint16_t received = rx_buffer_[frame_len - 2] | (rx_buffer_[frame_len - 1] << 8);
-  return computed == received;
+  return infinitesp_core::frame_crc_valid(rx_buffer_.data(), frame_len);
 }
 
 void InfinitESPComponent::dispatch_frame_(uint16_t frame_len) {
-  // Parse frame fields
-  current_frame_.dst = rx_buffer_[0];
-  current_frame_.dst_bus = rx_buffer_[1];
-  current_frame_.src = rx_buffer_[2];
-  current_frame_.src_bus = rx_buffer_[3];
-  current_frame_.length = rx_buffer_[4];
-  current_frame_.pid = rx_buffer_[5];
-  current_frame_.ext = rx_buffer_[6];
-  current_frame_.func = rx_buffer_[7];
-  // Bounded by frame_len (from the len byte), never rx_buffer_.end(): with
-  // a backlog, end() lands inside the NEXT frame and splices its leading
-  // bytes into this frame's payload - a CRC-passing frame with a corrupt
-  // payload (issue #56).
-  current_frame_.payload.assign(rx_buffer_.begin() + FRAME_HEADER_SIZE,
-                                rx_buffer_.begin() + frame_len - FRAME_CRC_SIZE);
+  // Parse frame fields (the core's parser bounds the payload by
+  // frame_len, never rx_buffer_.end(): with a backlog, end() lands
+  // inside the NEXT frame and splices its leading bytes into this
+  // frame's payload - a CRC-passing frame with a corrupt payload,
+  // issue #56).
+  infinitesp_core::BusFrame parsed;
+  infinitesp_core::parse_frame(rx_buffer_.data(), frame_len, parsed);
+  current_frame_.dst = parsed.dst;
+  current_frame_.dst_bus = parsed.dst_bus;
+  current_frame_.src = parsed.src;
+  current_frame_.src_bus = parsed.src_bus;
+  current_frame_.length = parsed.length;
+  current_frame_.pid = parsed.pid;
+  current_frame_.ext = parsed.ext;
+  current_frame_.func = parsed.func;
+  current_frame_.payload = parsed.payload;
 
   // Log all RX frames to traffic capture. Before the handlers: a handler may
   // synchronously transmit a reply (transmit_frame_ blocks in flush() for its
@@ -1149,29 +1148,15 @@ void InfinitESPComponent::handle_passive_frame_() {
 // --- Frame Transmission ---
 
 uint16_t InfinitESPComponent::compute_crc_(const uint8_t *data, uint16_t len) const {
-  return crc16(data, len, 0x0000, 0xA001);
+  return infinitesp_core::bus_crc16(data, len);
 }
 
 // --- Shared frame transmission ---
 
 void InfinitESPComponent::transmit_frame_(uint8_t dst, uint8_t dst_bus, uint8_t src, uint8_t src_bus, uint8_t func,
                                           const std::vector<uint8_t> &payload) {
-  std::vector<uint8_t> frame;
-  frame.reserve(FRAME_HEADER_SIZE + payload.size() + FRAME_CRC_SIZE);
-
-  frame.push_back(dst);
-  frame.push_back(dst_bus);
-  frame.push_back(src);
-  frame.push_back(src_bus);
-  frame.push_back(payload.size());
-  frame.push_back(0x00);  // pid
-  frame.push_back(0x00);  // ext
-  frame.push_back(func);
-  frame.insert(frame.end(), payload.begin(), payload.end());
-
-  uint16_t crc = compute_crc_(frame.data(), frame.size());
-  frame.push_back(crc & 0xFF);
-  frame.push_back((crc >> 8) & 0xFF);
+  // Byte layout and CRC are the pure core's job (infinitesp_core.h).
+  std::vector<uint8_t> frame = infinitesp_core::build_frame(dst, dst_bus, src, src_bus, func, payload);
 
   diag_tx_seq_++;
   diag_total_tx_bytes_ += frame.size();
@@ -1911,8 +1896,9 @@ void InfinitESPComponent::store_register_(uint8_t addr, uint16_t key, const std:
   // builds on what we wrote — but the wall never answered the write (this
   // dialect has no write ACK), so it must not extend freshness: if replies
   // for this register have died, the write gates let the cache go stale on
-  // schedule instead of writing from an aging row forever.
-  if (from_response)
+  // schedule instead of writing from an aging row forever. (The decision
+  // itself is the pure core's: infinitesp_core::cache_stamp_on_store.)
+  if (infinitesp_core::cache_stamp_on_store(from_response))
     register_last_ms_[addr][key] = millis();
 }
 
@@ -2015,13 +2001,15 @@ const std::vector<uint8_t> *InfinitESPComponent::get_register(uint8_t addr, uint
 }
 
 bool InfinitESPComponent::register_fresh_(uint8_t addr, uint16_t key, uint32_t max_age_ms) const {
+  // The age decision is the pure core's (infinitesp_core::cache_is_fresh);
+  // this shell only looks the stamp up.
   auto dev_it = register_last_ms_.find(addr);
   if (dev_it == register_last_ms_.end())
-    return false;
+    return infinitesp_core::cache_is_fresh(false, millis(), 0, max_age_ms);
   auto reg_it = dev_it->second.find(key);
   if (reg_it == dev_it->second.end())
-    return false;
-  return (uint32_t) (millis() - reg_it->second) <= max_age_ms;
+    return infinitesp_core::cache_is_fresh(false, millis(), 0, max_age_ms);
+  return infinitesp_core::cache_is_fresh(true, millis(), reg_it->second, max_age_ms);
 }
 
 const std::vector<uint8_t> *InfinitESPComponent::freshest_register_(
@@ -2863,22 +2851,13 @@ bool InfinitESPComponent::write_comfort_bytes_(uint8_t activity, int heat_f, int
   }
   std::vector<uint8_t> new_row = *row;
   uint8_t base = activity * COMFORT_ENTRY_SIZE;
-  bool changed = false;
-  bool pair_changed = false;
-  if (heat_f >= 0 && new_row[base + 0] != (uint8_t) heat_f) {
-    new_row[base + 0] = (uint8_t) heat_f;
-    changed = true;
-    pair_changed = true;
-  }
-  if (cool_f >= 0 && new_row[base + 1] != (uint8_t) cool_f) {
-    new_row[base + 1] = (uint8_t) cool_f;
-    changed = true;
-    pair_changed = true;
-  }
-  if (fan_mode >= 0 && new_row[base + 2] != (uint8_t) fan_mode) {
-    new_row[base + 2] = (uint8_t) fan_mode;
-    changed = true;
-  }
+  // Byte application is the pure core's (infinitesp_core::comfort_apply):
+  // a negative argument leaves the byte unchanged, an already-equal byte
+  // does not count as changed.
+  infinitesp_core::ComfortApplyResult applied =
+      infinitesp_core::comfort_apply(new_row, activity, heat_f, cool_f, fan_mode);
+  bool changed = applied.changed;
+  bool pair_changed = applied.pair_changed;
   if (!changed) {
     ESP_LOGI("InfinitESP", "400A %s entry already holds the requested bytes — no write", ACTIVITY_NAMES[activity]);
     return true;
@@ -2886,25 +2865,24 @@ bool InfinitESPComponent::write_comfort_bytes_(uint8_t activity, int heat_f, int
   // Deadband guards the pair THIS write creates. A fan-only write must
   // not be refused because of a pair the wall already holds (the wall
   // may legitimately serve cool < heat + 3 in a row we did not write).
-  if (pair_changed && (int) new_row[base + 1] - (int) new_row[base + 0] < 3) {
+  if (pair_changed && !infinitesp_core::comfort_pair_ok(new_row[base + 0], new_row[base + 1])) {
     ESP_LOGW("InfinitESP",
              "400A write refused: %s pair heat %u / cool %u would break deadband (need cool >= heat + 3)",
              ACTIVITY_NAMES[activity], new_row[base + 0], new_row[base + 1]);
     return false;
   }
   uint32_t reply_age = get_tstat_reply_age_ms();
-  if (reply_age == UINT32_MAX) {
-    ESP_LOGW("InfinitESP", "400A write refused: bus unhealthy (thermostat has never answered a poll)");
-    return false;
-  }
-  if (reply_age > BUS_HEALTH_MAX_REPLY_AGE_MS) {
-    ESP_LOGW("InfinitESP", "400A write refused: bus unhealthy (last thermostat reply %u s ago)",
-             (unsigned) (reply_age / 1000));
+  if (!infinitesp_core::bus_healthy(reply_age, BUS_HEALTH_MAX_REPLY_AGE_MS)) {
+    if (reply_age == UINT32_MAX) {
+      ESP_LOGW("InfinitESP", "400A write refused: bus unhealthy (thermostat has never answered a poll)");
+    } else {
+      ESP_LOGW("InfinitESP", "400A write refused: bus unhealthy (last thermostat reply %u s ago)",
+               (unsigned) (reply_age / 1000));
+    }
     return false;
   }
   uint32_t now = millis();
-  if (last_comfort_write_ms_ != 0 &&
-      (uint32_t) (now - last_comfort_write_ms_) < COMFORT_WRITE_MIN_INTERVAL_MS) {
+  if (!infinitesp_core::rate_limit_ok(last_comfort_write_ms_, now, COMFORT_WRITE_MIN_INTERVAL_MS)) {
     ESP_LOGW("InfinitESP", "400A write refused: rate limit (%u ms since last comfort write, min %u ms)",
              (unsigned) (now - last_comfort_write_ms_), (unsigned) COMFORT_WRITE_MIN_INTERVAL_MS);
     return false;
@@ -2960,29 +2938,28 @@ bool InfinitESPComponent::write_sysctrl_mode_(uint8_t mode) {
              (unsigned) (MANUAL_WRITE_MAX_CACHE_AGE_MS / 1000));
     return false;
   }
-  if ((*row)[8] == mode) {
+  if (infinitesp_core::sysctrl_mode(*row) == (int) mode) {
     ESP_LOGI("InfinitESP", "4605 already holds mode %s — no write", MODE_NAMES[mode]);
     return true;
   }
   uint32_t reply_age = get_tstat_reply_age_ms();
-  if (reply_age == UINT32_MAX) {
-    ESP_LOGW("InfinitESP", "4605 write refused: bus unhealthy (thermostat has never answered a poll)");
-    return false;
-  }
-  if (reply_age > BUS_HEALTH_MAX_REPLY_AGE_MS) {
-    ESP_LOGW("InfinitESP", "4605 write refused: bus unhealthy (last thermostat reply %u s ago)",
-             (unsigned) (reply_age / 1000));
+  if (!infinitesp_core::bus_healthy(reply_age, BUS_HEALTH_MAX_REPLY_AGE_MS)) {
+    if (reply_age == UINT32_MAX) {
+      ESP_LOGW("InfinitESP", "4605 write refused: bus unhealthy (thermostat has never answered a poll)");
+    } else {
+      ESP_LOGW("InfinitESP", "4605 write refused: bus unhealthy (last thermostat reply %u s ago)",
+               (unsigned) (reply_age / 1000));
+    }
     return false;
   }
   uint32_t now = millis();
-  if (last_sysctrl_write_ms_ != 0 &&
-      (uint32_t) (now - last_sysctrl_write_ms_) < SYSCTRL_WRITE_MIN_INTERVAL_MS) {
+  if (!infinitesp_core::rate_limit_ok(last_sysctrl_write_ms_, now, SYSCTRL_WRITE_MIN_INTERVAL_MS)) {
     ESP_LOGW("InfinitESP", "4605 write refused: rate limit (%u ms since last mode write, min %u ms)",
              (unsigned) (now - last_sysctrl_write_ms_), (unsigned) SYSCTRL_WRITE_MIN_INTERVAL_MS);
     return false;
   }
   std::vector<uint8_t> new_row = *row;
-  new_row[8] = mode;
+  infinitesp_core::sysctrl_with_mode(new_row, mode);
   std::vector<uint8_t> payload = {0x00, (uint8_t) (REG_TSTAT_SYSCTRL >> 8),
                                   (uint8_t) (REG_TSTAT_SYSCTRL & 0xFF)};
   payload.insert(payload.end(), new_row.begin(), new_row.end());
@@ -3001,9 +2978,9 @@ bool InfinitESPComponent::set_sysctrl_mode(uint8_t mode) { return write_sysctrl_
 
 int InfinitESPComponent::get_system_mode() const {
   auto *row = get_register(ADDR_THERMOSTAT, REG_TSTAT_SYSCTRL);
-  if (!row || row->size() <= 8)
+  if (!row)
     return -1;
-  return (*row)[8];
+  return infinitesp_core::sysctrl_mode(*row);
 }
 
 uint32_t InfinitESPComponent::get_sysctrl_cache_age_ms() const {
@@ -3041,16 +3018,16 @@ bool InfinitESPComponent::write_manual_heat(uint8_t fahrenheit) {
 
 int InfinitESPComponent::get_manual_heat_f() const {
   auto *row = get_register(ADDR_THERMOSTAT, comfort_reg_for_zone(1));
-  if (!row || row->size() < COMFORT_ACTIVITY_COUNT * COMFORT_ENTRY_SIZE)
+  if (!row)
     return -1;
-  return (*row)[COMFORT_MANUAL * COMFORT_ENTRY_SIZE + 0];
+  return infinitesp_core::comfort_heat_f(*row, COMFORT_MANUAL);
 }
 
 int InfinitESPComponent::get_manual_cool_f() const {
   auto *row = get_register(ADDR_THERMOSTAT, comfort_reg_for_zone(1));
-  if (!row || row->size() < COMFORT_ACTIVITY_COUNT * COMFORT_ENTRY_SIZE)
+  if (!row)
     return -1;
-  return (*row)[COMFORT_MANUAL * COMFORT_ENTRY_SIZE + 1];
+  return infinitesp_core::comfort_cool_f(*row, COMFORT_MANUAL);
 }
 
 uint32_t InfinitESPComponent::get_comfort_cache_age_ms() const {
@@ -3090,9 +3067,9 @@ bool InfinitESPComponent::write_manual_fan(uint8_t fan_mode) {
 
 int InfinitESPComponent::get_manual_fan() const {
   auto *row = get_register(ADDR_THERMOSTAT, comfort_reg_for_zone(1));
-  if (!row || row->size() < COMFORT_ACTIVITY_COUNT * COMFORT_ENTRY_SIZE)
+  if (!row)
     return -1;
-  return (*row)[COMFORT_MANUAL * COMFORT_ENTRY_SIZE + 2];
+  return infinitesp_core::comfort_fan(*row, COMFORT_MANUAL);
 }
 
 // ============================================================
@@ -3116,30 +3093,24 @@ bool InfinitESPComponent::write_activity_fan(uint8_t activity, uint8_t fan_mode)
 }
 
 int InfinitESPComponent::get_activity_heat_f(uint8_t activity) const {
-  if (activity >= COMFORT_ACTIVITY_COUNT)
-    return -1;
   auto *row = get_register(ADDR_THERMOSTAT, comfort_reg_for_zone(1));
-  if (!row || row->size() < COMFORT_ACTIVITY_COUNT * COMFORT_ENTRY_SIZE)
+  if (!row)
     return -1;
-  return (*row)[activity * COMFORT_ENTRY_SIZE + 0];
+  return infinitesp_core::comfort_heat_f(*row, activity);
 }
 
 int InfinitESPComponent::get_activity_cool_f(uint8_t activity) const {
-  if (activity >= COMFORT_ACTIVITY_COUNT)
-    return -1;
   auto *row = get_register(ADDR_THERMOSTAT, comfort_reg_for_zone(1));
-  if (!row || row->size() < COMFORT_ACTIVITY_COUNT * COMFORT_ENTRY_SIZE)
+  if (!row)
     return -1;
-  return (*row)[activity * COMFORT_ENTRY_SIZE + 1];
+  return infinitesp_core::comfort_cool_f(*row, activity);
 }
 
 int InfinitESPComponent::get_activity_fan(uint8_t activity) const {
-  if (activity >= COMFORT_ACTIVITY_COUNT)
-    return -1;
   auto *row = get_register(ADDR_THERMOSTAT, comfort_reg_for_zone(1));
-  if (!row || row->size() < COMFORT_ACTIVITY_COUNT * COMFORT_ENTRY_SIZE)
+  if (!row)
     return -1;
-  return (*row)[activity * COMFORT_ENTRY_SIZE + 2];
+  return infinitesp_core::comfort_fan(*row, activity);
 }
 
 uint32_t InfinitESPComponent::get_tstat_reply_age_ms() const {
@@ -3149,7 +3120,7 @@ uint32_t InfinitESPComponent::get_tstat_reply_age_ms() const {
 }
 
 bool InfinitESPComponent::bus_healthy() const {
-  return get_tstat_reply_age_ms() <= BUS_HEALTH_MAX_REPLY_AGE_MS;
+  return infinitesp_core::bus_healthy(get_tstat_reply_age_ms(), BUS_HEALTH_MAX_REPLY_AGE_MS);
 }
 
 int InfinitESPComponent::get_blower_rpm() const {

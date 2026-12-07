@@ -1,0 +1,360 @@
+#pragma once
+// ============================================================
+// infinitesp_core.h — the PURE core of the InfinitESP fork:
+// bus frame codec + CRC, the 400A comfort-row codec, the 4605
+// SYSCTRL mode codec, the cache-freshness policy, the write
+// guards, and the nursery steering law (owner decision D12).
+//
+// No ESPHome, UART, or Home Assistant dependencies: this header
+// compiles on any host with a C++17 compiler, which is what
+// makes it unit-testable (see TESTING.md at the repo root and
+// tests/ next to firmware/). The ESPHome component is a thin
+// shell over these functions — every protocol/control decision
+// that can be pure lives here, and the tests pin the behavior.
+//
+// Extracted behavior-identically from infinitesp.cpp and the
+// thermostat.yaml steering lambda (2026-12-07, tests stage 1).
+// ============================================================
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <utility>
+#include <vector>
+
+namespace infinitesp_core {
+
+// ------------------------------------------------------------
+// Frame codec (ABCD bus).
+// Wire layout: [dst, dst_bus, src, src_bus, len, pid, ext,
+// func, payload(len bytes), crc_lo, crc_hi]. The CRC is the
+// Modbus CRC-16 (reflected polynomial 0xA001, initial value
+// 0x0000), computed over header + payload and appended
+// little-endian. This matches ESPHome's crc16(data, len,
+// 0x0000, 0xA001) call in InfinitESPComponent::compute_crc_.
+// ------------------------------------------------------------
+constexpr size_t kFrameHeaderSize = 8;
+constexpr size_t kFrameCrcSize = 2;
+constexpr size_t kFrameMinSize = kFrameHeaderSize + kFrameCrcSize;  // 10
+
+inline uint16_t bus_crc16(const uint8_t *data, size_t len) {
+  uint16_t crc = 0x0000;
+  for (size_t i = 0; i < len; i++) {
+    crc ^= data[i];
+    for (int bit = 0; bit < 8; bit++)
+      crc = (crc & 0x0001) ? (uint16_t) ((crc >> 1) ^ 0xA001) : (uint16_t) (crc >> 1);
+  }
+  return crc;
+}
+
+struct BusFrame {
+  uint8_t dst{0};
+  uint8_t dst_bus{0};
+  uint8_t src{0};
+  uint8_t src_bus{0};
+  uint8_t length{0};  // payload length, as carried in header byte 4
+  uint8_t pid{0};
+  uint8_t ext{0};
+  uint8_t func{0};
+  std::vector<uint8_t> payload;
+};
+
+// Build a complete wire frame exactly as transmit_frame_ does:
+// pid and ext are always 0x00 on transmit.
+inline std::vector<uint8_t> build_frame(uint8_t dst, uint8_t dst_bus, uint8_t src, uint8_t src_bus,
+                                        uint8_t func, const std::vector<uint8_t> &payload) {
+  std::vector<uint8_t> frame;
+  frame.reserve(kFrameHeaderSize + payload.size() + kFrameCrcSize);
+  frame.push_back(dst);
+  frame.push_back(dst_bus);
+  frame.push_back(src);
+  frame.push_back(src_bus);
+  frame.push_back((uint8_t) payload.size());
+  frame.push_back(0x00);  // pid
+  frame.push_back(0x00);  // ext
+  frame.push_back(func);
+  frame.insert(frame.end(), payload.begin(), payload.end());
+  uint16_t crc = bus_crc16(frame.data(), frame.size());
+  frame.push_back((uint8_t) (crc & 0xFF));
+  frame.push_back((uint8_t) ((crc >> 8) & 0xFF));
+  return frame;
+}
+
+// CRC check over exactly frame_len bytes (the caller derives
+// frame_len from the frame's own len byte, never from a buffer
+// size — issue #56).
+inline bool frame_crc_valid(const uint8_t *bytes, size_t frame_len) {
+  if (bytes == nullptr || frame_len < kFrameMinSize)
+    return false;
+  uint16_t computed = bus_crc16(bytes, frame_len - kFrameCrcSize);
+  uint16_t received = (uint16_t) (bytes[frame_len - 2] | (bytes[frame_len - 1] << 8));
+  return computed == received;
+}
+
+// Split a wire frame into header fields + payload. The payload
+// is bounded by frame_len (never by a surrounding buffer —
+// issue #56). Returns false when frame_len cannot hold the
+// header + CRC + the payload its len byte claims.
+inline bool parse_frame(const uint8_t *bytes, size_t frame_len, BusFrame &out) {
+  if (bytes == nullptr || frame_len < kFrameMinSize)
+    return false;
+  if (frame_len < kFrameHeaderSize + (size_t) bytes[4] + kFrameCrcSize)
+    return false;
+  out.dst = bytes[0];
+  out.dst_bus = bytes[1];
+  out.src = bytes[2];
+  out.src_bus = bytes[3];
+  out.length = bytes[4];
+  out.pid = bytes[5];
+  out.ext = bytes[6];
+  out.func = bytes[7];
+  out.payload.assign(bytes + kFrameHeaderSize, bytes + frame_len - kFrameCrcSize);
+  return true;
+}
+
+// ------------------------------------------------------------
+// Comfort row codec (table 0x400A + zone - 1).
+// A row is 35 bytes: 5 activities x 7 bytes. Per activity r:
+// heat at r*7+0, cool at r*7+1, fan at r*7+2 (bytes 3..6 of an
+// entry are the wall's own data; the codec never touches them).
+// Activities: 0 home, 1 away, 2 sleep, 3 wake, 4 manual — the
+// manual slot offsets are therefore 28 (heat), 29 (cool),
+// 30 (fan). Fan encoding: 0 auto, 1 low, 2 med, 3 high.
+// Setpoint bytes are whole degrees Fahrenheit.
+// ------------------------------------------------------------
+constexpr size_t kComfortActivityCount = 5;
+constexpr size_t kComfortEntrySize = 7;
+constexpr size_t kComfortRowSize = kComfortActivityCount * kComfortEntrySize;  // 35
+constexpr uint8_t kActivityHome = 0;
+constexpr uint8_t kActivityAway = 1;
+constexpr uint8_t kActivitySleep = 2;
+constexpr uint8_t kActivityWake = 3;
+constexpr uint8_t kActivityManual = 4;
+constexpr uint8_t kFanAuto = 0;
+constexpr uint8_t kFanLow = 1;
+constexpr uint8_t kFanMed = 2;
+constexpr uint8_t kFanHigh = 3;
+
+inline bool comfort_row_usable(const std::vector<uint8_t> &row, uint8_t activity) {
+  return activity < kComfortActivityCount && row.size() >= kComfortRowSize;
+}
+
+// Entry getters: -1 when the row/activity cannot be read.
+inline int comfort_heat_f(const std::vector<uint8_t> &row, uint8_t activity) {
+  if (!comfort_row_usable(row, activity))
+    return -1;
+  return row[activity * kComfortEntrySize + 0];
+}
+inline int comfort_cool_f(const std::vector<uint8_t> &row, uint8_t activity) {
+  if (!comfort_row_usable(row, activity))
+    return -1;
+  return row[activity * kComfortEntrySize + 1];
+}
+inline int comfort_fan(const std::vector<uint8_t> &row, uint8_t activity) {
+  if (!comfort_row_usable(row, activity))
+    return -1;
+  return row[activity * kComfortEntrySize + 2];
+}
+
+struct ComfortApplyResult {
+  bool changed{false};       // any provided byte actually moved
+  bool pair_changed{false};  // the heat or cool byte moved (deadband applies)
+};
+
+// Apply the provided bytes of one activity to a row copy, in the
+// write-core's exact semantics: a negative argument leaves that
+// byte unchanged, and a byte already holding the requested value
+// does not count as changed. Range checks are the caller's job
+// (the write-core refuses out-of-range values before applying).
+inline ComfortApplyResult comfort_apply(std::vector<uint8_t> &row, uint8_t activity, int heat_f,
+                                        int cool_f, int fan_mode) {
+  ComfortApplyResult result;
+  if (!comfort_row_usable(row, activity))
+    return result;
+  size_t base = (size_t) activity * kComfortEntrySize;
+  if (heat_f >= 0 && row[base + 0] != (uint8_t) heat_f) {
+    row[base + 0] = (uint8_t) heat_f;
+    result.changed = true;
+    result.pair_changed = true;
+  }
+  if (cool_f >= 0 && row[base + 1] != (uint8_t) cool_f) {
+    row[base + 1] = (uint8_t) cool_f;
+    result.changed = true;
+    result.pair_changed = true;
+  }
+  if (fan_mode >= 0 && row[base + 2] != (uint8_t) fan_mode) {
+    row[base + 2] = (uint8_t) fan_mode;
+    result.changed = true;
+  }
+  return result;
+}
+
+// The pair deadband the wall requires on any pair a write
+// creates: cool >= heat + 3 °F.
+inline bool comfort_pair_ok(int heat_f, int cool_f) { return cool_f - heat_f >= 3; }
+
+// ------------------------------------------------------------
+// SYSCTRL mode codec (table 0x4605, byte 8 = field 0x14).
+// Encoding proven live 2026-12-01: 0 auto, 1 heat, 2 cool,
+// 3 off, 4 fan only. The full row is 35 bytes; only byte 8 is
+// the mode, the rest of the row is live data that a writer
+// preserves byte-for-byte (full-row read-modify-write).
+// ------------------------------------------------------------
+constexpr size_t kSysctrlModeOffset = 8;
+constexpr uint8_t kModeAuto = 0;
+constexpr uint8_t kModeHeat = 1;
+constexpr uint8_t kModeCool = 2;
+constexpr uint8_t kModeOff = 3;
+constexpr uint8_t kModeFanOnly = 4;
+
+// -1 when the row is too short to hold the mode byte.
+inline int sysctrl_mode(const std::vector<uint8_t> &row) {
+  if (row.size() <= kSysctrlModeOffset)
+    return -1;
+  return row[kSysctrlModeOffset];
+}
+
+// Set byte 8 on a row copy; every other byte is preserved.
+// Returns false when the row is too short.
+inline bool sysctrl_with_mode(std::vector<uint8_t> &row, uint8_t mode) {
+  if (row.size() <= kSysctrlModeOffset)
+    return false;
+  row[kSysctrlModeOffset] = mode;
+  return true;
+}
+
+// Mapping to the emulator's set_mode encoding: the emulator
+// numbers 3 = fan only and 4 = off — exactly swapped versus
+// the 4605 wire encoding. Feeding a raw 4605 byte into
+// set_mode (or vice versa) without this table swaps off and
+// fan-only. The mapping is an involution: one table both ways.
+// Values outside 0..4 pass through unchanged.
+inline uint8_t sysctrl_mode_to_emulator(uint8_t mode) {
+  if (mode == kModeOff)
+    return 4;
+  if (mode == kModeFanOnly)
+    return 3;
+  return mode;
+}
+inline uint8_t emulator_mode_to_sysctrl(uint8_t mode) { return sysctrl_mode_to_emulator(mode); }
+
+// ------------------------------------------------------------
+// Cache freshness policy.
+// Freshness is proof the WALL holds the cached bytes, so only a
+// store of data that arrived in a real bus frame may stamp the
+// row. A write-through store (from_response == false) updates
+// the data — the next read-modify-write builds on what we
+// wrote — but never the stamp: this dialect has no write ACK,
+// so if replies for the register have died, the write gates
+// must let the cache go stale on schedule instead of writing
+// from an aging row forever.
+// ------------------------------------------------------------
+inline bool cache_stamp_on_store(bool from_response) { return from_response; }
+
+// Fresh = a stamp exists and its age is within the ceiling.
+// Millisecond subtraction is unsigned-wraparound safe, as in
+// the component's register_fresh_.
+inline bool cache_is_fresh(bool has_stamp, uint32_t now_ms, uint32_t stamp_ms,
+                           uint32_t max_age_ms) {
+  if (!has_stamp)
+    return false;
+  return (uint32_t) (now_ms - stamp_ms) <= max_age_ms;
+}
+
+// ------------------------------------------------------------
+// Write guards (pure decisions; the component supplies the
+// ages/intervals and owns the logging and the side effects).
+// ------------------------------------------------------------
+// Bus health: the thermostat has answered one of our polls
+// within the ceiling. UINT32_MAX is the never-answered age.
+inline bool bus_healthy(uint32_t reply_age_ms, uint32_t max_age_ms) {
+  return reply_age_ms != UINT32_MAX && reply_age_ms <= max_age_ms;
+}
+
+// Rate limit: at most one write per min_interval; a zero last
+// stamp means no write has happened yet this boot.
+inline bool rate_limit_ok(uint32_t last_write_ms, uint32_t now_ms, uint32_t min_interval_ms) {
+  if (last_write_ms == 0)
+    return true;
+  return (uint32_t) (now_ms - last_write_ms) >= min_interval_ms;
+}
+
+// ------------------------------------------------------------
+// Nursery steering law (owner decision D12, 2026-12-01).
+// One target; the wall's row stores a pair, so the unused byte
+// is parked at the minimum legal separation and never pursued.
+// State: 0 idle, 1 heat call, 2 cool call. All temperatures are
+// degrees Fahrenheit; the target is rounded to whole degrees
+// (lroundf) for the pair, thresholds compare against the raw
+// float target.
+//
+//   start heat: sensor <= target - 0.7   stop heat: sensor >= target - 0.3
+//   start cool: sensor >= target + 0.7   stop cool: sensor <= target + 0.3
+// (The stop thresholds sit inside the target because the
+// equipment's own tail carries the room the rest of the way.)
+// ------------------------------------------------------------
+constexpr int kSteerIdle = 0;
+constexpr int kSteerHeat = 1;
+constexpr int kSteerCool = 2;
+
+// Next call state. Adoption runs first: a call the equipment is
+// already running is adopted so the same stop thresholds govern
+// it — compressor running adopts a cool call (sensor still on
+// the calling side of the stop threshold); a turning blower
+// with the stored heat byte above its park adopts a heat call.
+// The stored-byte condition keeps the furnace's blower tail
+// from re-adopting a call this law just stopped.
+//   compressor: -1 unknown, 0 off, 1 running
+//   blower_rpm: -1 unknown, otherwise >= 0
+//   stored_heat_f: the manual row's stored heat byte
+inline int steer_next_state(int state, float sensor_f, float target_f, int compressor,
+                            int blower_rpm, int stored_heat_f) {
+  int t_i = (int) lroundf(target_f);
+  if (compressor == 1 && state != kSteerCool && sensor_f > target_f + 0.3f)
+    state = kSteerCool;
+  else if (compressor == 0 && blower_rpm > 0 && state == kSteerIdle &&
+           sensor_f < target_f - 0.3f && stored_heat_f > t_i - 2)
+    state = kSteerHeat;
+  if (state == kSteerHeat && sensor_f >= target_f - 0.3f)
+    state = kSteerIdle;
+  else if (state == kSteerCool && sensor_f <= target_f + 0.3f)
+    state = kSteerIdle;
+  else if (state == kSteerIdle && sensor_f <= target_f - 0.7f)
+    state = kSteerHeat;
+  else if (state == kSteerIdle && sensor_f >= target_f + 0.7f)
+    state = kSteerCool;
+  return state;
+}
+
+// The pair as a pure function of (state, target):
+//   heat call: heat = target + 1, cool = target + 4
+//   cool call: heat = target - 4, cool = target - 1
+//   idle:      heat = target - 2, cool = target + 2
+// Clamps keep the pair writable at the edges: heat below 50
+// pins heat to 50 and cool to heat + 3; cool above 99 pins cool
+// to 99 and heat to cool - 3 (applied in this order).
+inline std::pair<int, int> steer_pair(int state, float target_f) {
+  int t_i = (int) lroundf(target_f);
+  int ph, pc;
+  if (state == kSteerHeat) {
+    ph = t_i + 1;
+    pc = t_i + 4;
+  } else if (state == kSteerCool) {
+    ph = t_i - 4;
+    pc = t_i - 1;
+  } else {
+    ph = t_i - 2;
+    pc = t_i + 2;
+  }
+  if (ph < 50) {
+    ph = 50;
+    pc = ph + 3;
+  }
+  if (pc > 99) {
+    pc = 99;
+    ph = pc - 3;
+  }
+  return {ph, pc};
+}
+
+}  // namespace infinitesp_core

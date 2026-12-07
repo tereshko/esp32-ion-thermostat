@@ -19,7 +19,15 @@
 #include <string>
 #include <map>
 #include <set>
+#include <utility>
 #include <vector>
+
+// Pure protocol/control core (frame codec + CRC, 400A/4605 codecs,
+// cache-freshness policy, write guards, nursery steering law D12).
+// No ESPHome dependencies; pinned by the host unit tests in tests/
+// (see TESTING.md at the repo root). This component is a thin
+// ESPHome shell over it — do not re-implement core logic here.
+#include "infinitesp_core.h"
 
 namespace esphome {
 namespace sensor {
@@ -876,6 +884,21 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   int get_activity_heat_f(uint8_t activity) const;
   int get_activity_cool_f(uint8_t activity) const;
   int get_activity_fan(uint8_t activity) const;
+  // ============================================================
+  // NURSERY STEERING LAW (D12) — thin wrappers over the pure
+  // core (infinitesp_core.h), exposed for the thermostat.yaml
+  // steering lambda. The law itself lives in the core and is
+  // pinned by tests/; see steer_next_state / steer_pair there
+  // for the thresholds, adoption rules, and pair table.
+  // ============================================================
+  int steer_next_state(int state, float sensor_f, float target_f, int compressor, int blower_rpm,
+                       int stored_heat_f) const {
+    return infinitesp_core::steer_next_state(state, sensor_f, target_f, compressor, blower_rpm,
+                                             stored_heat_f);
+  }
+  std::pair<int, int> steer_pair(int state, float target_f) const {
+    return infinitesp_core::steer_pair(state, target_f);
+  }
   // ============================================================
   // SYSTEM MODE CONTROL (2026-12-01 — NOT part of upstream
   // InfinitESP; exists only in this fork). The thermostat's
