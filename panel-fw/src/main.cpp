@@ -22,6 +22,14 @@
  * below selects the path; = 0 restores the previous LovyanGFX
  * synchronous flush, unchanged, as a one-line fallback.
  *
+ * Fix 2026-12-07 (bench: torn frames — two screens composited in
+ * horizontal bands during screen changes): the DMA flush no
+ * longer signals lv_display_flush_ready() from the completion
+ * ISR. disp_flush() waits for its own transfer's completion on a
+ * semaphore and signals ready itself, exactly once per flush —
+ * the same completion contract the sync path always gave LVGL.
+ * See the long comment at g_lcd_done_sem.
+ *
  * The fallback flush swaps the RGB565 bytes IN PLACE with
  * lv_draw_sw_rgb565_swap, then pushes the buffer with the
  * SYNCHRONOUS tft.pushImage() between startWrite()/endWrite()
@@ -69,6 +77,8 @@
 #include "driver/spi_master.h"
 #include "driver/ledc.h"
 #include "esp_lcd_panel_io.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #endif
 
 /* ================= LovyanGFX device (from panel-fw-test) ================= */
@@ -155,7 +165,8 @@ static lv_display_t *g_disp = nullptr;
  * queue -> on_color_trans_done, accumulated in the callback);
  * "render" = the rest of the lv_timer_handler call (handler time
  * minus the in-handler transfer cost — for esp_lcd that cost is
- * the queueing inside disp_flush, the wire time runs async). One
+ * the queueing plus the completion wait inside disp_flush, which
+ * is also where the wire time lands). One
  * summary line every 5 s in loop(). PERF_LOG 0 strips it all. */
 #if PERF_LOG
 static uint32_t g_perf_xfer_total_us = 0;  /* monotonic: loop() deltas it per handler call */
@@ -178,9 +189,37 @@ static const int PIN_T_SDA = 8, PIN_T_SCL = 9, PIN_T_INT = 13, PIN_T_RST = 14;
 
 static esp_lcd_panel_io_handle_t g_io = nullptr;
 
-/* Pending-transfer attribution: LVGL flushes complete in FIFO
- * order, so a small ring of (start time, is_last) pairs is enough
- * to time every DMA transfer in the done callback. */
+/* Flush completion handshake (fix 2026-12-07, torn frames on the
+ * bench: two screens composited in horizontal bands during screen
+ * changes). The ported dma-fw glue signalled lv_display_flush_ready()
+ * directly from the SPI completion ISR and trusted the chain
+ * "one queued color transaction per flush -> one callback -> one
+ * flush_ready" to hold under every load. That chain is an assumption,
+ * not a guarantee: LVGL keeps a SINGLE `flushing` flag for both draw
+ * buffers (lv_display.c: lv_display_flush_ready() just clears it), so
+ * any completion that is counted early, late or twice desynchronises
+ * LVGL's buffer bookkeeping from the DMA queue, and LVGL then renders
+ * the next screen into a buffer whose pixels the DMA has not read
+ * yet — the banded composite Anton photographed. panel-dma-fw never
+ * stressed this: its screens are static (a reused buffer is rewritten
+ * with identical pixels, so a desync is invisible) and its bench
+ * frames were wire-bound, i.e. the callback happened to stay honest
+ * under that load.
+ *
+ * The fix makes the invariants hold BY CONSTRUCTION, with the same
+ * completion contract the proven LovyanGFX sync path gave LVGL:
+ * disp_flush() does not return until THIS flush's pixel DMA has
+ * actually completed (the done callback only posts a semaphore),
+ * and flush_ready is then called exactly once, in order, from the
+ * flush context. The ISR never touches LVGL state, the pending ring
+ * below is perf attribution only and can no longer desync anything,
+ * and at most one color transfer is ever outstanding, so a draw
+ * buffer is never reused while its DMA is in flight. */
+static SemaphoreHandle_t g_lcd_done_sem = nullptr;
+
+/* Pending-transfer attribution (perf only): LVGL flushes complete
+ * in FIFO order, so a small ring of (start time, is_last) pairs is
+ * enough to time every DMA transfer in the done callback. */
 struct PendItem { uint32_t t0; bool is_last; };
 static volatile PendItem g_pend[16];
 static volatile uint8_t g_pend_head = 0;  /* ISR pops */
@@ -189,8 +228,7 @@ static volatile uint8_t g_pend_tail = 0;  /* flush pushes */
 static bool IRAM_ATTR lcd_done_cb(esp_lcd_panel_io_handle_t io,
                                   esp_lcd_panel_io_event_data_t *edata,
                                   void *user_ctx) {
-  (void)io; (void)edata;
-  lv_display_t *disp = (lv_display_t *)user_ctx;
+  (void)io; (void)edata; (void)user_ctx;
   if (g_pend_head != g_pend_tail) {
     uint32_t pt0 = g_pend[g_pend_head].t0;        /* field copy: g_pend is volatile */
     bool plast = g_pend[g_pend_head].is_last;
@@ -209,8 +247,11 @@ static bool IRAM_ATTR lcd_done_cb(esp_lcd_panel_io_handle_t io,
     (void)pt0; (void)plast;
 #endif
   }
-  lv_display_flush_ready(disp);
-  return false;
+  /* Post the completion; disp_flush() is blocked on this semaphore
+   * and performs the single lv_display_flush_ready() itself. */
+  BaseType_t hp_task_woken = pdFALSE;
+  if (g_lcd_done_sem) xSemaphoreGiveFromISR(g_lcd_done_sem, &hp_task_woken);
+  return hp_task_woken == pdTRUE;
 }
 
 /* --- backlight on GPIO11 via LEDC (this path has no LovyanGFX
@@ -252,8 +293,9 @@ static void lcd_cmd(uint8_t cmd, const uint8_t *data, size_t n, uint32_t delay_m
  * (rotation 0 | BGR, per Panel_LCD::update_madctl with
  * rgb_order=false) and INVON (cfg.invert=true). Copied from
  * panel-dma-fw, where backends B/C ran exactly this on the real
- * panel. Needs g_disp to exist: it is the done callback's
- * user_ctx, so setup() calls this after lv_display_create(). */
+ * panel. The completion semaphore is created here, before the
+ * panel IO exists, so the done callback can post to it from the
+ * first color transfer on. */
 static void esp_panel_init(uint32_t pclk_hz) {
   /* hardware reset on GPIO12 (active low) */
   pinMode(PIN_RST, OUTPUT);
@@ -269,6 +311,8 @@ static void esp_panel_init(uint32_t pclk_hz) {
   buscfg.quadhd_io_num = -1;
   buscfg.max_transfer_sz = SCR_W * BUF_LINES * 2;
   ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO));
+
+  if (!g_lcd_done_sem) g_lcd_done_sem = xSemaphoreCreateBinary();
 
   esp_lcd_panel_io_spi_config_t io_cfg = {};
   io_cfg.dc_gpio_num = (gpio_num_t)PIN_DC;
@@ -361,6 +405,11 @@ static void disp_flush(lv_display_t *display, const lv_area_t *area, uint8_t *da
 #if PERF_LOG
   uint32_t sync_t0 = micros();
 #endif
+  /* No transfer from a previous flush can be outstanding (the
+   * previous disp_flush waited for its own completion), but drain
+   * a possibly spurious semaphore token anyway: the wait below
+   * must be released by THIS flush's completion, nobody else's. */
+  if (g_lcd_done_sem) xSemaphoreTake(g_lcd_done_sem, 0);
   uint8_t caset[4] = {(uint8_t)(area->x1 >> 8), (uint8_t)area->x1,
                       (uint8_t)(area->x2 >> 8), (uint8_t)area->x2};
   uint8_t raset[4] = {(uint8_t)(area->y1 >> 8), (uint8_t)area->y1,
@@ -374,11 +423,23 @@ static void disp_flush(lv_display_t *display, const lv_area_t *area, uint8_t *da
     g_pend_tail = nt;
   }
   esp_lcd_panel_io_tx_color(g_io, 0x2C, data, w * h * 2);
+  /* Wait until this flush's pixel DMA has actually completed
+   * (lcd_done_cb posts the semaphore from the completion ISR).
+   * A strip is 25 600 B — 2.6 ms on the wire at 80 MHz — so the
+   * 100 ms timeout is a watchdog, not a schedule: if a completion
+   * were ever lost, the UI degrades to one logged hitch instead
+   * of freezing mid-frame on LVGL's `while (disp->flushing);`. */
+  if (g_lcd_done_sem &&
+      xSemaphoreTake(g_lcd_done_sem, pdMS_TO_TICKS(100)) != pdTRUE) {
+    Serial.printf("[panel-fw][lcd] flush completion timeout — signalling ready anyway\n");
+  }
 #if PERF_LOG
-  g_perf_xfer_total_us += micros() - sync_t0;     /* queueing cost; wire time lands in lcd_done_cb */
+  g_perf_xfer_total_us += micros() - sync_t0;     /* queue + completion wait; the ISR split stays in lcd_done_cb */
 #endif
-  /* flush_ready comes from lcd_done_cb when the DMA transfer
-   * actually completes — LVGL must not reuse this buffer sooner. */
+  /* Exactly one flush_ready per flush, in order, from task
+   * context, after the pixels are on the wire — LVGL may reuse
+   * this buffer from here on, and not a moment sooner. */
+  lv_display_flush_ready(display);
 }
 #else
 static void disp_flush(lv_display_t *display, const lv_area_t *area, uint8_t *data) {
