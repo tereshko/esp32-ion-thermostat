@@ -124,25 +124,47 @@ static void nav_load_now(int idx) {
  * already updated by each request, in order). */
 static int g_pending_nav_idx = -1;
 static bool g_pending_nav_scheduled = false;
+/* Stack depth a cancel of the pending transition must restore.
+ * A navigation request decides the stack change and queues the
+ * load as one unit, so the depth is captured BEFORE that request
+ * touches the stack: cancelling the load then undoes the whole
+ * request, including the entry it pushed (review remark
+ * 2026-12-07: the pushed entry survived the cancel, and the next
+ * X press popped it onto the same screen — back looked dead).
+ * Every queueing request overwrites the record, so with several
+ * requests in one pass the last one wins. go_tab() records 0:
+ * its stack reset is unconditional, and a cancel must not
+ * resurrect the pre-tab stack. -1 = no pending transition. */
+static int g_pending_nav_sp = -1;
 
 static void nav_load_async_cb(void *user_data) {
   (void)user_data;
   g_pending_nav_scheduled = false;
   int idx = g_pending_nav_idx;
   g_pending_nav_idx = -1;
-  if (idx >= 0) nav_load_now(idx);
+  if (idx >= 0) {
+    g_pending_nav_sp = -1;   /* consumed: no longer cancellable */
+    nav_load_now(idx);
+  }
 }
 
-static void nav_load(int idx) {
+static void nav_load(int idx, int restore_sp) {
   g_pending_nav_idx = idx;
+  g_pending_nav_sp = restore_sp;
 }
 
 /* A navigation request that resolves to the screen already showing
  * cancels any queued transition: the user steered back to where
  * they already are, so the pending load must not fire afterwards.
- * If the async callback is already armed it reads the cleared
- * target and loads nothing. */
-static void nav_cancel_pending(void) { g_pending_nav_idx = -1; }
+ * The cancel also rolls the back stack back to the depth recorded
+ * when the cancelled transition was queued, undoing that request's
+ * stack change along with its load. If the async callback is
+ * already armed it reads the cleared target and loads nothing. */
+static void nav_cancel_pending(void) {
+  if (g_pending_nav_sp >= 0) nav_sp = g_pending_nav_sp;
+  g_pending_nav_sp = -1;
+  g_pending_nav_idx = -1;
+}
 
 void nav_pump(void) {
   if (g_pending_nav_idx < 0 || g_pending_nav_scheduled) return;
@@ -152,6 +174,7 @@ void nav_pump(void) {
     /* Async allocation failed: never lose a navigation request. */
     int idx = g_pending_nav_idx;
     g_pending_nav_idx = -1;
+    g_pending_nav_sp = -1;
     nav_load_now(idx);
   }
 }
@@ -171,12 +194,13 @@ void go(int idx) {
   }
   int cur = nav_current();
   if (idx == cur) { nav_cancel_pending(); refresh_ui(true); return; }
+  int sp_before = nav_sp;   /* depth a cancel of this request restores */
   if (idx == SCR_MAIN || nav_is_hub(idx)) {
     nav_sp = 0;                       /* root jump */
   } else if (cur >= 0 && nav_sp < 16 && (nav_sp == 0 || nav_stack[nav_sp - 1] != cur)) {
     nav_stack[nav_sp++] = cur;        /* remember the opener */
   }
-  nav_load(idx);
+  nav_load(idx, sp_before);
 }
 
 static void go_tab(int idx) {
@@ -185,21 +209,28 @@ static void go_tab(int idx) {
     return;
   }
   nav_sp = 0;
-  if (idx == nav_current()) { nav_cancel_pending(); refresh_ui(true); return; }
-  nav_load(idx);
+  if (idx == nav_current()) {
+    /* The tab reset stands even when this cancels a pending load:
+     * point the restore record at the cleared stack first, so the
+     * cancel cannot resurrect the pre-tab entries. */
+    g_pending_nav_sp = 0;
+    nav_cancel_pending(); refresh_ui(true); return;
+  }
+  nav_load(idx, 0);
 }
 
 static void go_back(void) {
   int cur = nav_current();
+  int sp_before = nav_sp;   /* depth a cancel of this request restores */
   while (nav_sp > 0) {
     int t = nav_stack[--nav_sp];
     if (nav_can(t)) {
       if (t == cur) { nav_cancel_pending(); refresh_ui(true); return; }
-      nav_load(t);
+      nav_load(t, sp_before);
       return;
     }
   }
-  if (cur != SCR_MAIN && nav_can(SCR_MAIN)) nav_load(SCR_MAIN);
+  if (cur != SCR_MAIN && nav_can(SCR_MAIN)) nav_load(SCR_MAIN, sp_before);
   else { nav_cancel_pending(); refresh_ui(true); }
 }
 

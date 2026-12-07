@@ -61,7 +61,10 @@ The lock-screen PIN is stored in NVS under its own Preferences key
 and defaults to **`1234`** until changed. Change it on the panel:
 **Settings → Change PIN** — enter the current PIN, then the new one
 twice. Five wrong attempts in a row lock PIN entry for 60 seconds
-(the lock screen shows the countdown).
+(the lock screen shows the countdown). The attempt counter lives in
+RAM only: a power cycle resets it. This lock protects against casual
+taps and wandering hands, not against PIN guessing by someone with
+physical access to the panel.
 
 ## Related
 
