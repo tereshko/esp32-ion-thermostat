@@ -14,13 +14,16 @@
  * with a DMA queue — panel-dma-fw backend C, ported here after
  * the owner's live bench run 2026-12-07 (full redraw 128 ms ->
  * 60 ms against the old sync path). The clock ships at a real
- * 80 MHz (PANEL_LCD_SPI_HZ below, owner's decision 2026-12-07)
- * with ladder step 1 applied (full GPIO drive strength, CS
- * pre-transaction delay); the earlier "60 MHz" setting in fact
- * ran at 40 MHz — see the define's comment for the divider
- * ladder. The bench verdict on 80 MHz over the loose Dupont
- * wiring is still pending; the finished panel sits on one PCB
- * with short traces, where 80 MHz is the design point.
+ * 80 MHz (PANEL_LCD_SPI_HZ below, owner's decision 2026-12-07);
+ * the earlier "60 MHz" setting in fact ran at 40 MHz — see the
+ * define's comment for the divider ladder. Build 1a (bisect,
+ * 2026-12-07): ladder step 1 (full GPIO drive strength, CS
+ * pre-transaction delay) is REVERTED after Build 1 booted
+ * healthy but showed a uniformly dark panel — the physical
+ * layer here is now identical to panel-dma-fw backend C, which
+ * displayed correctly at 80 MHz on this same bench wiring. The
+ * finished panel sits on one PCB with short traces, where
+ * 80 MHz is the design point.
  * Panel init is the manual ST7796 sequence copied byte-for-byte
  * from panel-dma-fw (= LovyanGFX
  * Panel_ST7796 list0, gamma set B + INVON). PANEL_FLUSH_ESP_LCD_DMA
@@ -54,6 +57,7 @@
 #include <esp_system.h>
 #include <esp_heap_caps.h>
 #include <esp_memory_utils.h>
+#include <esp_partition.h>
 #include <Wire.h>
 #include <Preferences.h>
 #include <LovyanGFX.hpp>
@@ -80,11 +84,12 @@
  * request of exactly 60000000 silently ran at 40 MHz (the
  * earlier "60 MHz" default; verified against the ESP-IDF
  * divider code 2026-12-07). 80000000 is the owner's decision
- * (2026-12-07): real 80 MHz, with ladder step 1 for signal
- * integrity (GPIO_DRIVE_CAP_3 on SCK/MOSI/CS + cs_ena_pretrans,
- * see esp_panel_init). The bench verdict on 80 MHz over the
- * Dupont wiring is pending; 40 MHz is the proven-clean fallback
- * and is one edit of this define away. */
+ * (2026-12-07): real 80 MHz. Ladder step 1 (GPIO_DRIVE_CAP_3
+ * on SCK/MOSI/CS + cs_ena_pretrans) was tried in Build 1 and
+ * reverted in Build 1a — dark panel on the bench; see the file
+ * header. The bench verdict on plain 80 MHz over the Dupont
+ * wiring is pending; 40 MHz is the proven-clean fallback and
+ * is one edit of this define away. */
 #define PANEL_LCD_SPI_HZ 80000000u
 
 #if PANEL_FLUSH_ESP_LCD_DMA
@@ -262,7 +267,7 @@ static bool IRAM_ATTR lcd_done_cb(esp_lcd_panel_io_handle_t io,
     uint32_t dt = micros() - pt0;
     g_perf_win_xfer_sum += dt;
     if (dt > g_perf_win_xfer_max) g_perf_win_xfer_max = dt;
-    g_perf_win_bands++;
+    g_perf_win_bands = g_perf_win_bands + 1;   /* volatile: no ++ (deprecated on volatile) */
 #else
     (void)pt0;
 #endif
@@ -303,8 +308,17 @@ static void bl_set(uint8_t duty) {
 static void lcd_cmd(uint8_t cmd, const uint8_t *data, size_t n, uint32_t delay_ms) {
   esp_err_t err = esp_lcd_panel_io_tx_param(g_io, cmd, data, n);
   if (err != ESP_OK) {
-    Serial.printf("[panel-fw][lcd] init tx_param cmd 0x%02X failed: %s\n",
+    /* An init command must never be dropped quietly: log it,
+     * retry once, and log loudly if the retry also fails. The
+     * sequence always continues to DISPON either way — a failed
+     * command skips only itself, never the remaining commands. */
+    Serial.printf("[panel-fw][lcd] init tx_param cmd 0x%02X FAILED: %s — retrying once\n",
                   cmd, esp_err_to_name(err));
+    err = esp_lcd_panel_io_tx_param(g_io, cmd, data, n);
+    if (err != ESP_OK) {
+      Serial.printf("[panel-fw][lcd] FATAL: init cmd 0x%02X failed twice: %s — panel state unknown\n",
+                    cmd, esp_err_to_name(err));
+    }
   }
   if (delay_ms) delay(delay_ms);
 }
@@ -345,26 +359,15 @@ static void esp_panel_init(uint32_t pclk_hz) {
   io_cfg.lcd_cmd_bits = 8;
   io_cfg.lcd_param_bits = 8;
   io_cfg.spi_mode = 0;
-  io_cfg.cs_ena_pretrans = 2;   /* ladder step 1: CS settles 2 bit-cycles before the first clock edge */
+  /* cs_ena_pretrans left at the driver default (0), exactly as
+   * panel-dma-fw backend C — Build 1a bisect, see file header. */
   io_cfg.trans_queue_depth = 10;
   io_cfg.on_color_trans_done = lcd_done_cb;
   io_cfg.user_ctx = g_disp;
   ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)SPI2_HOST, &io_cfg, &g_io));
 
-  /* Ladder step 1 (signal integrity at 80 MHz, code-only): full
-   * pad drive strength on the SPI outputs. The S3 datasheet
-   * gives GPIO18 — our SCK — a default drive of only 10 mA
-   * (half the usual 20 mA), into a Dupont run and the module's
-   * input capacitance; CAP_3 (~40 mA) restores the edge rate.
-   * Set after the driver has configured the pins, which is
-   * what esp_lcd_new_panel_io_spi just did. */
-  {
-    esp_err_t d1 = gpio_set_drive_capability((gpio_num_t)PIN_SCK, GPIO_DRIVE_CAP_3);
-    esp_err_t d2 = gpio_set_drive_capability((gpio_num_t)PIN_MOSI, GPIO_DRIVE_CAP_3);
-    esp_err_t d3 = gpio_set_drive_capability((gpio_num_t)PIN_CS, GPIO_DRIVE_CAP_3);
-    Serial.printf("[panel-fw][lcd] SPI drive strength CAP_3 on SCK/MOSI/CS: %s\n",
-                  (d1 == ESP_OK && d2 == ESP_OK && d3 == ESP_OK) ? "ok" : "FAILED");
-  }
+  /* GPIO drive strength left at the driver defaults, exactly
+   * as panel-dma-fw backend C — Build 1a bisect, see header. */
 
   static const uint8_t B6[]  = {0x80, 0x22, 0x3B};
   static const uint8_t E8[]  = {0x40, 0x8A, 0x00, 0x00, 0x29, 0x19, 0xA5, 0x33};
@@ -1049,6 +1052,27 @@ static const char *reset_reason_str(void) {
   }
 }
 
+/* Flash size as the running layout sees it: the end offset of
+ * the furthest partition in the table, rounded up to whole MB.
+ * ESP.getFlashChipSize() only decodes the JEDEC ID capacity
+ * byte — on the bench board the ID claims 16 MB while the die
+ * is really 8 MB (the bootloader refused a partition ending
+ * past 0x800000), so the banner prints the layout number, not
+ * the ID's claim. Same rule as the SPI clock line: print the
+ * measurement, not the request. */
+static uint32_t flash_layout_mb(void) {
+  uint32_t end_max = 0;
+  esp_partition_iterator_t it = esp_partition_find(ESP_PARTITION_TYPE_ANY,
+                                                   ESP_PARTITION_SUBTYPE_ANY, nullptr);
+  for (; it; it = esp_partition_next(it)) {
+    const esp_partition_t *p = esp_partition_get(it);
+    uint32_t end = p->address + p->size;
+    if (end > end_max) end_max = end;
+  }
+  esp_partition_iterator_release(it);
+  return (end_max + (1024u * 1024u - 1u)) / (1024u * 1024u);
+}
+
 void setup(void) {
   Serial.begin(115200);
   delay(200);
@@ -1063,7 +1087,7 @@ void setup(void) {
                 (int)esp_reset_reason(), reset_reason_str());
   Serial.printf("[panel-fw] chip %s rev %d, flash %u MB, psram %u MB\n",
                 ESP.getChipModel(), ESP.getChipRevision(),
-                (unsigned)(ESP.getFlashChipSize() / (1024 * 1024)),
+                (unsigned)flash_layout_mb(),
                 (unsigned)(ESP.getPsramSize() / (1024 * 1024)));
 
   load_state();
@@ -1191,7 +1215,9 @@ void loop(void) {
                   (unsigned)g_perf_win_hdl_max, (unsigned)g_perf_win_hdl_calls,
                   g_perf_win_hdl_calls ? (unsigned)(g_perf_win_rnd_sum / g_perf_win_hdl_calls) : 0,
                   (unsigned)g_perf_win_rnd_max, (unsigned)g_perf_win_frames);
-    g_perf_win_xfer_sum = g_perf_win_xfer_max = g_perf_win_bands = 0;
+    g_perf_win_xfer_sum = 0;   /* separate stores: these three are volatile */
+    g_perf_win_xfer_max = 0;
+    g_perf_win_bands = 0;
     g_perf_win_hdl_sum = g_perf_win_hdl_max = g_perf_win_hdl_calls = 0;
     g_perf_win_rnd_sum = g_perf_win_rnd_max = 0;
     g_perf_win_frames = 0;
