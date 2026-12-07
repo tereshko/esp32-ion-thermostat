@@ -1,42 +1,40 @@
-# ST7796 picture calibration — how to use
+# Калибровка картинки ST7796 — как пользоваться
 
-Flash panel-calib-fw the same way as panel-fw (PlatformIO, Upload over USB).
-The panel shows a single test screen with four buttons at the bottom.
+Прошей panel-calib-fw как обычную panel-fw (PlatformIO, Upload).
+На экране — один тестовый экран и четыре кнопки внизу.
 
-## What you can switch
+## Что переключать
 
-- **< Prev / Next >** — five panel register variants:
-  - V1: block B + INV ON — the settings used by the main firmware (baseline)
-  - V2: block A + INV ON — the module vendor's register block
-  - V3: block A + INV OFF
-  - V4: block B + INV OFF
-  - V5: block C + INV ON — a gamma table captured from a live shield,
-    applied on top of block B
-- **INV ON/OFF** — toggles color inversion on the current variant.
-- **GAMSET** — cycles the panel's built-in gamma curves
-  (the current value is shown under the variant name).
+- **< Prev / Next >** — пять вариантов регистров панели:
+  - V1: B + INV ON — как сейчас в основной прошивке (контроль)
+  - V2: A + INV ON — вендорный блок этого модуля
+  - V3: A + INV OFF
+  - V4: B + INV OFF
+  - V5: C + INV ON — гамма с живого шилда поверх блока B
+- **INV ON/OFF** — инверсия цветов прямо на текущем варианте.
+- **GAMSET** — по кругу переключает готовые кривые гаммы панели
+  (значение видно в строке под названием варианта).
 
-The selection is stored in NVS: after a reboot the panel comes back on the
-same variant and GAMSET value. Note the variant number (and the GAMSET
-value, if you changed it) — those are the settings to bake into the main
-firmware.
+Выбор запоминается: после перезагрузки панель встанет на том же
+варианте. Просто скажи номер варианта (и значение GAMSET, если
+трогал) — эти цифры я зашью в основную прошивку.
 
-## What to look at
+## На что смотреть
 
-Judge by the GREYS, not by the color bars:
+Судить по СЕРОМУ, а не по цветным полосам:
 
-1. **Grey ramp** (16 steps at the top): every step should be
-   distinguishable — no two neighbours merging, no crushed blacks or
-   blown-out whites at the ends.
-2. **Three grey patches, 25% / 50% / 75%**: the grey must stay NEUTRAL.
-   A shift towards blue/cyan or towards pink on these patches is the
-   main symptom of a bad gamma table. Look at these, not at the RGB
-   strip: color bars look "fine" under almost any gamma.
-3. **Picker card at the bottom**: its light-grey selected row is the
-   same grey the real menu uses. If it turns blue-ish, that is the
-   cyan tint you would see in the actual UI.
-4. **Text samples**: check the letters did not go soft or shaky after
-   a power/gamma register change (blur or jitter is a bad sign).
+1. **Серая шкала** (16 ступеней сверху): все ли ступени различимы,
+   не сливаются ли соседние, нет ли провала в тёмном или светлом
+   конце.
+2. **Три серые плашки 25% / 50% / 75%**: серый должен быть
+   НЕЙТРАЛЬНЫМ. Уход в синий/циан или в розовый на этих плашках —
+   главный признак плохой гаммы. Именно на них смотри, а не на
+   RGB-полосу: цветная полоса выглядит «нормально» при любой гамме.
+3. **Карточка пикера внизу**: её светло-серая выбранная строка —
+   то же серое, что в реальном меню. Если она голубеет — это и
+   есть тот циан, который видно на фото.
+4. Текст — для проверки, что шрифт не «поплыл» от смены регистров
+   питания (размытие/дрожание букв — плохой знак).
 
-The RGBCMY strip is only there to catch gross color errors — do not
-judge the variant by it.
+Цветные полосы (RGBCMY) — только чтобы заметить грубые перекосы
+цвета, вердикт по ним не выносить.

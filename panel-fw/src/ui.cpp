@@ -51,7 +51,15 @@ int eff_cool(void) { return S.vac_on ? S.vac_c : S.cool_sp; }
  * Loading the main screen or any hub page is a root jump and
  * clears the stack, so X on a hub page goes home. Explicit home
  * transitions (Adjust Done, PIN ok, door buttons) ride go(MAIN)
- * and inherit the clear. */
+ * and inherit the clear.
+ *
+ * The decision and stack update happen immediately in the event
+ * handler, but the actual screen load is deferred: the funnel only
+ * queues the target, and nav_pump() — called by loop() after the
+ * current lv_timer_handler() pass has returned — arms the async
+ * callback. The load therefore runs in the NEXT handler pass,
+ * after the current pass has drawn and flushed the pressed state
+ * of the button that asked for it. */
 static int nav_stack[16];
 static int nav_sp = 0;
 
@@ -67,10 +75,78 @@ static int nav_current(void) {
   for (int i = 0; i < SCR_COUNT; i++) if (g_scr[i] == a) return i;
   return -1;
 }
-static void nav_load(int idx) {
+/* Perf: the mark is taken in nav_load_now (the actual-load funnel
+ * every screen change passes through — go(), go_tab(), go_back()
+ * all end here, via the deferred queue below);
+ * perf_screen_done() is called by disp_flush() when the last band
+ * of a frame lands and only RECORDS how long the new screen's full
+ * redraw took — it runs inside the flush callback with the SPI
+ * transaction open, so the Serial print itself is deferred to
+ * perf_screen_print_pending(), which loop() calls. */
+#if PERF_LOG
+static uint32_t g_perf_scr_t0_us = 0;
+static int g_perf_scr_idx = -1;
+static volatile int g_perf_scr_ready_idx = -1;
+static uint32_t g_perf_scr_ready_ms = 0;
+void perf_screen_mark(int idx) {
+  g_perf_scr_t0_us = micros();
+  g_perf_scr_idx = idx;
+}
+void perf_screen_done(void) {
+  if (g_perf_scr_idx < 0) return;
+  g_perf_scr_ready_ms = (micros() - g_perf_scr_t0_us) / 1000;
+  g_perf_scr_ready_idx = g_perf_scr_idx;
+  g_perf_scr_idx = -1;
+}
+void perf_screen_print_pending(void) {
+  if (g_perf_scr_ready_idx < 0) return;
+  Serial.printf("[perf] screen -> %s: full redraw %u ms\n",
+                kScrName[g_perf_scr_ready_idx],
+                (unsigned)g_perf_scr_ready_ms);
+  g_perf_scr_ready_idx = -1;
+}
+#endif
+
+static void nav_load_now(int idx) {
   Serial.printf("[panel-fw][cp] screen -> %s\n", kScrName[idx]);
+#if PERF_LOG
+  perf_screen_mark(idx);
+#endif
   lv_screen_load(g_scr[idx]);
   refresh_ui(true);
+}
+
+/* Deferred load: the funnel queues a target; loop() arms it with
+ * nav_pump() once the handler pass that took the tap is over, so
+ * the lv_async_call callback — and with it the [perf] mark and the
+ * load itself — lands in the following handler pass. If several
+ * requests land in one pass, the latest target wins (the stack was
+ * already updated by each request, in order). */
+static int g_pending_nav_idx = -1;
+static bool g_pending_nav_scheduled = false;
+
+static void nav_load_async_cb(void *user_data) {
+  (void)user_data;
+  g_pending_nav_scheduled = false;
+  int idx = g_pending_nav_idx;
+  g_pending_nav_idx = -1;
+  if (idx >= 0) nav_load_now(idx);
+}
+
+static void nav_load(int idx) {
+  g_pending_nav_idx = idx;
+}
+
+void nav_pump(void) {
+  if (g_pending_nav_idx < 0 || g_pending_nav_scheduled) return;
+  if (lv_async_call(nav_load_async_cb, nullptr) == LV_RESULT_OK) {
+    g_pending_nav_scheduled = true;
+  } else {
+    /* Async allocation failed: never lose a navigation request. */
+    int idx = g_pending_nav_idx;
+    g_pending_nav_idx = -1;
+    nav_load_now(idx);
+  }
 }
 
 void go(int idx) {
@@ -1893,7 +1969,7 @@ static void build_door(void) {
   lv_obj_add_event_cb(main2, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_MAIN);
 }
 
-void build_all_screens(void) {
+bool build_all_screens(void) {
   /* Boot checkpoints (2026-12-04 boot-loop hunt): one Serial line
    * per screen with the free heap after it, so a panic or an
    * allocation failure names the exact screen from a single log.
@@ -1919,11 +1995,12 @@ void build_all_screens(void) {
     if (!g_scr[steps[i].idx]) {
       Serial.printf("[panel-fw][FATAL] screen %s failed to build (allocation?)\n",
                     kScrName[steps[i].idx]);
-      return;
+      return false;
     }
     Serial.printf("[panel-fw][cp] built %-10s heap %u\n",
                   kScrName[steps[i].idx], (unsigned)ESP.getFreeHeap());
   }
+  return true;
 }
 
 /* ============ animated setpoint numbers ============
@@ -1981,11 +2058,17 @@ void refresh_ui(bool force) {
 
   {
     static lv_obj_t *g_page = nullptr;
-    static long g_sig = 0;
+    static unsigned long g_sig = 0;
     static int g_age = 1000;
-    long sig = 0;
-    auto mix = [&sig](long v) { sig = sig * 131L + v; };
-    mix((long)(rtf * 10.0f)); mix((long)(hum * 2.0f)); mix((long)(luxv / 10.0f));
+    unsigned long sig = 0;
+    auto mix = [&sig](long v) { sig = sig * 131UL + (unsigned long)v; };
+    mix((long)(rtf * 10.0f));
+    /* An absent sensor contributes a fixed sentinel, never its
+     * raw value: (long)(NaN) is undefined behavior and would make
+     * the signature unstable (review F-01). rtf needs no guard —
+     * it is already 0.0f when the SHT40 reading is invalid. */
+    mix((hum_ok && isfinite(hum)) ? (long)(hum * 2.0f) : -1L);
+    mix((tsl_ok && isfinite(luxv)) ? (long)(luxv / 10.0f) : -1L);
     mix(m); mix(eh); mix(ec); mix(S.fan_mode); mix(S.circ_min);
     mix(S.active_profile); mix(S.profiles_on); mix(S.vac_on);
     mix(S.vac_days); mix(S.vac_h); mix(S.vac_c);

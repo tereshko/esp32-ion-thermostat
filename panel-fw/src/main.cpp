@@ -117,6 +117,19 @@ public:
 static LGFX tft;
 static lv_display_t *g_disp = nullptr;
 
+/* ================= perf instrumentation =================
+ * [perf] timing split: "transfer" = time inside tft.pushImage in
+ * disp_flush; "render" = the rest of the lv_timer_handler call
+ * (handler time minus the transfer that happened inside it). One
+ * summary line every 5 s in loop(). PERF_LOG 0 strips it all. */
+#if PERF_LOG
+static uint32_t g_perf_xfer_total_us = 0;  /* monotonic: loop() deltas it per handler call */
+static uint32_t g_perf_win_xfer_sum = 0, g_perf_win_xfer_max = 0, g_perf_win_bands = 0;
+static uint32_t g_perf_win_hdl_sum = 0, g_perf_win_hdl_max = 0, g_perf_win_hdl_calls = 0;
+static uint32_t g_perf_win_rnd_sum = 0, g_perf_win_rnd_max = 0;
+static uint32_t g_perf_win_frames = 0;
+#endif
+
 /* ================= LVGL glue (bench-proven flush, see header) ================= */
 static const uint32_t SCR_W = 320;
 static const uint32_t SCR_H = 480;
@@ -127,7 +140,21 @@ static void disp_flush(lv_display_t *display, const lv_area_t *area, uint8_t *da
   uint32_t h = lv_area_get_height(area);
   lv_draw_sw_rgb565_swap(data, w * h);            /* panel wants swapped RGB565 */
   tft.startWrite();
+#if PERF_LOG
+  uint32_t xfer_t0 = micros();
+#endif
   tft.pushImage(area->x1, area->y1, w, h, (uint16_t *)data);   /* synchronous push, NO DMA (see header) */
+#if PERF_LOG
+  uint32_t xfer_us = micros() - xfer_t0;
+  g_perf_xfer_total_us += xfer_us;
+  g_perf_win_xfer_sum += xfer_us;
+  if (xfer_us > g_perf_win_xfer_max) g_perf_win_xfer_max = xfer_us;
+  g_perf_win_bands++;
+  if (lv_display_flush_is_last(display)) {
+    g_perf_win_frames++;
+    perf_screen_done();                            /* completes a pending screen-change mark */
+  }
+#endif
   lv_display_flush_ready(display);
   tft.endWrite();                                  /* close the transaction after ready */
 }
@@ -184,10 +211,25 @@ static bool tsl_read(uint8_t reg, uint8_t *buf, int n) {
 static void tsl_probe(void) {
   uint8_t id = 0;
   if (tsl_read(0x12, &id, 1) && id == 0x50) {
-    tsl_write(0x00, 0x03);  /* ENABLE: PON | AEN */
-    tsl_write(0x01, 0x12);  /* CONTROL: gain 25x, integration 200 ms */
-    g_tsl_ok = true;
-    Serial.printf("[panel-fw] TSL2591 found\n");
+    /* g_tsl_ok only after BOTH config writes ACK: a sensor that
+     * answers its ID but refuses configuration must not be marked
+     * ready (review F-09) — tsl_cycle() retries the probe while
+     * g_tsl_ok stays false. */
+    bool ok_en  = tsl_write(0x00, 0x03);  /* ENABLE: PON | AEN */
+    /* CONTROL: AGAIN (bits 5:4) = 25x, ATIME (bits 2:0) = 200 ms.
+     * 0x11, not 0x12: 0x12 encodes ATIME 300 ms, which contradicts
+     * both the integration this firmware assumes and the CPL
+     * constant in tsl_cycle() (12.2549 = 200 ms * 25x / 408). */
+    bool ok_ctl = tsl_write(0x01, 0x11);
+    if (ok_en && ok_ctl) {
+      g_tsl_ok = true;
+      Serial.printf("[panel-fw] TSL2591 found\n");
+    } else {
+      g_tsl_ok = false;
+      g_lux = NAN;
+      Serial.printf("[panel-fw] TSL2591 config write failed (enable=%d control=%d) — will retry\n",
+                    (int)ok_en, (int)ok_ctl);
+    }
   } else {
     g_tsl_ok = false;
     g_lux = NAN;
@@ -361,6 +403,70 @@ static void load_state(void) {
     }
   }
 }
+/* Full numeric validation (review F-04): nvs_clamp above covers
+ * only the enum/index fields. The plain numeric fields and floats
+ * were loaded unchecked, so a corrupt or stale NVS entry could put
+ * a NaN setpoint or an out-of-range threshold into the UI and the
+ * control math. Ranges are the UI's own limits (stepper guards in
+ * step_cb, slider ranges in the brightness/volume builders), not
+ * new policy: setpoint heat 50..85, cool ..99 with the project's
+ * deadband rule (cool >= heat + 3, fixed by raising cool, exactly
+ * as the steppers do); vac_days 1..30; vol 0..100 %; brightness
+ * slider 15..100 %; wd_noheat 5..60; wd_long 15..120;
+ * alert_low 40..65; alert_hum 40..80. Floats must be finite;
+ * filter_hours is a plain counter (finite, not negative);
+ * sht40_cal_offset has no UI control, so finiteness is its only
+ * check. Every fix is logged; corrected values are written back
+ * by the next save_state_if_changed(). */
+static void nvs_range(const char *field, int &v, int lo, int hi) {
+  int nv = v < lo ? lo : (v > hi ? hi : v);
+  if (nv != v) {
+    Serial.printf("[cp] NVS validate: %s=%d -> %d\n", field, v, nv);
+    v = nv;
+  }
+}
+static void nvs_pair(const char *hf, int &h, const char *cf, int &c) {
+  nvs_range(hf, h, 50, 85);
+  nvs_range(cf, c, 50, 99);
+  if (c < h + 3) {
+    Serial.printf("[cp] NVS validate: %s=%d -> %d (deadband over %s=%d)\n",
+                  cf, c, h + 3, hf, h);
+    c = h + 3;
+  }
+}
+static void validate_state(void) {
+  nvs_pair("heat_sp", S.heat_sp, "cool_sp", S.cool_sp);
+  nvs_pair("home_h", S.home_h, "home_c", S.home_c);
+  nvs_pair("away_h", S.away_h, "away_c", S.away_c);
+  nvs_pair("sleep_h", S.sleep_h, "sleep_c", S.sleep_c);
+  nvs_pair("day_h", S.day_h, "day_c", S.day_c);
+  nvs_pair("eve_h", S.eve_h, "eve_c", S.eve_c);
+  nvs_pair("night_h", S.night_h, "night_c", S.night_c);
+  nvs_pair("vac_h", S.vac_h, "vac_c", S.vac_c);
+  nvs_range("vac_days", S.vac_days, 1, 30);
+  nvs_range("vol_pct", S.vol_pct, 0, 100);
+  nvs_range("wd_noheat", S.wd_noheat, 5, 60);
+  nvs_range("wd_long", S.wd_long, 15, 120);
+  nvs_range("alert_low", S.alert_low, 40, 65);
+  nvs_range("alert_hum", S.alert_hum, 40, 80);
+  if (!isfinite(S.bright_man)) {
+    Serial.printf("[cp] NVS validate: bright_man not finite -> 0.85\n");
+    S.bright_man = 0.85f;
+  } else if (S.bright_man < 0.15f || S.bright_man > 1.0f) {
+    float nv = S.bright_man < 0.15f ? 0.15f : 1.0f;
+    Serial.printf("[cp] NVS validate: bright_man=%.3f -> %.3f\n",
+                  (double)S.bright_man, (double)nv);
+    S.bright_man = nv;
+  }
+  if (!isfinite(S.filter_hours) || S.filter_hours < 0.0f) {
+    Serial.printf("[cp] NVS validate: filter_hours=%.3f -> 0\n", (double)S.filter_hours);
+    S.filter_hours = 0.0f;
+  }
+  if (!isfinite(S.sht40_cal_offset)) {
+    Serial.printf("[cp] NVS validate: sht40_cal_offset not finite -> 0\n");
+    S.sht40_cal_offset = 0.0f;
+  }
+}
 static void save_state_if_changed(void) {
   static PersistPack last;
   static bool have_last = false;
@@ -395,6 +501,7 @@ static void save_state_if_changed(void) {
 /* ================= backlight engine (YAML 2 s interval) ================= */
 static void backlight_tick(void) {
   float target;
+  bool manual = false;
   if (lv_screen_active() == g_scr[SCR_STANDBY]) {
     /* night dimming needs a clock (22:00-07:00); without one the
      * standby level is the plain 0.30, as in the YAML when its
@@ -405,10 +512,20 @@ static void backlight_tick(void) {
     target = (lx < 2) ? 0.30f : (lx < 10) ? 0.45f : (lx < 60) ? 0.65f : (lx < 250) ? 0.85f : 1.0f;
   } else {
     target = S.bright_man;
+    manual = true;
   }
-  if (fabsf(target - S.bright_cur) > 0.03f) {
+  /* Manual mode applies on ANY change of the rounded PWM step:
+   * the old 0.03 deadband swallowed small slider moves whole
+   * (the saved level and the lit level diverged, review F-07).
+   * The deadband stays for the automatic/standby targets, where
+   * it damps lux jitter around the band edges. */
+  uint8_t tgt_byte = (uint8_t)(target * 255.0f + 0.5f);
+  uint8_t cur_byte = (uint8_t)(S.bright_cur * 255.0f + 0.5f);
+  bool apply = manual ? (tgt_byte != cur_byte)
+                      : (fabsf(target - S.bright_cur) > 0.03f);
+  if (apply) {
     S.bright_cur = target;
-    tft.setBrightness((uint8_t)(target * 255.0f));
+    tft.setBrightness(tgt_byte);
   }
 }
 
@@ -433,6 +550,10 @@ static void counters_tick(void) {
 }
 
 /* ================= Arduino ================= */
+/* LVGL tick source (LVGL 9 runtime callback): LVGL reads millis()
+ * itself; loop() no longer advances the tick with lv_tick_inc(). */
+static uint32_t tick_millis_cb(void) { return (uint32_t)millis(); }
+
 static const char *reset_reason_str(void) {
   switch (esp_reset_reason()) {
     case ESP_RST_POWERON:   return "power-on";
@@ -465,6 +586,7 @@ void setup(void) {
                 (unsigned)(ESP.getPsramSize() / (1024 * 1024)));
 
   load_state();
+  validate_state();
   Serial.printf("[panel-fw][cp] state loaded\n");
 
   tft.init();
@@ -482,6 +604,7 @@ void setup(void) {
                                   : "[panel-fw][cp] aux bus ready (TSL2591 absent)");
 
   lv_init();
+  lv_tick_set_cb(tick_millis_cb);
   Serial.printf("[panel-fw][cp] lv_init done\n");
 
   g_disp = lv_display_create(tft.width(), tft.height());
@@ -511,7 +634,13 @@ void setup(void) {
   lv_indev_set_scroll_limit(indev, 14);  /* YAML v7 touch scroll threshold */
 
   Serial.printf("[panel-fw][cp] display+buffers+indev ready, building screens\n");
-  build_all_screens();
+  if (!build_all_screens()) {
+    /* A missing screen would crash or strand the UI later; stop
+     * here with the failing screen already named by the builder,
+     * same halt pattern as the draw-buffer FATAL above. */
+    Serial.printf("[panel-fw][FATAL] screen build incomplete — halting\n");
+    while (true) delay(1000);
+  }
   Serial.printf("[panel-fw][cp] all screens built\n");
   lv_screen_load(g_scr[SCR_MAIN]);
   Serial.printf("[panel-fw][cp] main screen loaded\n");
@@ -522,14 +651,43 @@ void setup(void) {
 }
 
 void loop(void) {
-  static uint32_t last_ms = 0;
   static uint32_t t_refresh = 0, t_backlight = 0, t_heap = 0, t_counters = 0;
+#if PERF_LOG
+  static uint32_t t_perf = 0;
+#endif
   uint32_t now = millis();
   g_uptime_s = now / 1000;
 
-  lv_tick_inc(now - last_ms);
-  last_ms = now;
-  lv_timer_handler();
+#if PERF_LOG
+  uint32_t xfer_before = g_perf_xfer_total_us;
+  uint32_t hdl_t0 = micros();
+#endif
+  uint32_t wait_ms = lv_timer_handler();
+#if PERF_LOG
+  perf_screen_print_pending();  /* recorded by disp_flush during the handler; printed here, outside the SPI transaction */
+  uint32_t hdl_us = micros() - hdl_t0;
+  uint32_t in_hdl_xfer_us = g_perf_xfer_total_us - xfer_before;
+  uint32_t rnd_us = hdl_us > in_hdl_xfer_us ? hdl_us - in_hdl_xfer_us : 0;
+  g_perf_win_hdl_sum += hdl_us;
+  if (hdl_us > g_perf_win_hdl_max) g_perf_win_hdl_max = hdl_us;
+  g_perf_win_hdl_calls++;
+  g_perf_win_rnd_sum += rnd_us;
+  if (rnd_us > g_perf_win_rnd_max) g_perf_win_rnd_max = rnd_us;
+  if (now - t_perf >= 5000) {
+    t_perf = now;
+    Serial.printf("[perf] 5s: xfer avg %u us max %u us (%u bands), handler avg %u us max %u us (%u calls), render avg %u us max %u us, frames %u\n",
+                  g_perf_win_bands ? (unsigned)(g_perf_win_xfer_sum / g_perf_win_bands) : 0,
+                  (unsigned)g_perf_win_xfer_max, (unsigned)g_perf_win_bands,
+                  g_perf_win_hdl_calls ? (unsigned)(g_perf_win_hdl_sum / g_perf_win_hdl_calls) : 0,
+                  (unsigned)g_perf_win_hdl_max, (unsigned)g_perf_win_hdl_calls,
+                  g_perf_win_hdl_calls ? (unsigned)(g_perf_win_rnd_sum / g_perf_win_hdl_calls) : 0,
+                  (unsigned)g_perf_win_rnd_max, (unsigned)g_perf_win_frames);
+    g_perf_win_xfer_sum = g_perf_win_xfer_max = g_perf_win_bands = 0;
+    g_perf_win_hdl_sum = g_perf_win_hdl_max = g_perf_win_hdl_calls = 0;
+    g_perf_win_rnd_sum = g_perf_win_rnd_max = 0;
+    g_perf_win_frames = 0;
+  }
+#endif
 
   sht_cycle(now);
 
@@ -562,5 +720,20 @@ void loop(void) {
     go(SCR_STANDBY);
   }
 
-  delay(5);
+  /* Arm any screen change queued during this pass (or by the
+   * housekeeping above) only now, with lv_timer_handler() done:
+   * the async callback can then fire no earlier than the next
+   * handler pass, after the pressed-state frame has been flushed. */
+  nav_pump();
+
+  /* Sleep until LVGL's next timer is due (the handler's return
+   * value) instead of the old fixed delay(5). Capped at 20 ms:
+   * the housekeeping above (sensors, refresh, backlight) is
+   * millis-polled and tolerates that granularity, and the cap
+   * keeps the loop responsive if LVGL ever reports a far-out
+   * next timer. A return of 0 means a timer is already due —
+   * still yield 1 ms so the loop never busy-spins. */
+  if (wait_ms == 0) wait_ms = 1;
+  else if (wait_ms > 20) wait_ms = 20;
+  delay(wait_ms);
 }

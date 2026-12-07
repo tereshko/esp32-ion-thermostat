@@ -10,11 +10,17 @@
  * LV_COLOR_DEPTH (16 == RGB565, bit-identical setting). */
 #define LV_COLOR_FORMAT_DEFAULT LV_COLOR_FORMAT_RGB565
 
-/* Gradient dithering: gradients band visibly in RGB565;
- * error-diffusion dithering hides it. (The UI background itself
- * is flat black #000000, per the ecobee design tokens.) */
-#define LV_DITHER_GRADIENT 1
-#define LV_DITHER_ERROR_DIFFUSION 1
+/* Gradient dithering: LVGL 9.6 has no gradient dithering in the
+ * software renderer; LV_DITHER_GRADIENT / LV_DITHER_ERROR_DIFFUSION
+ * were LVGL 8 options and are deliberately not defined here. */
+
+/* Display refresh + touch read period: LVGL creates BOTH the
+ * display refresh timer (lv_display.c) and the indev read timer
+ * (lv_indev.c) with LV_DEF_REFR_PERIOD, so this one define drives
+ * both. Was the default 33 ms; 16 ms halves the worst-case wait
+ * between a state change / touch report and the next handler pass.
+ * (Perf pass 2026-12-06.) */
+#define LV_DEF_REFR_PERIOD 16
 
 /* Memory: BOOT-LOOP FIX 2026-12-04. The fitted build died in a
  * backlight boot loop on the real panel: with the builtin TLSF
@@ -38,7 +44,9 @@
 #define LV_FONT_MONTSERRAT_24 1
 #define LV_FONT_DEFAULT &lv_font_montserrat_20
 
-/* We drive the tick ourselves from loop() via lv_tick_inc() */
+/* Tick source: lv_tick_set_cb(millis) once in setup() (the LVGL 9
+ * runtime callback); loop() no longer advances the tick by hand
+ * with lv_tick_inc(). */
 #define LV_TICK_CUSTOM 0
 
 #endif /* LV_CONF_H */

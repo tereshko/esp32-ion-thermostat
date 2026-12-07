@@ -59,10 +59,23 @@ enum ScrIdx {
 };
 extern lv_obj_t *g_scr[SCR_COUNT];
 
-void build_all_screens(void);
-void go(int idx);                 /* log + lv_screen_load */
+bool build_all_screens(void);   /* false: a screen failed to build — caller halts */
+void go(int idx);                 /* request a screen change (load is deferred) */
+void nav_pump(void);              /* loop(): arm a queued screen change for the next handler pass */
 void refresh_ui(bool force);      /* port of the YAML refresh_ui script */
 int  eff_heat(void);              /* vacation-aware effective pair */
 int  eff_cool(void);
+
+/* ---------------- perf instrumentation ----------------
+ * [perf] Serial timing (perf pass 2026-12-06): transfer time inside
+ * the flush vs the rest of lv_timer_handler (render), plus the
+ * wall-clock duration of a full screen-change redraw. Set to 0 to
+ * strip every [perf] line and all timing calls. */
+#define PERF_LOG 1
+#if PERF_LOG
+void perf_screen_mark(int idx);   /* nav_load_now(): an actual screen load starts here */
+void perf_screen_done(void);      /* disp_flush(): last band landed — records only, no print */
+void perf_screen_print_pending(void); /* loop(): prints a recorded screen-change time */
+#endif
 
 #endif /* PANEL_UI_H */
