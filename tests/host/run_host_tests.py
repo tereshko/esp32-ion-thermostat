@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""Host-platform scenario tests for the infinitesp hub (unit tests
+stage 2 — see TESTING.md and README.md in this directory).
+
+Runs the PRODUCTION infinitesp component, compiled unmodified for
+the ESPHome `host` platform, against a fake wall on a PTY. The
+wall answers the component's polls with rows taken from real bus
+captures and adopts written rows the way the real wall does.
+
+Scenario (mode write, end to end):
+  1. The component slow-polls SYSCTRL 4605; the wall serves the
+     golden row from traces/4605-test-2026-12-01 (byte 8 = 3, off).
+  2. The driver drops a trigger file; the test YAML's interval
+     performs the "HVAC Mode" template select call with "Heat" —
+     the same set_action path a Home Assistant select call takes —
+     which calls hub.set_sysctrl_mode(1).
+  3. The write frame the component emits on the PTY must equal,
+     byte for byte, the golden frame: full 35-byte read-modify-
+     write of the served row with ONLY byte 8 changed (3 -> 1),
+     func 0x0C, 0x92 -> 0x20, valid CRC.
+  4. The wall adopts the written row; the next 4605 poll reply
+     serves byte 8 = 1 and the component must log
+     "4605 mode write verified" and never "VERIFY MISMATCH".
+  5. Guard rail for the whole run: the component must not emit a
+     write to any other thermostat register (this build's wall
+     contract is 400A + 4605 only, and nothing here commands 400A).
+
+Exit code 0 = PASS. Real-time by design (the component's poll
+cadences are wall-clock): expect ~1-2 minutes.
+"""
+
+import os
+import pty
+import re
+import select
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
+YAML = os.path.join(HERE, "infinitesp-host-test.yaml")
+PROGRAM = os.path.join(
+    HERE, ".esphome", "build", "infinitesp-host-test",
+    ".pioenvs", "infinitesp-host-test", "program")
+ESPHOME = os.path.expanduser("~/workspace/.venv-esphome/bin/esphome")
+
+WORKDIR = "/tmp/infinitesp-host-test"
+PTY_LINK = "/tmp/infinitesp-uart-pty"
+TRIGGER = os.path.join(WORKDIR, "select_trigger")
+
+ADDR_TSTAT = 0x20
+ADDR_SAM = 0x92
+FUNC_READ = 0x0B
+FUNC_REPLY = 0x06
+FUNC_WRITE = 0x0C
+FUNC_EXCEPTION = 0x15
+
+# --- Golden wall data (real captures; see traces/ in the dev workspace) ---
+# SYSCTRL 4605 row as served by the wall on 2026-12-01
+# (traces/4605-test-2026-12-01/original-4605.txt). Byte 8 = 3 (off).
+SYSCTRL_ROW_INITIAL = bytes.fromhex(
+    "011E00000400FF02035A00000000000000000000010302000B01001616161616161600")
+# Comfort row 400A as served on 2026-10-30
+# (traces/400a-test-20261030-145554.jsonl, reply 20 -> 92).
+COMFORT_ROW = bytes.fromhex(
+    "444C0044891E1E3C50004F001E1E444C0044891E1E444C0044891E1E48530044891E1E")
+# 3B02 / 3B03 rows exactly as served to the SAM seat in the same
+# captures (the diagnostic-seat replies carry zeroed rows there).
+ROW_3B02 = bytes(29)
+ROW_3B03 = bytes(150)
+
+MODE_HEAT = 1
+
+
+def crc16(data: bytes) -> int:
+    """Modbus CRC-16, init 0x0000, reflected poly 0xA001 — the
+    core's bus_crc16 (infinitesp_core.h)."""
+    crc = 0
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0xA001 if crc & 1 else crc >> 1
+    return crc
+
+
+def build_frame(dst, dst_bus, src, src_bus, func, payload: bytes) -> bytes:
+    frame = bytes([dst, dst_bus, src, src_bus, len(payload), 0, 0, func]) + payload
+    crc = crc16(frame)
+    return frame + bytes([crc & 0xFF, (crc >> 8) & 0xFF])
+
+
+class Frame:
+    def __init__(self, raw: bytes):
+        self.raw = raw
+        self.dst, self.dst_bus, self.src, self.src_bus = raw[0], raw[1], raw[2], raw[3]
+        self.func = raw[7]
+        self.payload = raw[8:-2]
+
+    @property
+    def reg(self):
+        if len(self.payload) >= 3:
+            return (self.payload[1] << 8) | self.payload[2]
+        return None
+
+    def __repr__(self):
+        return (f"<Frame {self.src:02X}->{self.dst:02X} func={self.func:02X} "
+                f"reg={self.reg if self.reg is None else format(self.reg, '04X')} "
+                f"len={len(self.payload)}>")
+
+
+class FakeWall(threading.Thread):
+    """Answers the component's polls like the Ion wall does."""
+
+    def __init__(self, master_fd):
+        super().__init__(daemon=True)
+        self.fd = master_fd
+        self.buf = bytearray()
+        self.lock = threading.Lock()
+        self.sysctrl_row = bytearray(SYSCTRL_ROW_INITIAL)
+        self.writes = []            # every WRITE frame addressed to 0x20
+        self.sysctrl_reads = 0      # 4605 reads seen from the SAM seat
+        self.stop_flag = False
+
+    def send(self, frame_bytes: bytes):
+        os.write(self.fd, frame_bytes)
+
+    def reply(self, req: Frame, data: bytes):
+        payload = bytes([0x00, req.payload[1], req.payload[2]]) + data
+        self.send(build_frame(ADDR_SAM, 0x01, ADDR_TSTAT, 0x01, FUNC_REPLY, payload))
+
+    def exception(self, req: Frame, code=0x04):
+        payload = bytes([0x00, req.payload[1], req.payload[2], code])
+        self.send(build_frame(ADDR_SAM, 0x01, ADDR_TSTAT, 0x01, FUNC_EXCEPTION, payload))
+
+    def handle(self, fr: Frame):
+        if fr.func == FUNC_READ and fr.dst == ADDR_TSTAT and fr.src == ADDR_SAM:
+            reg = fr.reg
+            if reg == 0x4605:
+                with self.lock:
+                    self.sysctrl_reads += 1
+                    data = bytes(self.sysctrl_row)
+                self.reply(fr, data)
+            elif reg == 0x3B02:
+                self.reply(fr, ROW_3B02)
+            elif reg == 0x3B03:
+                self.reply(fr, ROW_3B03)
+            elif reg == 0x400A:
+                self.reply(fr, COMFORT_ROW)
+            else:
+                # Absent table on real hardware: FUNC 0x15 code 0x04.
+                self.exception(fr)
+        elif fr.func == FUNC_WRITE and fr.dst == ADDR_TSTAT:
+            with self.lock:
+                self.writes.append(fr)
+                if fr.reg == 0x4605 and len(fr.payload) >= 3 + 35:
+                    # The wall adopts the written row and serves it back.
+                    self.sysctrl_row = bytearray(fr.payload[3:3 + 35])
+        # Reads from the 0x93 discovery seat and everything else:
+        # the wall stays silent, as it does for a foreign poller.
+
+    def run(self):
+        while not self.stop_flag:
+            r, _, _ = select.select([self.fd], [], [], 0.2)
+            if not r:
+                continue
+            try:
+                chunk = os.read(self.fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            self.buf += chunk
+            self.drain()
+
+    def drain(self):
+        while True:
+            fr = self.try_parse()
+            if fr is None:
+                return
+            self.handle(fr)
+
+    def try_parse(self):
+        # Resync like the component's parser: slide until a frame
+        # with a valid CRC lines up.
+        while len(self.buf) >= 10:
+            plen = self.buf[4]
+            total = 8 + plen + 2
+            if len(self.buf) < total:
+                return None
+            cand = bytes(self.buf[:total])
+            if crc16(cand[:-2]) == (cand[-2] | (cand[-1] << 8)):
+                del self.buf[:total]
+                return Frame(cand)
+            del self.buf[0]
+        return None
+
+
+class LogCollector(threading.Thread):
+    def __init__(self, stream):
+        super().__init__(daemon=True)
+        self.stream = stream
+        self.lines = []
+        self.lock = threading.Lock()
+
+    def run(self):
+        ansi = re.compile(r"\x1b\[[0-9;]*m")
+        for raw in self.stream:
+            line = ansi.sub("", raw.decode("utf-8", "replace")).rstrip()
+            with self.lock:
+                self.lines.append(line)
+
+    def has(self, needle: str) -> bool:
+        with self.lock:
+            return any(needle in ln for ln in self.lines)
+
+    def dump_tail(self, n=25):
+        with self.lock:
+            return "\n".join(self.lines[-n:])
+
+
+def wait_for(cond, timeout, what):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if cond():
+            return True
+        time.sleep(0.2)
+    print(f"TIMEOUT waiting for: {what}")
+    return False
+
+
+def ensure_built():
+    """Compile the host build if the binary is missing or stale."""
+    stale = not os.path.exists(PROGRAM)
+    if not stale:
+        newest = 0
+        for root, _dirs, files in os.walk(os.path.join(REPO, "firmware", "components")):
+            for f in files:
+                newest = max(newest, os.path.getmtime(os.path.join(root, f)))
+        for f in ("infinitesp-host-test.yaml", "host_test_shim.h"):
+            newest = max(newest, os.path.getmtime(os.path.join(HERE, f)))
+        stale = newest > os.path.getmtime(PROGRAM)
+    if stale:
+        print("Building host test program (esphome compile)...")
+        r = subprocess.run([ESPHOME, "compile", "infinitesp-host-test.yaml"],
+                           cwd=HERE, capture_output=True, text=True)
+        if r.returncode != 0:
+            print(r.stdout[-3000:])
+            print(r.stderr[-3000:])
+            raise SystemExit("host build failed")
+        print("Build OK.")
+
+
+def main():
+    failures = []
+
+    def check(ok, label):
+        print(("PASS " if ok else "FAIL ") + label)
+        if not ok:
+            failures.append(label)
+
+    os.makedirs(WORKDIR, exist_ok=True)
+    if os.path.exists(TRIGGER):
+        os.unlink(TRIGGER)
+
+    master, slave = pty.openpty()
+    slave_name = os.ttyname(slave)
+    if os.path.islink(PTY_LINK) or os.path.exists(PTY_LINK):
+        os.unlink(PTY_LINK)
+    os.symlink(slave_name, PTY_LINK)
+
+    ensure_built()
+
+    wall = FakeWall(master)
+    wall.start()
+
+    proc = subprocess.Popen([PROGRAM], stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT)
+    log = LogCollector(proc.stdout)
+    log.start()
+    try:
+        # 1. The component polls 4605 and the wall's golden row lands.
+        ok = wait_for(lambda: wall.sysctrl_reads >= 1, 90,
+                      "component SYSCTRL 4605 poll")
+        check(ok, "component polls 4605 and caches the golden row")
+        if not ok:
+            print(log.dump_tail())
+            return 1
+        time.sleep(1.0)  # let the reply land in the cache
+
+        # 2. Trigger "Heat" through the template select (HA's path).
+        expected_row = bytearray(SYSCTRL_ROW_INITIAL)
+        expected_row[8] = MODE_HEAT
+        golden = build_frame(ADDR_TSTAT, 0x01, ADDR_SAM, 0x01, FUNC_WRITE,
+                             bytes([0x00, 0x46, 0x05]) + bytes(expected_row))
+        with open(TRIGGER, "w") as f:
+            f.write("Heat\n")
+
+        # 3. The emitted write frame must equal the golden frame.
+        ok = wait_for(lambda: any(w.reg == 0x4605 for w in wall.writes), 30,
+                      "4605 write frame on the bus")
+        check(ok, "mode change emits a 4605 write frame")
+        mode_writes = [w for w in wall.writes if w.reg == 0x4605]
+        if mode_writes:
+            check(all(w.raw == golden for w in mode_writes),
+                  "write frame is byte-identical to golden (full-row RMW, "
+                  "only byte 8 changed, CRC valid)")
+
+        # 4. The wall now serves mode 1; the component must verify.
+        ok = wait_for(lambda: log.has("4605 mode write verified: "
+                                      "thermostat serves mode 1"), 100,
+                      "'4605 mode write verified' log line")
+        check(ok, "component verifies the write against the next 4605 reply")
+        check(not log.has("4605 mode write VERIFY MISMATCH"),
+              "no VERIFY MISMATCH logged")
+        check(not log.has("4605 write refused"),
+              "no guard refused the mode write")
+
+        # 5. Wall contract: no writes to any other register.
+        other = [w for w in wall.writes if w.reg != 0x4605]
+        check(not other, "no writes to registers other than 4605 "
+                         f"(saw: {[hex(w.reg) for w in other]})")
+    finally:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        wall.stop_flag = True
+
+    if failures:
+        print(f"\n{len(failures)} check(s) FAILED")
+        print(log.dump_tail())
+        return 1
+    print("\nAll host scenario checks PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

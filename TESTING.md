@@ -38,3 +38,10 @@ rests on them, not the other way around.
   target, start/stop thresholds.
 - Cache freshness semantics: a write never refreshes a row's timestamp.
 - Write guards: deadband, rate limit, bus-health gate.
+- CI compile gate (`.github/workflows/esphome-compile.yml`): the
+  node firmware must compile on every push, dummy secrets.
+- Host-platform scenario (`tests/host/`): the whole production
+  component, compiled unmodified for ESPHome's `host` platform,
+  driven against a fake wall on a PTY — the 4605 mode write is
+  checked byte-for-byte against the golden frame and its
+  post-write verification is observed end to end.

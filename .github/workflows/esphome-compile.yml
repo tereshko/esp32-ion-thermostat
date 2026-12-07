@@ -1,0 +1,30 @@
+name: esphome-compile
+
+# TESTING.md rule 3 / TODO-REVIEW item 15: the node firmware must
+# compile on every push, with a dummy secrets.yaml. A red compile
+# means the firmware change is not done. The unit suite has its
+# own workflow (tests.yml); this one is the build gate for the
+# ESP32 target the wall node actually runs.
+on:
+  push:
+  pull_request:
+
+jobs:
+  esphome-compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ESPHome (pinned, same version as local builds)
+        run: pip install esphome==2026.10.0
+      - name: Write dummy secrets
+        run: |
+          cat > firmware/secrets.yaml <<'EOF'
+          wifi_ssid: "ci-dummy-ssid"
+          wifi_password: "ci-dummy-password"
+          EOF
+      - name: Compile node firmware
+        working-directory: firmware
+        run: esphome compile thermostat.yaml
