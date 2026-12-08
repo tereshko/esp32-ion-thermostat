@@ -121,7 +121,16 @@ int main(int argc, char **argv) {
   const std::string out_dir = argc > 1 ? argv[1] : "out";
 
   lv_init();
-  lv_tick_set_cb(millis);
+  /* Frozen LVGL tick: the SCROLL_CIRCULAR marquee animations
+   * advance on this clock, so with a wall-clock tick every
+   * render landed the scrolling labels at a different offset
+   * and frame diffs across builds were meaningless on the
+   * marquee screens (measured: ~13k differing pixels between
+   * two renders of the SAME tree). A constant tick pins every
+   * animation at offset 0 and makes the frames reproducible;
+   * render_screen() forces the draw with lv_refr_now(), so no
+   * timer needs to fire for a frame to come out. */
+  lv_tick_set_cb([]() -> uint32_t { return 100000; });
 
   display = lv_display_create(kWidth, kHeight);
   if (!display) return 1;
@@ -136,6 +145,11 @@ int main(int argc, char **argv) {
   }
 
   if (!render_screen(SCR_MAIN, out_dir + "/main.png")) return 3;
+  /* Single (Heat) Adjust layout at the widest two digits: the
+   * owner's stepper-overlap check (2026-12-08) — the Ø64 steppers
+   * must clear "88" with a visible gap on both sides. */
+  S.heat_sp = 88;
+  if (!render_screen(SCR_ADJUST, out_dir + "/adjust_single.png")) return 20;
   /* The owner's Heat/Cool spacing check is the Adjust screen's dual
    * (Auto) layout, so render that production state rather than the
    * boot state's single Heat layout. */

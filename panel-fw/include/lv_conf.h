@@ -20,10 +20,11 @@
  * empirically on the host harness: a --lcd font_body renders
  * its glyphs smeared 3x wide (the fmt_txt path treats the
  * subpixel box_w as pixels). So the text fonts stay plain
- * grayscale-AA bpp 4; do not regenerate them with --lcd and
- * do not define LV_SUBPX_BGR here — it would be a dead macro
- * pretending to a feature this LVGL does not have. Revisit
- * if LVGL is ever upgraded past the 9.4 font rework. */
+ * grayscale-AA (bpp 8 since the C2/C3 pass, 2026-12-08); do
+ * not regenerate them with --lcd and do not define
+ * LV_SUBPX_BGR here — it would be a dead macro pretending to
+ * a feature this LVGL does not have. Revisit if LVGL is ever
+ * upgraded past the 9.4 font rework. */
 
 /* Gradient dithering: LVGL 9.6 has no gradient dithering in the
  * software renderer; LV_DITHER_GRADIENT / LV_DITHER_ERROR_DIFFUSION
@@ -36,6 +37,22 @@
  * between a state change / touch report and the next handler pass.
  * (Perf pass 2026-12-06.) */
 #define LV_DEF_REFR_PERIOD 16
+
+/* Default theme: stays ON (D2 of the 2026-12-08 external
+ * review proposed LV_USE_THEME_DEFAULT 0; it was tried behind
+ * a pixel gate and REJECTED the same day). Measured on the
+ * deterministic host render (frozen tick): with the theme off,
+ * 16 of 18 screens are pixel-identical, but the Reminders
+ * filter bar's track renders lighter (3,432 px — the theme
+ * supplies bar styling the builder leans on) and the Fan
+ * segment border AA shifts (38 px per frame). Not identity,
+ * so the theme stays. The companion D1 change
+ * (remove_style_all in style_plain_obj) failed harder and
+ * independently: in LVGL 9 width/height ARE style properties,
+ * so stripping "all" styles also strips sizes set before the
+ * call, and every list screen collapsed (152,451 differing
+ * pixels). Both reverted; do not retry without a frame-diff
+ * gate. */
 
 /* Memory: BOOT-LOOP FIX 2026-12-04. The fitted build died in a
  * backlight boot loop on the real panel: with the builtin TLSF

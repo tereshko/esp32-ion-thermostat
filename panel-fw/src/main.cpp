@@ -349,14 +349,23 @@ static bool IRAM_ATTR lcd_done_cb(esp_lcd_panel_io_handle_t io,
 }
 
 /* --- backlight on GPIO11 via LEDC (this path has no LovyanGFX
- * Light_PWM): same pin, same 44100 Hz, channel 7 as in the LGFX
- * config, duty = the engine's 0..255 byte at 8-bit resolution. --- */
+ * Light_PWM): same pin, channel 7 as in the LGFX config.
+ * Resolution/frequency (C4, external review 2026-12-08): 10-bit
+ * duty. 44,100 Hz does not divide cleanly at 10 bits from the
+ * 80 MHz APB clock (divider would be 1.7715), so the timer runs
+ * at divider exactly 2 -> 39,062.5 Hz actual (39,062 requested;
+ * the driver stores divider 2.0), still far above flicker and
+ * above the 20 kHz audibility line. The engine still speaks the
+ * 0..255 byte everywhere; bl_duty_from_byte() below is the ONE
+ * place a byte becomes a duty, through a gamma-2.2 curve, so
+ * equal byte steps look like equal brightness steps and the low
+ * end (standby 0.30, the auto bands) gains real resolution. --- */
 static void bl_ledc_init(void) {
   ledc_timer_config_t timer = {};
   timer.speed_mode = LEDC_LOW_SPEED_MODE;
-  timer.duty_resolution = LEDC_TIMER_8_BIT;
+  timer.duty_resolution = LEDC_TIMER_10_BIT;
   timer.timer_num = LEDC_TIMER_0;
-  timer.freq_hz = 44100;
+  timer.freq_hz = 39062;
   timer.clk_cfg = LEDC_AUTO_CLK;
   ledc_timer_config(&timer);
   ledc_channel_config_t ch = {};
@@ -369,9 +378,22 @@ static void bl_ledc_init(void) {
   ch.hpoint = 0;
   ledc_channel_config(&ch);
 }
-static void bl_set(uint8_t duty) {
+static void bl_set(uint16_t duty) {
   ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_7, duty);
   ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_7);
+}
+/* Byte (0..255, the engine's unit) -> 10-bit LEDC duty through
+ * gamma 2.2 (C4). Built once; every brightness write on the
+ * esp_lcd path goes through here. */
+static uint16_t bl_duty_from_byte(uint8_t b) {
+  static uint16_t lut[256];
+  static bool lut_ready = false;
+  if (!lut_ready) {
+    for (int i = 0; i < 256; i++)
+      lut[i] = (uint16_t)(powf(i / 255.0f, 2.2f) * 1023.0f + 0.5f);
+    lut_ready = true;
+  }
+  return lut[b];
 }
 
 static void lcd_cmd(uint8_t cmd, const uint8_t *data, size_t n, uint32_t delay_ms) {
@@ -506,7 +528,7 @@ static void esp_panel_init(uint32_t pclk_hz) {
   lcd_cmd(0x38, nullptr, 0, 0);       /* IDMOFF */
   lcd_cmd(0x29, nullptr, 0, 0);       /* DISPON */
 
-  bl_set(217);                        /* backlight 85%, as the old setBrightness(217) */
+  bl_set(bl_duty_from_byte(217));     /* backlight 85%, as the old setBrightness(217) */
 }
 
 /* --- touch: raw I2C FT6336 reader (panel-dma-fw's, shared there
@@ -525,28 +547,41 @@ static void ft6336_init(void) {
   delay(300);                                     /* vendor post-reset settle */
 }
 
-static bool ft6336_read(uint16_t *px, uint16_t *py) {
+/* Three-state result (A4, external review 2026-12-08): a failed
+ * I2C transaction is NOT the same as "no touch". The old bool
+ * reader collapsed both into false, and touch_read turned that
+ * into a hard RELEASED — one glitched read in the middle of a
+ * scroll drag manufactured a release (and, with LVGL's
+ * scroll_obj still NULL, a CLICKED on the row under the starting
+ * finger: the owner's "a scroll opens the row" bug). FT_ERR now
+ * means "this sample says nothing"; touch_read decides. The bus
+ * runs at 400 kHz (ft6336_init above) — verified, A4's clock
+ * requirement already met. */
+enum FtState : uint8_t { FT_DOWN, FT_NONE, FT_ERR };
+static FtState ft6336_read(uint16_t *px, uint16_t *py) {
   Wire.beginTransmission(0x38);
   Wire.write(0x02);                               /* TD_STATUS, then point 1 follows */
-  if (Wire.endTransmission(false) != 0) return false;
-  if (Wire.requestFrom(0x38, 5) != 5) return false;
+  if (Wire.endTransmission(false) != 0) return FT_ERR;
+  if (Wire.requestFrom(0x38, 5) != 5) return FT_ERR;
   uint8_t b[5];
   for (int i = 0; i < 5; i++) b[i] = Wire.read();
-  if ((b[0] & 0x0F) == 0) return false;
+  if ((b[0] & 0x0F) == 0) return FT_NONE;
   uint32_t x = (((uint32_t)b[1] & 0x0F) << 8) | b[2];
   uint32_t y = (((uint32_t)b[3] & 0x0F) << 8) | b[4];
   *px = (uint16_t)(x > 319 ? 319 : x);
   *py = (uint16_t)(y > 479 ? 479 : y);
-  return true;
+  return FT_DOWN;
 }
 #endif /* PANEL_FLUSH_ESP_LCD_DMA */
 
 /* The one brightness actuator both paths share: the backlight
  * engine (and setup's boot level) speaks in a 0..255 byte; each
- * path applies it through its own driver. */
+ * path applies it through its own driver. On the esp_lcd path
+ * the byte becomes a 10-bit duty through the gamma-2.2 LUT
+ * (bl_duty_from_byte, C4) — the single conversion point. */
 static void panel_set_brightness(uint8_t b) {
 #if PANEL_FLUSH_ESP_LCD_DMA
-  bl_set(b);
+  bl_set(bl_duty_from_byte(b));
 #else
   tft.setBrightness(b);
 #endif
@@ -745,18 +780,45 @@ static void disp_flush(lv_display_t *display, const lv_area_t *area, uint8_t *da
 #endif /* PANEL_FLUSH_ESP_LCD_DMA */
 
 static void touch_read(lv_indev_t *indev, lv_indev_data_t *data) {
+  (void)indev;
   uint16_t x = 0, y = 0;
 #if PANEL_FLUSH_ESP_LCD_DMA
-  if (ft6336_read(&x, &y)) {
+  /* A4: an I2C error holds the previous state and point; the
+   * press is released only after more than 5 consecutive errors
+   * (at the 10 ms read period that is ~60 ms of dead bus — a
+   * real lift-off still lands immediately via FT_NONE, which is
+   * a clean chip report, not an error). */
+  static bool s_pressed = false;
+  static uint16_t s_x = 0, s_y = 0;
+  static uint8_t s_err = 0;
+  switch (ft6336_read(&x, &y)) {
+    case FT_DOWN:
+      s_err = 0;
+      s_pressed = true;
+      s_x = x;
+      s_y = y;
+      break;
+    case FT_NONE:
+      s_err = 0;
+      s_pressed = false;
+      break;
+    case FT_ERR:
+      if (s_err < 255) s_err++;
+      if (s_err > 5) s_pressed = false;
+      break;
+  }
+  data->state = s_pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+  data->point.x = s_x;
+  data->point.y = s_y;
 #else
   if (tft.getTouch(&x, &y)) {
-#endif
     data->state = LV_INDEV_STATE_PRESSED;
     data->point.x = x;
     data->point.y = y;
   } else {
     data->state = LV_INDEV_STATE_RELEASED;
   }
+#endif
 }
 
 /* ================= sensors ================= */
@@ -1294,7 +1356,12 @@ static uint32_t flash_layout_mb(void) {
 }
 
 void setup(void) {
-  Serial.begin(115200);
+  /* A5 (review 2026-12-08): 921600 baud with a 2 KB TX buffer —
+   * at 115200 the PERF_LOG lines themselves ate the frame
+   * budget they were measuring. monitor_speed in platformio.ini
+   * matches. setTxBufferSize must precede begin(). */
+  Serial.setTxBufferSize(2048);
+  Serial.begin(921600);
   delay(200);
   /* Boot checkpoints: the reset reason prints first (panic vs
    * watchdog vs brownout), then a [cp] line after every init
@@ -1407,6 +1474,12 @@ void setup(void) {
   lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
   lv_indev_set_read_cb(indev, touch_read);
   lv_indev_set_scroll_limit(indev, 14);  /* YAML v7 touch scroll threshold */
+  /* A4: sample the touch at 100 Hz (the read timer otherwise
+   * inherits LV_DEF_REFR_PERIOD = 16 ms, which is also the
+   * display refresh period — that one stays 16). A denser sample
+   * stream crosses the 14 px scroll limit inside a press cycle
+   * instead of letting a fast flick end as a phantom tap. */
+  lv_timer_set_period(lv_indev_get_read_timer(indev), 10);
 
   Serial.printf("[panel-fw][cp] display+buffers+indev ready, building screens\n");
   if (!build_all_screens()) {
@@ -1479,7 +1552,17 @@ void loop(void) {
   if (now - t_refresh >= 1000) {
     t_refresh = now;
     refresh_ui(false);
-    save_state_if_changed();
+    /* A6 (review 2026-12-08): a settings change used to reach
+     * NVS within a second — potentially mid-gesture, where the
+     * flash write can stall a frame. Save once the UI has been
+     * idle for 1.5 s, with a 30 s ceiling so a change is never
+     * held longer than that even if the user keeps touching. */
+    static uint32_t t_last_save = 0;
+    bool ui_idle = g_disp && lv_display_get_inactive_time(g_disp) > 1500;
+    if (ui_idle || now - t_last_save > 30000) {
+      t_last_save = now;
+      save_state_if_changed();
+    }
   }
   if (now - t_backlight >= 2000) {
     t_backlight = now;

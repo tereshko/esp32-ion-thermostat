@@ -114,6 +114,22 @@ static void nav_load_now(int idx) {
   perf_screen_mark(idx);
 #endif
   lv_screen_load(g_scr[idx]);
+  /* Owner bug (2026-12-08): scroll position leaked between
+   * screens — scroll General down, open Settings, and Settings
+   * starts at the bottom. The screens are built once and kept;
+   * each list keeps its scroll offset on the list object, and
+   * nothing reset it on entry. Every screen entry now starts
+   * the screen's scroll container at the top. (Screens are not
+   * scrollable themselves — style_screen — so the make_list
+   * list is the scrollable child this finds.) */
+  {
+    uint32_t nchild = lv_obj_get_child_count(g_scr[idx]);
+    for (uint32_t i = 0; i < nchild; i++) {
+      lv_obj_t *c = lv_obj_get_child(g_scr[idx], i);
+      if (lv_obj_is_scrollable(c))
+        lv_obj_scroll_to_y(c, 0, LV_ANIM_OFF);
+    }
+  }
   refresh_ui(true);
 }
 
@@ -284,6 +300,72 @@ static lv_obj_t *mk_btn(lv_obj_t *p) {
   return b;
 }
 
+/* B2 (review 2026-12-08): pressed-state feedback for the
+ * transparent "ghost" surfaces. No new palette colors and no
+ * transitions: the PRESSED state lays the existing SEL_LIGHT
+ * at 20% opacity under the finger, so a tap on a borderless
+ * zone is visibly acknowledged. Only the PRESSED selector is
+ * set — the resting look is unchanged. Wired into ghost_btn,
+ * style_rowbtn (menu/list rows), style_pill (steppers, the
+ * mode pill, the System/Fan picker pills), the picker rows
+ * and the bottom-bar buttons. */
+static void press_feedback(lv_obj_t *b) {
+  lv_obj_set_style_bg_color(b, lv_color_hex(SEL_LIGHT), LV_STATE_PRESSED);
+  lv_obj_set_style_bg_opa(b, LV_OPA_20, LV_STATE_PRESSED);
+}
+
+/* ---- refresh write guards (A1, review 2026-12-08) ----
+ * refresh_ui() runs every second. In the idle steady state
+ * almost none of its writes change anything, but an unguarded
+ * lv_label_set_text reallocates the text buffer and
+ * invalidates the label's area even for an identical string,
+ * and an unguarded style set invalidates too — together they
+ * kept the idle screens re-rendering bands on sensor noise
+ * alone. Every periodic write in refresh_ui() (and
+ * picker_mark(), which it drives) goes through one of these:
+ * the write happens only when the value actually differs.
+ * The state signature at the top of refresh_ui() is built
+ * from the same DISPLAYED (rounded) values — whole degrees F,
+ * whole percent, whole lux, age in minutes — so sub-display
+ * noise cannot even open the gate. */
+static bool set_text_if(lv_obj_t *l, const char *s) {
+  if (!l) return false;
+  const char *cur = lv_label_get_text(l);
+  if (cur && strcmp(cur, s) == 0) return false;
+  lv_label_set_text(l, s);
+  return true;
+}
+static void set_text_color_if(lv_obj_t *o, lv_color_t c, lv_part_t part) {
+  if (!o) return;
+  if (lv_color_eq(lv_obj_get_style_text_color(o, part), c)) return;
+  lv_obj_set_style_text_color(o, c, part);
+}
+static void set_bg_color_if(lv_obj_t *o, lv_color_t c, lv_part_t part) {
+  if (!o) return;
+  if (lv_color_eq(lv_obj_get_style_bg_color(o, part), c)) return;
+  lv_obj_set_style_bg_color(o, c, part);
+}
+static void set_bg_opa_if(lv_obj_t *o, lv_opa_t v, lv_part_t part) {
+  if (!o) return;
+  if (lv_obj_get_style_bg_opa(o, part) == v) return;
+  lv_obj_set_style_bg_opa(o, v, part);
+}
+static void set_border_color_if(lv_obj_t *o, lv_color_t c, lv_part_t part) {
+  if (!o) return;
+  if (lv_color_eq(lv_obj_get_style_border_color(o, part), c)) return;
+  lv_obj_set_style_border_color(o, c, part);
+}
+static void set_border_width_if(lv_obj_t *o, int32_t w, lv_part_t part) {
+  if (!o) return;
+  if (lv_obj_get_style_border_width(o, part) == w) return;
+  lv_obj_set_style_border_width(o, w, part);
+}
+static void set_hidden_if(lv_obj_t *o, bool hidden) {
+  if (!o) return;
+  if (lv_obj_is_hidden(o) == hidden) return;
+  lv_obj_set_hidden(o, hidden);
+}
+
 static lv_obj_t *L(lv_obj_t *p, int x, int y, const lv_font_t *f, lv_color_t col, const char *txt) {
   lv_obj_t *l = lv_label_create(p);
   lv_label_set_text(l, txt);
@@ -433,8 +515,14 @@ static void style_screen(lv_obj_t *scr, uint32_t bg) {
 }
 static void style_screen_grad(lv_obj_t *scr) {
   style_screen(scr, BG_TOP);
-  lv_obj_set_style_bg_grad_color(scr, lv_color_hex(BG_BOT), 0);
-  lv_obj_set_style_bg_grad_dir(scr, LV_GRAD_DIR_VER, 0);
+  /* A2 (review 2026-12-08): BG_TOP == BG_BOT today (flat black),
+   * and a gradient descriptor costs a gradient render on every
+   * screen draw for zero visual effect. Arm it only if the two
+   * stops ever diverge. */
+  if (BG_TOP != BG_BOT) {
+    lv_obj_set_style_bg_grad_color(scr, lv_color_hex(BG_BOT), 0);
+    lv_obj_set_style_bg_grad_dir(scr, LV_GRAD_DIR_VER, 0);
+  }
 }
 static void style_rowbtn(lv_obj_t *o, uint32_t line) {
   lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0);
@@ -444,6 +532,7 @@ static void style_rowbtn(lv_obj_t *o, uint32_t line) {
   lv_obj_set_style_border_side(o, LV_BORDER_SIDE_BOTTOM, 0);
   lv_obj_set_style_shadow_width(o, 0, 0);
   lv_obj_set_style_pad_all(o, 0, 0);
+  press_feedback(o);   /* B2: rows acknowledge the finger */
 }
 static void style_pill(lv_obj_t *o, uint32_t col) {
   lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0);
@@ -452,6 +541,7 @@ static void style_pill(lv_obj_t *o, uint32_t col) {
   lv_obj_set_style_border_color(o, lv_color_hex(col), 0);
   lv_obj_set_style_shadow_width(o, 0, 0);
   lv_obj_set_style_pad_all(o, 0, 0);
+  press_feedback(o);   /* B2 */
 }
 static void style_plain_obj(lv_obj_t *o) {
   lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0);
@@ -565,6 +655,7 @@ static void make_x_btn(lv_obj_t *scr) {
   lv_obj_set_pos(x, 4, 4);
   lv_obj_set_ext_click_area(x, 10);
   lv_obj_set_style_bg_opa(x, LV_OPA_TRANSP, 0);
+  press_feedback(x);   /* B2 */
   lv_obj_set_style_border_width(x, 0, 0);
   lv_obj_set_style_radius(x, 0, 0);
   lv_obj_add_event_cb(x, x_cb, LV_EVENT_CLICKED, nullptr);
@@ -589,6 +680,7 @@ static void make_back_btn(lv_obj_t *scr) {
   lv_obj_set_pos(b, 4, 4);
   lv_obj_set_ext_click_area(b, 10);
   lv_obj_set_style_bg_opa(b, LV_OPA_TRANSP, 0);
+  press_feedback(b);   /* B2 */
   lv_obj_set_style_border_width(b, 0, 0);
   lv_obj_set_style_radius(b, 0, 0);
   lv_obj_add_event_cb(b, x_cb, LV_EVENT_CLICKED, nullptr);
@@ -661,6 +753,7 @@ static void make_bottom_bar(lv_obj_t *scr, int active) {
     lv_obj_set_size(b, 80, 48);
     lv_obj_set_pos(b, i * 80, 0);
     lv_obj_set_style_bg_opa(b, LV_OPA_TRANSP, 0);
+    press_feedback(b);   /* B2 */
     lv_obj_set_style_border_width(b, 0, 0);
     lv_obj_set_style_radius(b, 0, 0);
     bool on = (i == active);
@@ -720,6 +813,84 @@ static void make_bottom_bar(lv_obj_t *scr, int active) {
   }
 }
 
+/* ---- drag-vs-tap guard for rows (owner bug, 2026-12-08) ----
+ * LVGL's whole click protection is one check in its release
+ * path: CLICKED fires iff the press never engaged a scroll
+ * object (indev->pointer.scroll_obj == NULL), and a scroll
+ * object engages only once the accumulated drag vector crosses
+ * the 14 px scroll limit inside a PRESS cycle. Two holes let a
+ * scroll attempt through as a tap on our rows:
+ *   1. a release LVGL never saw as a drag — a fast flick whose
+ *      travel lands inside one sample, or (before the A4 reader
+ *      fix in main.cpp) one glitched touch read manufacturing
+ *      a release mid-gesture: scroll_obj is still NULL, and with
+ *      press-lock the CLICKED lands on the row under the
+ *      STARTING finger; the real drag then has no press left,
+ *      so the list never scrolls either. Both owner symptoms,
+ *      one mechanism.
+ *   2. checkable toggles flip on RELEASED under the same
+ *      scroll_obj == NULL condition, before CLICKED exists.
+ * The guard closes both deterministically: it records the
+ * press point and the scroll offset of the row's scrollable
+ * ancestor at PRESSED, and a RELEASED/CLICKED arriving with
+ * the pointer more than the scroll limit (14 px) from the
+ * press point, or with the ancestor scrolled since the press,
+ * is stopped in a PREPROCESS callback — which runs before the
+ * class handler (the toggle flip) and before the row's own
+ * action callback. A clean tap travels < 14 px and never
+ * scrolls the list, so it passes untouched. Attached by
+ * make_row(), make_toggle(), the Comfort cards and the picker
+ * rows — every row-like button. */
+static lv_point_t g_guard_press_pt;
+static lv_obj_t *g_guard_scroll_obj;
+static int32_t g_guard_scroll_y;
+
+static void row_guard_pressed(lv_event_t *e) {
+  lv_indev_t *indev = lv_event_get_indev(e);
+  if (indev) lv_indev_get_point(indev, &g_guard_press_pt);
+  else { g_guard_press_pt.x = 0; g_guard_press_pt.y = 0; }
+  g_guard_scroll_obj = NULL;
+  g_guard_scroll_y = 0;
+  lv_obj_t *o = lv_event_get_target_obj(e);
+  for (lv_obj_t *p = o ? lv_obj_get_parent(o) : NULL; p; p = lv_obj_get_parent(p)) {
+    if (lv_obj_is_scrollable(p)) {
+      g_guard_scroll_obj = p;
+      g_guard_scroll_y = lv_obj_get_scroll_y(p);
+      break;
+    }
+  }
+}
+static bool row_guard_is_drag(lv_event_t *e) {
+  lv_indev_t *indev = lv_event_get_indev(e);
+  if (indev) {
+    lv_point_t p;
+    lv_indev_get_point(indev, &p);
+    if (LV_ABS(p.x - g_guard_press_pt.x) > 14 ||
+        LV_ABS(p.y - g_guard_press_pt.y) > 14)
+      return true;
+  }
+  return g_guard_scroll_obj &&
+         lv_obj_get_scroll_y(g_guard_scroll_obj) != g_guard_scroll_y;
+}
+static void row_guard_release(lv_event_t *e) {
+  if (!row_guard_is_drag(e)) return;
+  /* Stopping the release also skips the class handler's one
+   * legitimate job — clearing the PRESSED state — so do that
+   * part here; the checkable flip is what is being blocked. */
+  lv_obj_remove_state(lv_event_get_target_obj(e), LV_STATE_PRESSED);
+  lv_event_stop_processing(e);
+}
+static void row_guard_click(lv_event_t *e) {
+  if (row_guard_is_drag(e)) lv_event_stop_processing(e);
+}
+static void row_guard_attach(lv_obj_t *o) {
+  lv_obj_add_event_cb(o, row_guard_pressed, LV_EVENT_PRESSED, NULL);
+  lv_obj_add_event_cb(o, row_guard_release,
+                      (lv_event_code_t)(LV_EVENT_RELEASED | LV_EVENT_PREPROCESS), NULL);
+  lv_obj_add_event_cb(o, row_guard_click,
+                      (lv_event_code_t)(LV_EVENT_CLICKED | LV_EVENT_PREPROCESS), NULL);
+}
+
 /* scrollable flex-column list under the header, above the bar.
  * The list starts right under the header subtitle (title 8..40,
  * subtitle 44..68, so y=78 leaves a normal 10 px step — the old
@@ -731,6 +902,11 @@ static lv_obj_t *make_list(lv_obj_t *scr) {
   lv_obj_set_pos(list, 0, 78);
   style_plain_obj(list);
   lv_obj_set_scrollable(list, true);
+  /* B3 (review 2026-12-08): no elastic overshoot on the lists.
+   * The rubber-band return at the edges is a second animation
+   * system fighting the finger and it reads as bounce, not as
+   * feedback, on a settings menu. Momentum (throw) stays. */
+  lv_obj_set_scroll_elastic(list, false);
   /* No visible scrollbar on the menu/list pages (UI report
    * 2026-12-07: the Settings list showed a scrollbar although
    * the page is a menu, not a document). Scrolling itself is
@@ -755,6 +931,7 @@ static lv_obj_t *make_row(lv_obj_t *list, int h) {
   lv_obj_set_height(r, h);
   lv_obj_set_flex_grow(r, 0);
   style_rowbtn(r, DIVIDER);
+  row_guard_attach(r);   /* a scrolled press never fires this row */
   return r;
 }
 static lv_obj_t *row_chev(lv_obj_t *row) {
@@ -811,6 +988,7 @@ static lv_obj_t *make_toggle(lv_obj_t *p, int x, int y, TogBind *bind, int slot,
   lv_obj_set_style_border_width(b, 1, 0);
   lv_obj_set_style_border_color(b, lv_color_hex(TOG_BD), 0);
   lv_obj_set_style_bg_color(b, lv_color_hex(C_CYAN_HEX), LV_STATE_CHECKED);
+  row_guard_attach(b);   /* the flip rides RELEASED: same drag guard */
   lv_obj_add_event_cb(b, tog_cb, LV_EVENT_VALUE_CHANGED, bind);
   tog_btn[slot] = b;
   tog_lbl[slot] = Lctr(b, &font_18, C_TEXT, init);
@@ -903,12 +1081,14 @@ static void picker_build(lv_obj_t *scr, Picker *pk, int n, int row_h,
     lv_obj_set_height(row, row_h);
     lv_obj_set_flex_grow(row, 0);
     lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+    press_feedback(row);   /* B2 */
     lv_obj_set_style_radius(row, 0, 0);
     lv_obj_set_style_border_width(row, (i == n - 1) ? 0 : 1, 0);
     lv_obj_set_style_border_color(row, lv_color_hex(DIVIDER), 0);
     lv_obj_set_style_border_side(row, LV_BORDER_SIDE_BOTTOM, 0);
     pk->lbls[i] = Lctr(row, &font_24, C_TEXT, names[i]);
     pk->rows[i] = row;
+    row_guard_attach(row);   /* travel guard: a dragged press picks nothing */
     lv_obj_add_event_cb(row, cb, LV_EVENT_CLICKED, (void *)(intptr_t)vals[i]);
   }
 }
@@ -921,13 +1101,16 @@ static void picker_toggle(Picker *pk) {
   }
 }
 static void picker_hide(Picker *pk) { lv_obj_set_hidden(pk->ov, true); }
-/* selected row = light fill + dark text (the photo's "Off") */
+/* selected row = light fill + dark text (the photo's "Off").
+ * Guarded writes (A1): picker_mark runs inside every refresh
+ * of its host screens, and an unguarded pass re-invalidated
+ * every row of every picker on each run. */
 static void picker_mark(Picker *pk, const int *vals, int cur) {
   for (int i = 0; i < pk->n; i++) {
     bool sel = (vals[i] == cur);
-    lv_obj_set_style_bg_color(pk->rows[i], lv_color_hex(SEL_LIGHT), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(pk->rows[i], sel ? LV_OPA_COVER : LV_OPA_TRANSP, LV_PART_MAIN);
-    lv_obj_set_style_text_color(pk->lbls[i], sel ? lv_color_hex(ON_LIGHT) : C_TEXT, LV_PART_MAIN);
+    set_bg_color_if(pk->rows[i], lv_color_hex(SEL_LIGHT), LV_PART_MAIN);
+    set_bg_opa_if(pk->rows[i], sel ? LV_OPA_COVER : LV_OPA_TRANSP, LV_PART_MAIN);
+    set_text_color_if(pk->lbls[i], sel ? lv_color_hex(ON_LIGHT) : C_TEXT, LV_PART_MAIN);
   }
 }
 
@@ -1181,7 +1364,7 @@ static lv_obj_t *ghost_btn(lv_obj_t *p, int x, int y, int w, int h) {
   lv_obj_set_size(b, w, h);
   lv_obj_set_pos(b, x, y);
   lv_obj_set_style_bg_opa(b, LV_OPA_TRANSP, 0);
-  lv_obj_set_style_bg_opa(b, LV_OPA_TRANSP, LV_STATE_PRESSED);
+  press_feedback(b);   /* was explicitly TRANSP when pressed: no feedback at all */
   lv_obj_set_style_border_width(b, 0, 0);
   lv_obj_set_style_radius(b, 8, 0);
   return b;
@@ -1338,6 +1521,12 @@ static void build_main(void) {
    * ac_unit (31,22), thermostat (31,22) — within 1 px. */
   sp_icon = L(sp_pill, 17, 9, &font_msr, C_HEAT, "\uEF55");
   sp_val = Lctr(sp_pill, &font_m24, C_HEAT, "70");
+  /* The value sits 12 px right of center (room for the state
+   * icon at the pill's left). Stored as the label's alignment
+   * here at build, so LVGL reapplies it on every text change;
+   * refresh_ui used to re-assert it on every pass (A1 moved it
+   * here — same final position, asserted once). */
+  lv_obj_align(sp_val, LV_ALIGN_CENTER, 12, 0);
   lv_obj_add_event_cb(sp_pill, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_ADJUST);
 
   /* mode choice = centered modal card (ecobee-mode-picker.jpg),
@@ -1386,16 +1575,21 @@ static void build_adjust(void) {
   style_screen_grad(scr);
   make_title_header(scr, "Temperature");
 
-  /* single-value block. Stepper group narrowed (owner,
-   * 2026-12-07: the buttons sat at the screen edges with the
-   * value floating in a wide empty middle): on every stepper
-   * row of THIS screen the button centers are x=85 and x=235
-   * (150 px span, group centered on the screen axis) — the
-   * other screens' stepper rows keep their own geometry. */
+  /* single-value block. Stepper geometry (owner defect,
+   * 2026-12-08): the Ø54 buttons at centers 85/235 overlapped
+   * the widest digits — "88" in font_120 spans ~144 px centered
+   * (88..232), and the old rings reached x=112 and x=208, over
+   * the ink. The single view now uses Ø64 buttons at centers
+   * x=50 and x=270: rings span 18..82 and 238..302, clearing
+   * the digits by ~6 px on each side. The DUAL block below
+   * keeps its 2026-12-07 geometry (centers 85/235, Ø46): its
+   * digits are font_set at half the size and never reach the
+   * rings. The other screens' stepper rows keep their own
+   * geometry too. */
   adj_single = lv_obj_create(scr);
   lv_obj_set_size(adj_single, 320, 210); lv_obj_set_pos(adj_single, 0, 90);
   style_plain_obj(adj_single);
-  stepper_btns_col(adj_single, 58, 62, 54, &font_32, A_ADJ_M, A_ADJ_P, 150, C_HEAT_HEX,
+  stepper_btns_col(adj_single, 18, 57, 64, &font_32, A_ADJ_M, A_ADJ_P, 220, C_HEAT_HEX,
                    &adj_m_btn, &adj_p_btn);
   /* the value is centered on the SCREEN axis x=160 (owner defect
    * 2026-12-04: "70" sat off-center): full-width label, optically
@@ -1775,6 +1969,7 @@ static void build_comfort(void) {
     row_pair_fit(cnm, *cs[i].val, 288, 14, 14, F_VALUE, "99° / 99°");
     L(card, 14, 46, &font_18, C_MUT, "heat / cool");
     com_cards[i] = card;
+    row_guard_attach(card);   /* travel guard, same as the list rows */
     lv_obj_add_event_cb(card, comfort_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
   }
   com_active = LctrW(scr, 0, 376, 320, &font_m20, C_TEXT, "Now: Home");
@@ -1941,6 +2136,14 @@ static void build_brightness(void) {
   lv_obj_set_width(lrow, lv_pct(100)); lv_obj_set_height(lrow, 34); lv_obj_set_flex_grow(lrow, 0);
   style_plain_obj(lrow);
   lbl_lux_val = L(lrow, 30, 4, &font_20, C_MUT, "Light sensor not connected");
+  /* B4: fixed width for a per-second value — the lux text
+   * changes length as the reading moves ("Now: 98 lx" vs
+   * "Now: 1024 lx" vs the not-connected line), and a
+   * content-sized label re-ran its own layout on every change.
+   * 260 px holds the longest form at font_20; CLIP, never
+   * scroll, for a status readout. */
+  lv_obj_set_width(lbl_lux_val, 260);
+  lv_label_set_long_mode(lbl_lux_val, LV_LABEL_LONG_MODE_CLIP);
   lv_obj_t *trow = make_line_row(list, 54);
   name_cap(Llm(trow, 16, &font_body, C_TEXT, "Auto from light sensor"), 216);
   make_toggle(trow, 240, 5, &tog_bauto, TG_BAUTO, "On");
@@ -2447,13 +2650,18 @@ void refresh_ui(bool force) {
     static int g_age = 1000;
     unsigned long sig = 0;
     auto mix = [&sig](long v) { sig = sig * 131UL + (unsigned long)v; };
-    mix((long)(rtf * 10.0f));
-    /* An absent sensor contributes a fixed sentinel, never its
-     * raw value: (long)(NaN) is undefined behavior and would make
-     * the signature unstable (review F-01). rtf needs no guard —
-     * it is already 0.0f when the SHT40 reading is invalid. */
-    mix((hum_ok && isfinite(hum)) ? (long)(hum * 2.0f) : -1L);
-    mix((tsl_ok && isfinite(luxv)) ? (long)(luxv / 10.0f) : -1L);
+    /* A1: the signature is built from DISPLAYED (rounded)
+     * values — whole degrees F, whole percent, whole lux — not
+     * the raw sensor floats. The old tenths-of-a-degree term
+     * let SHT40 noise (±0.1 F) change the signature several
+     * times a minute while nothing on screen moved, and every
+     * change ran the full refresh. An absent sensor contributes
+     * a fixed sentinel, never its raw value: (long)(NaN) is
+     * undefined behavior and would make the signature unstable
+     * (review F-01). */
+    mix(sht_ok ? (long)lroundf(rtf) : -1L);
+    mix((hum_ok && isfinite(hum)) ? (long)lroundf(hum) : -1L);
+    mix((tsl_ok && isfinite(luxv)) ? (long)lroundf(luxv) : -1L);
     mix(m); mix(eh); mix(ec); mix(S.fan_mode); mix(S.circ_min);
     mix(run_state + 1); mix(fan_running ? 1 : 0);
     mix(S.active_profile); mix(S.profiles_on); mix(S.vac_on);
@@ -2463,9 +2671,9 @@ void refresh_ui(bool force) {
     mix(S.day_h); mix(S.day_c); mix(S.eve_h); mix(S.eve_c);
     mix(S.night_h); mix(S.night_c);
     mix(S.ref_source); mix(S.prof_edit);
-    mix((long)(S.filter_hours * 10.0f)); mix(S.wd_noheat); mix(S.wd_long);
+    mix((long)S.filter_hours); mix(S.wd_noheat); mix(S.wd_long);
     mix(S.alert_low); mix(S.alert_hum);
-    mix(S.bright_auto); mix((long)(S.bright_man * 100.0f)); mix(S.night_mode);
+    mix(S.bright_auto); mix((long)(S.bright_man * 100.0f + 0.5f)); mix(S.night_mode);
     mix(S.snd_touch); mix(S.pin_enabled); mix(S.vol_pct);
     mix(S.stat_heat_min); mix(S.stat_cool_min); mix(S.stat_fan_min); mix(S.stat_cycles);
     mix((long)strlen(S.pin_buf)); mix(S.pin_note); mix(S.pin_mode);
@@ -2479,13 +2687,17 @@ void refresh_ui(bool force) {
 
   /* ---------- hub bar temperature circles (every hub page) ---------- */
   {
-    static char last_bar[8] = "";
+    /* B4: every bar label shows the SAME string, so they all
+     * point at one persistent buffer via set_text_static — the
+     * 1 Hz temperature path never reallocates a label buffer. */
+    static char bar_buf[8] = "";
     char tb[8];
     if (sht_ok) snprintf(tb, sizeof(tb), "%.0f", rtf);
     else snprintf(tb, sizeof(tb), "--");
-    if (strcmp(tb, last_bar) != 0) {
-      snprintf(last_bar, sizeof(last_bar), "%s", tb);
-      for (int i = 0; i < bar_temp_count; i++) lv_label_set_text(bar_temp_lbls[i], tb);
+    if (strcmp(tb, bar_buf) != 0) {
+      snprintf(bar_buf, sizeof(bar_buf), "%s", tb);
+      for (int i = 0; i < bar_temp_count; i++)
+        lv_label_set_text_static(bar_temp_lbls[i], bar_buf);
     }
   }
 
@@ -2501,18 +2713,18 @@ void refresh_ui(bool force) {
     lv_color_t fan_col = fan_running ? C_TEXT : C_MUT;
     for (int i = 0; i < bar_reg_count; i++) {
       if (bar_page_active[i] != 0 && bar_ring_objs[i]) {
-        lv_obj_set_style_border_color(bar_ring_objs[i], run_col, 0);
-        lv_obj_set_style_text_color(bar_temp_lbls[i], run_col, 0);
+        set_border_color_if(bar_ring_objs[i], run_col, LV_PART_MAIN);
+        set_text_color_if(bar_temp_lbls[i], run_col, LV_PART_MAIN);
       }
       if (bar_page_active[i] != 1 && bar_fan_lbls[i]) {
-        lv_obj_set_style_text_color(bar_fan_lbls[i], fan_col, 0);
+        set_text_color_if(bar_fan_lbls[i], fan_col, LV_PART_MAIN);
       }
     }
   }
 
   if (act == g_scr[SCR_MAIN] || act == g_scr[SCR_STANDBY]) {
     /* ---------- MAIN (ecobee frame: mode pill, humidity, big number) ---------- */
-    lv_label_set_text(lbl_mode_pill, mode_en[m]);   /* pill size is fixed at build; only the word changes */
+    set_text_if(lbl_mode_pill, mode_en[m]);   /* pill size is fixed at build; only the word changes */
     { /* pill colors follow the mode (owner spec 2026-12-07):
        * Heat = heat orange, Cool = bright cool blue (C_COOL,
        * the cool-state color — not the darker chrome accent),
@@ -2522,28 +2734,39 @@ void refresh_ui(bool force) {
        * steps aside (width 0) while the halves are shown. */
       lv_color_t pc = (m == 1) ? C_HEAT : (m == 2) ? C_COOL : C_TEXT;
       bool auto_mode = (m == 3);
-      lv_obj_set_style_border_width(mode_pill_btn, auto_mode ? 0 : 2, 0);
-      if (!auto_mode) lv_obj_set_style_border_color(mode_pill_btn, pc, 0);
-      lv_obj_set_style_text_color(lbl_mode_pill, pc, 0);
-      lv_obj_set_hidden(mode_pill_half_l, !auto_mode);
-      lv_obj_set_hidden(mode_pill_half_r, !auto_mode);
+      set_border_width_if(mode_pill_btn, auto_mode ? 0 : 2, LV_PART_MAIN);
+      if (!auto_mode) set_border_color_if(mode_pill_btn, pc, LV_PART_MAIN);
+      set_text_color_if(lbl_mode_pill, pc, LV_PART_MAIN);
+      set_hidden_if(mode_pill_half_l, !auto_mode);
+      set_hidden_if(mode_pill_half_r, !auto_mode);
     }
     if (hum_ok) snprintf(buf, sizeof(buf), "%.0f%%", hum);
     else snprintf(buf, sizeof(buf), "--%%");
-    lv_label_set_text(lbl_hum, buf);
-    if (sht_ok) snprintf(buf, sizeof(buf), "%.0f", rtf);
-    else snprintf(buf, sizeof(buf), "--");
-    lv_label_set_text(lbl_big, buf);
-    lv_label_set_text(sb_big, buf);
+    set_text_if(lbl_hum, buf);
+    { /* B4: the main digits and the standby digits are the same
+       * string — one persistent buffer, set_text_static, no
+       * realloc on the 1 Hz path. Both labels are written ONLY
+       * here (and at build), so the static text is never mixed
+       * with an allocating write. */
+      static char big_buf[8] = "";
+      char tb[8];
+      if (sht_ok) snprintf(tb, sizeof(tb), "%.0f", rtf);
+      else snprintf(tb, sizeof(tb), "--");
+      if (strcmp(tb, big_buf) != 0) {
+        snprintf(big_buf, sizeof(big_buf), "%s", tb);
+        lv_label_set_text_static(lbl_big, big_buf);
+        lv_label_set_text_static(sb_big, big_buf);
+      }
+    }
     {
       /* setpoint pill: hidden in Off; mode accent otherwise */
       if (m == 0) {
-        lv_obj_set_hidden(sp_pill, true);
+        set_hidden_if(sp_pill, true);
       } else {
-        lv_obj_set_hidden(sp_pill, false);
+        set_hidden_if(sp_pill, false);
         lv_color_t acc = (m == 1) ? C_HEAT : (m == 2) ? C_COOL : C_TEXT;
-        lv_obj_set_style_border_color(sp_pill, acc, LV_PART_MAIN);
-        lv_obj_set_style_text_color(sp_val, acc, LV_PART_MAIN);
+        set_border_color_if(sp_pill, acc, LV_PART_MAIN);
+        set_text_color_if(sp_val, acc, LV_PART_MAIN);
         /* the icon shows what is RUNNING, not the selected mode
          * (UI report 03 section 4: the mode is the word and the
          * pill border; the icon follows the actual call — flame
@@ -2553,18 +2776,17 @@ void refresh_ui(bool force) {
          * placement). run_state is the panel's own demand
          * estimate computed above; with no sensor it is -1 and
          * the pill reads idle. */
-        lv_obj_set_hidden(sp_icon, false);
+        set_hidden_if(sp_icon, false);
         if (run_state == 1) {
-          lv_obj_set_style_text_color(sp_icon, C_HEAT, LV_PART_MAIN);
-          lv_label_set_text(sp_icon, "\uEF55");
+          set_text_color_if(sp_icon, C_HEAT, LV_PART_MAIN);
+          set_text_if(sp_icon, "\uEF55");
         } else if (run_state == 2) {
-          lv_obj_set_style_text_color(sp_icon, C_COOL, LV_PART_MAIN);
-          lv_label_set_text(sp_icon, "\uEB3B");
+          set_text_color_if(sp_icon, C_COOL, LV_PART_MAIN);
+          set_text_if(sp_icon, "\uEB3B");
         } else {
-          lv_obj_set_style_text_color(sp_icon, C_MUT, LV_PART_MAIN);
-          lv_label_set_text(sp_icon, "\uF076");
+          set_text_color_if(sp_icon, C_MUT, LV_PART_MAIN);
+          set_text_if(sp_icon, "\uF076");
         }
-        lv_obj_align(sp_val, LV_ALIGN_CENTER, 12, 0);
         if (m == 1) {
           snprintf(buf, sizeof(buf), "%d", eh);
         } else if (m == 2) {
@@ -2572,7 +2794,11 @@ void refresh_ui(bool force) {
         } else {
           snprintf(buf, sizeof(buf), "%d–%d", eh, ec);
         }
-        lv_label_set_text(sp_val, buf);
+        /* No re-align here: the +12 icon offset is the label's
+         * stored alignment since the A1 pass (asserted once at
+         * build), and LVGL reapplies a stored alignment when the
+         * text changes. The old code re-aligned every refresh. */
+        set_text_if(sp_val, buf);
       }
       static const int mvals[4] = {1, 2, 3, 0}; /* rows: Heat Cool Auto Off */
       picker_mark(&pk_main_mode, mvals, m);
@@ -2582,7 +2808,7 @@ void refresh_ui(bool force) {
     /* ---------- STANDBY (clock lines stay placeholders: no clock in this build) ---------- */
     if (sht_ok) snprintf(buf, sizeof(buf), "%s · %.0f", mode_sb[m], rtf);
     else snprintf(buf, sizeof(buf), "%s", mode_sb[m]);
-    lv_label_set_text(sb_mode, buf);
+    set_text_if(sb_mode, buf);
   }
   if (act == g_scr[SCR_ADJUST]) {
     /* ---------- ADJUST ---------- */
@@ -2590,28 +2816,29 @@ void refresh_ui(bool force) {
     bool snap = (m != last_adj_m);
     last_adj_m = m;
     if (m == 3) {
-      lv_obj_set_hidden(adj_single, true);
-      lv_obj_set_hidden(adj_dual, false);
+      set_hidden_if(adj_single, true);
+      set_hidden_if(adj_dual, false);
       num_show(&na_h, eh, snap);
       num_show(&na_c, ec, snap);
     } else {
-      lv_obj_set_hidden(adj_single, false);
-      lv_obj_set_hidden(adj_dual, true);
+      set_hidden_if(adj_single, false);
+      set_hidden_if(adj_dual, true);
       num_show(&na_val, (m == 2) ? ec : eh, snap);
       lv_color_t acc = (m == 2) ? C_COOL : C_HEAT;
-      lv_obj_set_style_border_color(adj_m_btn, acc, LV_PART_MAIN);
-      lv_obj_set_style_border_color(adj_p_btn, acc, LV_PART_MAIN);
+      set_border_color_if(adj_m_btn, acc, LV_PART_MAIN);
+      set_border_color_if(adj_p_btn, acc, LV_PART_MAIN);
     }
-    lv_label_set_text(adj_note, S.vac_on ? "Vacation setpoint" : "Hold until I change it manually");
+    set_text_if(adj_note, S.vac_on ? "Vacation setpoint" : "Hold until I change it manually");
     /* the note stays attached under the visible block: the
      * dual block reaches 24 px lower than the single one
      * (widened Heat/Cool gap), so the note follows it down */
-    lv_obj_set_y(adj_note, (m == 3) ? 348 : 322);
+    { int ny = (m == 3) ? 348 : 322;
+      if (lv_obj_get_y(adj_note) != ny) lv_obj_set_y(adj_note, ny); }
   }
   if (act == g_scr[SCR_SYSTEM]) {
     /* ---------- SYSTEM (ecobee frame) ---------- */
-    lv_label_set_text(sys_mode_val, mode_en[m]);
-    lv_label_set_text(sys_com_val, S.vac_on ? "Vacation" : prof_names[S.active_profile]);
+    set_text_if(sys_mode_val, mode_en[m]);
+    set_text_if(sys_com_val, S.vac_on ? "Vacation" : prof_names[S.active_profile]);
     {
       static const int mvals[4] = {1, 2, 3, 0}; /* rows: Heat Cool Auto Off */
       picker_mark(&pk_sys_mode, mvals, m);
@@ -2624,16 +2851,16 @@ void refresh_ui(bool force) {
     else if (m == 1) { snprintf(buf, sizeof(buf), rtf < eh - 0.2f ? "Heating to %d" : "Holding %d", eh); }
     else if (m == 2) { snprintf(buf, sizeof(buf), rtf > ec + 0.2f ? "Cooling to %d" : "Holding %d", ec); }
     else { snprintf(buf, sizeof(buf), "Auto · heat %d · cool %d", eh, ec); }
-    lv_label_set_text(sys_status, buf);
-    lv_obj_set_style_text_color(sys_status, lv_color_hex(sc), LV_PART_MAIN);
+    set_text_if(sys_status, buf);
+    set_text_color_if(sys_status, lv_color_hex(sc), LV_PART_MAIN);
   }
   if (act == g_scr[SCR_FAN]) {
     /* ---------- FAN (segment Auto/On + circulation) ---------- */
     for (int i = 0; i < 2; i++) {
       bool sel = (i == 0) ? (S.fan_mode == 0) : (S.fan_mode != 0);
-      lv_obj_set_style_bg_color(fan_seg_btn[i], lv_color_hex(SEL_LIGHT), LV_PART_MAIN);
-      lv_obj_set_style_bg_opa(fan_seg_btn[i], sel ? LV_OPA_COVER : LV_OPA_TRANSP, LV_PART_MAIN);
-      lv_obj_set_style_text_color(fan_seg_lbl[i], sel ? lv_color_hex(ON_LIGHT) : C_TEXT, LV_PART_MAIN);
+      set_bg_color_if(fan_seg_btn[i], lv_color_hex(SEL_LIGHT), LV_PART_MAIN);
+      set_bg_opa_if(fan_seg_btn[i], sel ? LV_OPA_COVER : LV_OPA_TRANSP, LV_PART_MAIN);
+      set_text_color_if(fan_seg_lbl[i], sel ? lv_color_hex(ON_LIGHT) : C_TEXT, LV_PART_MAIN);
     }
     if (S.fan_mode != 0) {
       static const char *spd[4] = {"", "Low", "Medium", "High"};
@@ -2648,87 +2875,86 @@ void refresh_ui(bool force) {
                "Your fan runs at least %d minutes every hour.\n\nYou can change your fan's minimum hourly runtime by tapping the setting below.",
                S.circ_min);
     }
-    lv_label_set_text(fan_note, buf);
+    set_text_if(fan_note, buf);
     snprintf(buf, sizeof(buf), "%d min / hr", S.circ_min);
-    lv_label_set_text(fan_circ_val, buf);
+    set_text_if(fan_circ_val, buf);
     static const int cvals[7] = {0, 5, 10, 15, 20, 25, 30};
     picker_mark(&pk_fan_circ, cvals, S.circ_min);
   }
   if (act == g_scr[SCR_SCHEDULE] || act == g_scr[SCR_PROFEDIT]) {
     /* ---------- SCHEDULE + PROFILE EDITOR ---------- */
     snprintf(buf, sizeof(buf), "Night · 0:00–10:00 · %d° / %d°", S.night_h, S.night_c);
-    lv_label_set_text(sch_night, buf);
+    set_text_if(sch_night, buf);
     snprintf(buf, sizeof(buf), "Day · 10:00–17:30 · %d° / %d°", S.day_h, S.day_c);
-    lv_label_set_text(sch_day, buf);
+    set_text_if(sch_day, buf);
     snprintf(buf, sizeof(buf), "Evening · 17:30–24:00 · %d° / %d°", S.eve_h, S.eve_c);
-    lv_label_set_text(sch_eve, buf);
+    set_text_if(sch_eve, buf);
     /* "today" highlight needs a clock — kTimeValid is false, skipped. */
     {
       static const char *pn[3] = {"Day", "Evening", "Night"};
       int ph = (S.prof_edit == 0) ? S.day_h : (S.prof_edit == 1) ? S.eve_h : S.night_h;
       int pc = (S.prof_edit == 0) ? S.day_c : (S.prof_edit == 1) ? S.eve_c : S.night_c;
-      lv_label_set_text(pe_title, pn[S.prof_edit]);
-      snprintf(buf, sizeof(buf), "%d°", ph); lv_label_set_text(pe_h_val, buf);
-      snprintf(buf, sizeof(buf), "%d°", pc); lv_label_set_text(pe_c_val, buf);
+      set_text_if(pe_title, pn[S.prof_edit]);
+      snprintf(buf, sizeof(buf), "%d°", ph); set_text_if(pe_h_val, buf);
+      snprintf(buf, sizeof(buf), "%d°", pc); set_text_if(pe_c_val, buf);
     }
   }
   if (act == g_scr[SCR_COMFORT] || act == g_scr[SCR_MENU]) {
     /* ---------- COMFORT (+ menu sub-lines) ---------- */
     {
       snprintf(buf, sizeof(buf), "HVAC Mode: %s", mode_en[m]);
-      lv_label_set_text(menu_val_system, buf);
+      set_text_if(menu_val_system, buf);
       snprintf(buf, sizeof(buf), "Active: %s", S.vac_on ? "Vacation" : prof_names[S.active_profile]);
-      lv_label_set_text(menu_val_comfort, buf);
+      set_text_if(menu_val_comfort, buf);
     }
     snprintf(buf, sizeof(buf), "%d° / %d°", S.home_h, S.home_c);
-    lv_label_set_text(com_t_home, buf);
+    set_text_if(com_t_home, buf);
     snprintf(buf, sizeof(buf), "%d° / %d°", S.away_h, S.away_c);
-    lv_label_set_text(com_t_away, buf);
+    set_text_if(com_t_away, buf);
     snprintf(buf, sizeof(buf), "%d° / %d°", S.sleep_h, S.sleep_c);
-    lv_label_set_text(com_t_sleep, buf);
+    set_text_if(com_t_sleep, buf);
     snprintf(buf, sizeof(buf), "Now: %s", S.vac_on ? "Vacation" : prof_names[S.active_profile]);
-    lv_label_set_text(com_active, buf);
+    set_text_if(com_active, buf);
     for (int i = 0; i < 3; i++) {
       bool on = (!S.vac_on && S.active_profile == i);
-      lv_obj_set_style_border_color(com_cards[i], lv_color_hex(on ? C_CYAN_HEX : CARD_BD), LV_PART_MAIN);
-      lv_obj_set_style_border_width(com_cards[i], on ? 2 : 1, LV_PART_MAIN);
+      set_border_color_if(com_cards[i], lv_color_hex(on ? C_CYAN_HEX : CARD_BD), LV_PART_MAIN);
+      set_border_width_if(com_cards[i], on ? 2 : 1, LV_PART_MAIN);
     }
   }
   if (act == g_scr[SCR_SENSORS]) {
     /* ---------- SENSORS ---------- */
     if (sht_ok) {
       snprintf(buf, sizeof(buf), "%.1f°", rtf);
-      lv_label_set_text(sen_v_wall, buf);
-      lv_label_set_text(sen_v_avg, buf);
+      set_text_if(sen_v_wall, buf);
+      set_text_if(sen_v_avg, buf);
     } else {
-      lv_label_set_text(sen_v_wall, "no signal");
-      lv_label_set_text(sen_v_avg, "no signal");
+      set_text_if(sen_v_wall, "no signal");
+      set_text_if(sen_v_avg, "no signal");
     }
-    for (int i = 0; i < 4; i++) {
-      if (S.ref_source == i) lv_obj_set_hidden(sen_chks[i], false);
-      else lv_obj_set_hidden(sen_chks[i], true);
-    }
+    for (int i = 0; i < 4; i++)
+      set_hidden_if(sen_chks[i], S.ref_source != i);
   }
   if (act == g_scr[SCR_VACATION]) {
     /* ---------- VACATION ---------- */
-    snprintf(buf, sizeof(buf), "%d", S.vac_days); lv_label_set_text(lbl_vac_days, buf);
-    snprintf(buf, sizeof(buf), "%d°", S.vac_h); lv_label_set_text(lbl_vac_h, buf);
-    snprintf(buf, sizeof(buf), "%d°", S.vac_c); lv_label_set_text(lbl_vac_c, buf);
+    snprintf(buf, sizeof(buf), "%d", S.vac_days); set_text_if(lbl_vac_days, buf);
+    snprintf(buf, sizeof(buf), "%d°", S.vac_h); set_text_if(lbl_vac_h, buf);
+    snprintf(buf, sizeof(buf), "%d°", S.vac_c); set_text_if(lbl_vac_c, buf);
   }
   if (act == g_scr[SCR_REMINDERS] || act == g_scr[SCR_MENU]) {
     /* ---------- REMINDERS ---------- */
     snprintf(buf, sizeof(buf), "%d of 1000 h", (int)S.filter_hours);
-    lv_label_set_text(lbl_filter_val, buf);
-    lv_bar_set_value(bar_filter, (int)S.filter_hours, LV_ANIM_OFF);
-    snprintf(buf, sizeof(buf), "%d", S.wd_noheat); lv_label_set_text(lbl_wd_noheat, buf);
-    snprintf(buf, sizeof(buf), "%d", S.wd_long); lv_label_set_text(lbl_wd_long, buf);
-    snprintf(buf, sizeof(buf), "%d°", S.alert_low); lv_label_set_text(lbl_alert_low, buf);
-    snprintf(buf, sizeof(buf), "%d%%", S.alert_hum); lv_label_set_text(lbl_alert_hum, buf);
+    set_text_if(lbl_filter_val, buf);
+    if (lv_bar_get_value(bar_filter) != (int32_t)S.filter_hours)
+      lv_bar_set_value(bar_filter, (int)S.filter_hours, LV_ANIM_OFF);
+    snprintf(buf, sizeof(buf), "%d", S.wd_noheat); set_text_if(lbl_wd_noheat, buf);
+    snprintf(buf, sizeof(buf), "%d", S.wd_long); set_text_if(lbl_wd_long, buf);
+    snprintf(buf, sizeof(buf), "%d°", S.alert_low); set_text_if(lbl_alert_low, buf);
+    snprintf(buf, sizeof(buf), "%d%%", S.alert_hum); set_text_if(lbl_alert_hum, buf);
   }
   if (act == g_scr[SCR_BRIGHTNESS] || act == g_scr[SCR_VOLUME] || act == g_scr[SCR_MENU]) {
     /* ---------- BRIGHTNESS / VOLUME ---------- */
-    if (tsl_ok) { snprintf(buf, sizeof(buf), "Now: %.0f lx", luxv); lv_label_set_text(lbl_lux_val, buf); }
-    else lv_label_set_text(lbl_lux_val, "Light sensor not connected");
+    if (tsl_ok) { snprintf(buf, sizeof(buf), "Now: %.0f lx", luxv); set_text_if(lbl_lux_val, buf); }
+    else set_text_if(lbl_lux_val, "Light sensor not connected");
     /* rounded percent: bright_man is a float fraction and the
      * plain (int) cast shows 69 for a stored 70 (0.7f * 100 is
      * just under 70); the stepper label and the Settings value
@@ -2736,37 +2962,37 @@ void refresh_ui(bool force) {
     int bright_pct = (int)(S.bright_man * 100.0f + 0.5f);
     if (S.bright_auto) snprintf(buf, sizeof(buf), "Auto");
     else snprintf(buf, sizeof(buf), "%d%%", bright_pct);
-    lv_label_set_text(set_val_bright, buf);
+    set_text_if(set_val_bright, buf);
     snprintf(buf, sizeof(buf), "%d", bright_pct);
-    lv_label_set_text(lbl_bright_val, buf);
+    set_text_if(lbl_bright_val, buf);
     snprintf(buf, sizeof(buf), "%d%%", S.vol_pct);
-    lv_label_set_text(set_val_vol, buf);
+    set_text_if(set_val_vol, buf);
     snprintf(buf, sizeof(buf), "%d", S.vol_pct);
-    lv_label_set_text(lbl_vol_val, buf);
+    set_text_if(lbl_vol_val, buf);
   }
   if (act == g_scr[SCR_WIFI] || act == g_scr[SCR_ABOUT] || act == g_scr[SCR_MENU]) {
     /* ---------- WI-FI / ABOUT (no radio in this build) ---------- */
-    lv_label_set_text(lbl_wifi_status, "Not used");
-    lv_label_set_text(lbl_wifi_ssid, "—");
-    lv_label_set_text(menu_val_wifi, "—");
-    lv_label_set_text(lbl_wifi_ip, "—");
-    lv_label_set_text(lbl_wifi_sig, "—");
-    lv_label_set_text(about_ip, "—");
-    lv_label_set_text(about_ver, "panel-fw 1.0");
+    set_text_if(lbl_wifi_status, "Not used");
+    set_text_if(lbl_wifi_ssid, "—");
+    set_text_if(menu_val_wifi, "—");
+    set_text_if(lbl_wifi_ip, "—");
+    set_text_if(lbl_wifi_sig, "—");
+    set_text_if(about_ip, "—");
+    set_text_if(about_ver, "panel-fw 1.0");
     {
       uint32_t s = g_uptime_s;
       if (s >= 86400) snprintf(buf, sizeof(buf), "%lu d %lu h", s / 86400, (s % 86400) / 3600);
       else if (s >= 3600) snprintf(buf, sizeof(buf), "%lu h %lu min", s / 3600, (s % 3600) / 60);
       else snprintf(buf, sizeof(buf), "%lu min", s / 60);
-      lv_label_set_text(about_up, buf);
+      set_text_if(about_up, buf);
     }
   }
   if (act == g_scr[SCR_STATS]) {
     /* ---------- STATS ---------- */
-    snprintf(buf, sizeof(buf), "%d min", S.stat_heat_min); lv_label_set_text(st_heat, buf);
-    snprintf(buf, sizeof(buf), "%d min", S.stat_cool_min); lv_label_set_text(st_cool, buf);
-    snprintf(buf, sizeof(buf), "%d min", S.stat_fan_min); lv_label_set_text(st_fan, buf);
-    snprintf(buf, sizeof(buf), "%d", S.stat_cycles); lv_label_set_text(st_cyc, buf);
+    snprintf(buf, sizeof(buf), "%d min", S.stat_heat_min); set_text_if(st_heat, buf);
+    snprintf(buf, sizeof(buf), "%d min", S.stat_cool_min); set_text_if(st_cool, buf);
+    snprintf(buf, sizeof(buf), "%d min", S.stat_fan_min); set_text_if(st_fan, buf);
+    snprintf(buf, sizeof(buf), "%d", S.stat_cycles); set_text_if(st_cyc, buf);
   }
   if (act == g_scr[SCR_SCHEDULE] || act == g_scr[SCR_VACATION] || act == g_scr[SCR_SETTINGS] || act == g_scr[SCR_BRIGHTNESS]) {
     /* ---------- TOGGLES (sync checked state + caption) ---------- */
@@ -2781,9 +3007,11 @@ void refresh_ui(bool force) {
     };
     for (int i = 0; i < 6; i++) {
       bool on = tgs[i].val != 0;
-      if (on) lv_obj_add_state(tgs[i].btn, LV_STATE_CHECKED);
-      else lv_obj_remove_state(tgs[i].btn, LV_STATE_CHECKED);
-      lv_label_set_text(tgs[i].lbl, on ? "On" : "Off");
+      if (on != lv_obj_has_state(tgs[i].btn, LV_STATE_CHECKED)) {
+        if (on) lv_obj_add_state(tgs[i].btn, LV_STATE_CHECKED);
+        else lv_obj_remove_state(tgs[i].btn, LV_STATE_CHECKED);
+      }
+      set_text_if(tgs[i].lbl, on ? "On" : "Off");
     }
   }
   if (act == g_scr[SCR_PIN]) {
@@ -2791,24 +3019,23 @@ void refresh_ui(bool force) {
     static const char *pin_titles[4] = {
       "Enter PIN", "Current PIN", "New PIN", "Repeat new PIN"
     };
-    lv_label_set_text(pin_title, pin_titles[S.pin_mode & 3]);
+    set_text_if(pin_title, pin_titles[S.pin_mode & 3]);
     int len = (int)strlen(S.pin_buf);
-    for (int i = 0; i < 4; i++) {
-      lv_obj_set_style_bg_opa(pin_dots_c[i], (i < len) ? LV_OPA_COVER : LV_OPA_TRANSP, LV_PART_MAIN);
-    }
+    for (int i = 0; i < 4; i++)
+      set_bg_opa_if(pin_dots_c[i], (i < len) ? LV_OPA_COVER : LV_OPA_TRANSP, LV_PART_MAIN);
     long lock_s = pin_lock_seconds();
     if (lock_s > 0) {
       snprintf(buf, sizeof(buf), "Locked — try again in %ld s", lock_s);
-      lv_label_set_text(pin_msg, buf);
-      lv_obj_set_hidden(pin_msg, false);
+      set_text_if(pin_msg, buf);
+      set_hidden_if(pin_msg, false);
     } else if (S.pin_note == 1) {
-      lv_label_set_text(pin_msg, "Wrong PIN");
-      lv_obj_set_hidden(pin_msg, false);
+      set_text_if(pin_msg, "Wrong PIN");
+      set_hidden_if(pin_msg, false);
     } else if (S.pin_note == 2) {
-      lv_label_set_text(pin_msg, "PINs do not match");
-      lv_obj_set_hidden(pin_msg, false);
+      set_text_if(pin_msg, "PINs do not match");
+      set_hidden_if(pin_msg, false);
     } else {
-      lv_obj_set_hidden(pin_msg, true);
+      set_hidden_if(pin_msg, true);
     }
   }
 }
