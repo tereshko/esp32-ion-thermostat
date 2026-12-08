@@ -1,3 +1,21 @@
+/* ============================================================
+ * OWNER'S STANDING RULE (2026-12-08): FROZEN FONTS, FROZEN
+ * VISUALS.
+ *
+ * The font inventory of this UI is FIXED and finite: the role
+ * fonts (F_CAPTION / F_VALUE / F_BODY / F_TITLE / F_SET), the
+ * display numeral fonts, and the MSR icon set — plus the
+ * legacy subsets already in src/fonts that existing screens
+ * still reference. That set is CLOSED: no new fonts, no
+ * one-off sizes, no per-screen typefaces.
+ *
+ * The visuals are FROZEN: layout, icons and palette do not
+ * change. Work from here on is behavior and text-fit only,
+ * expressed within the set above. Text that does not fit its
+ * box SCROLLS (one_line() in ui.cpp); it is never shrunk,
+ * re-fonted or ellipsised to fit.
+ * ============================================================ */
+
 /* Theme: the SINGLE place that defines the palette and the
  * text-role scale (UI report 03, 2026-12-07, section 5: roles
  * instead of size-named fonts; section 4: one color = one

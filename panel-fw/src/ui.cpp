@@ -357,30 +357,49 @@ static lv_obj_t *Lfootnote(lv_obj_t *list, const char *txt) {
  * value, re-measured on refresh, slid left over the name).
  * Rule for every name+value row:
  * - STRICTLY ONE LINE. Both labels get a fixed height of exactly
- *   one line of their font plus LONG_DOT. The height is the
- *   load-bearing part: with a content-sized height LVGL wraps
- *   the text to the label's width and grows the box instead of
- *   dotting, and a two-line label middle-aligned in a 50 px row
- *   paints over both dividers (host-render pass 2026-12-07:
- *   About at the Build 2 role fonts — "Panel / firmware",
- *   "Furnac / e", the values wrapping the same way).
+ *   one line of their font. The height is the load-bearing part:
+ *   with a content-sized height LVGL wraps the text to the
+ *   label's width and grows the box instead of truncating, and
+ *   a two-line label middle-aligned in a 50 px row paints over
+ *   both dividers (host-render pass 2026-12-07: About at the
+ *   Build 2 role fonts — "Panel / firmware", "Furnac / e", the
+ *   values wrapping the same way).
+ * - Text that does not fit its zone SCROLLS, it is never cut
+ *   (owner rule 2026-12-08: «текст должен или влезть, или как
+ *   дорожка ездить» — the About photo showed "Panel firm...",
+ *   "SYST0101..." ellipses). The long mode is SCROLL_CIRCULAR:
+ *   a label whose text fits renders static and unchanged; only
+ *   an overflowing label runs the circular ticker. LVGL forces
+ *   LEFT alignment while a label actually overflows, so a
+ *   right-aligned value that scrolls shows its start first and
+ *   keeps its right alignment whenever it fits again. Scroll
+ *   speed is set through the label's anim-duration style as an
+ *   LVGL speed value: 50 px/s (LVGL's own default is 40 px/s,
+ *   LV_LABEL_DEF_SCROLL_SPEED in lv_label.c). A text re-set
+ *   mid-scroll (the refresh paths rewrite these values in
+ *   place) keeps the running animation's position — LVGL
+ *   carries act_time across lv_label_refr_text — so periodic
+ *   refreshes do not restart the ticker.
  * - Zones: the name takes the width its text needs, up to ~45%
  *   of the row; it may stretch past 45% only when the value's
  *   worst string still fits in what remains. The value takes
- *   the rest of the row, right-aligned, and dots inside it. ---- */
+ *   the rest of the row, right-aligned, and scrolls inside it
+ *   when it overflows. ---- */
 static void one_line(lv_obj_t *l, const lv_font_t *f) {
-  lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+  lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_SCROLL_CIRCULAR);
+  lv_obj_set_style_anim_duration(l, lv_anim_speed_clamped(50, 300, 10000),
+                                 LV_PART_MAIN);
   if (f) lv_obj_set_height(l, lv_font_get_line_height(f));
 }
 /* Row names deliberately get NO letter spacing (readability
  * pass 2026-12-08, research lever 5, bench rule from the
  * task): +1 px was tried here and the host-render frames
  * showed it pushing two previously-fitting names over their
- * DOT cap ("Outdoor unit" -> "Outdoor u...", "Doorbell
- * volume" -> "Doorbell vol..."), because the fitted zones
- * have no slack to give. The +1 px spacing therefore applies
- * only where text wraps instead of dotting: captions,
- * footnotes and wrapped notes in Lwrap. */
+ * fit cap ("Outdoor unit", "Doorbell volume" — both started
+ * scrolling), because the fitted zones have no slack to
+ * give. The +1 px spacing therefore applies only where text
+ * wraps instead of scrolling: captions, footnotes and
+ * wrapped notes in Lwrap. */
 static void name_cap(lv_obj_t *name, int w) {
   lv_obj_set_width(name, w);
   one_line(name, lv_obj_get_style_text_font(name, LV_PART_MAIN));
@@ -1586,11 +1605,31 @@ static void build_fan(void) {
   static const char *segn[2] = {"Auto", "On"};
   for (int i = 0; i < 2; i++) {
     lv_obj_t *b = mk_btn(seg);
+    /* The halves fill the segment's interior EXACTLY (246x44
+     * inside the 2 px border), so the positions are (0,0) and
+     * (123,0): child coordinates resolve from the parent's
+     * CONTENT origin (inside the border), not from its outer
+     * corner. This code used to pass (2,2) on the outer-corner
+     * assumption (owner defect 2026-12-08, host-render pixel
+     * pass): each half sat 2 px too low and too far right —
+     * a 2 px black slit between the top border and the
+     * selected fill, the fill's bottom and right 2 px clipped
+     * by the segment, the border's corner antialiasing left
+     * floating in the slit as a stray bright speck over the
+     * Auto half, and both words riding 2 px low in the
+     * segment, reading as if they did not fit its height. */
     lv_obj_set_size(b, 123, 44);
-    lv_obj_set_pos(b, 2 + i * 123, 2);
+    lv_obj_set_pos(b, i * 123, 0);
     lv_obj_set_style_radius(b, 11, 0);
     lv_obj_set_style_border_width(b, 0, 0);
     fan_seg_lbl[i] = Lctr(b, &font_m24, C_TEXT, segn[i]);
+    /* One-line discipline, same as one_line() but CLIP: the
+     * words fit by design and must never wrap or scroll; the
+     * explicit height (one line of font_m24) keeps the label
+     * box inside the half and centers the text by its line
+     * box (Lctr already aligned it to the button's center). */
+    lv_obj_set_height(fan_seg_lbl[i], lv_font_get_line_height(&font_m24));
+    lv_label_set_long_mode(fan_seg_lbl[i], LV_LABEL_LONG_CLIP);
     fan_seg_btn[i] = b;
     lv_obj_add_event_cb(b, fan_seg_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
   }
