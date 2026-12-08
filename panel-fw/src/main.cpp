@@ -135,7 +135,7 @@
  * header. The bench verdict on plain 80 MHz over the Dupont
  * wiring is pending; 40 MHz is the proven-clean fallback and
  * is one edit of this define away. */
-#define PANEL_LCD_SPI_HZ 80000000u
+#define PANEL_LCD_SPI_HZ 40000000u
 
 #if PANEL_FLUSH_ESP_LCD_DMA
 #include "driver/gpio.h"
