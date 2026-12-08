@@ -1278,8 +1278,16 @@ static void build_main(void) {
    * mic_off ink still rode 1 px above the header's optical
    * line (weather and hamburger both read at y=31 in the
    * frame, mic_off at y=30), so the mic_off label sits at
-   * y=11 — the frame, not the descriptor, is the authority. */
-  lv_obj_t *mic = ghost_btn(scr, 168, 8, 64, 46);
+   * y=11 — the frame, not the descriptor, is the authority.
+   * Horizontal: the button sits at x=181, not on the 64 px
+   * slot grid (168). The owner judges by the visible
+   * elements: the mode pill's right edge is at x=156 and the
+   * hamburger glyph starts at x=271, so the free-space
+   * midpoint is 213.5; at x=168 the mic ink (189..210,
+   * center 200) left gaps of 33/61 px. Shifted +13 the ink
+   * centers on 213 and the gaps match (~46/47 px). The
+   * labels are children of the button and move with it. */
+  lv_obj_t *mic = ghost_btn(scr, 181, 8, 64, 46);
   if (g_mic_connected) {
     L(mic, 18, 11, &font_msr, C_TEXT, "\uE31D");
   } else {
