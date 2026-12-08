@@ -14,7 +14,7 @@ written directly on LovyanGFX + LVGL.
 ## Hardware
 
 - ESP32-S3 **N8R8** dev board (8 MB flash, 8 MB octal PSRAM)
-- ST7796 320x480 SPI display module (MSP3526 class), portrait, 60 MHz SPI
+- ST7796 320x480 SPI display module (MSP3526 class), portrait, 80 MHz SPI
 - FT6336 capacitive touch (I2C; raw reader on the default display
   path, LovyanGFX Touch_FT5x06 on the fallback path)
 - SHT40 temperature/humidity sensor (I2C 0x44) and TSL2591 light
@@ -31,16 +31,19 @@ Pin map and wiring notes: see [`../docs/PANEL.md`](../docs/PANEL.md).
 - Nunito fonts (baked with lv_font_conv, `--no-compress`), Material
   Icons glyphs for icons
 
-Display output defaults to the **esp_lcd SPI DMA** path with a
-**serialized flush**: each strip waits for its own DMA completion
-before LVGL may reuse the buffer (the fully asynchronous variant
-tore frames on screen changes — two screens composited in bands).
-The SPI clock is `PANEL_LCD_SPI_HZ` in `src/main.cpp`, default
-**60 MHz** (owner's decision 2026-12-07: 40 MHz ran clean on the
-bench's loose Dupont wiring, 80 MHz showed intermittent transfer
-corruption there; the final PCB, with the display on short board
-traces, may revisit 80 MHz). The LovyanGFX **synchronous**
-`pushImage` flush is kept as a fallback — set
+Display output defaults to the **esp_lcd SPI DMA** path with an
+**asynchronous flush** (`PANEL_FLUSH_ASYNC 1` in `src/main.cpp`):
+two 20-line draw buffers let LVGL render the next strip while
+the previous one is still clocking out; setting the flag to `0`
+restores the serialized flush (each strip waits for its own DMA
+completion before LVGL may reuse the buffer). The SPI clock is
+`PANEL_LCD_SPI_HZ` in `src/main.cpp`, default **80 MHz** (owner's
+decision 2026-12-07, shipped since Build 1a). Mind the ESP32-S3
+SPI divider ladder when touching it: the direct 80 MHz path is
+taken only for requests strictly above 60 MHz, so the earlier
+"60 MHz" default silently ran at 40 MHz — the achievable steps
+near the top are 80 / 40 / 26.7 MHz. The LovyanGFX
+**synchronous** `pushImage` flush is kept as a fallback — set
 `PANEL_FLUSH_ESP_LCD_DMA` to `0` in `src/main.cpp`. The LovyanGFX
 *DMA* flush (`pushImageDMA`) stays banned: it panics on this memory
 configuration (root cause documented in `src/main.cpp`).

@@ -1250,8 +1250,9 @@ void setup(void) {
    * watchdog vs brownout), then a [cp] line after every init
    * stage (plus one per screen inside build_all_screens), so a
    * crash or hang localizes from a single monitor log. */
-  Serial.printf("[panel-fw] boot — full UI build 1.2 (LVGL9, display: %s, no ESPHome), build %s %s\n",
+  Serial.printf("[panel-fw] boot — full UI build 1.2 (LVGL9, display: %s, SPI %u MHz, no ESPHome), build %s %s\n",
                 PANEL_FLUSH_ESP_LCD_DMA ? "esp_lcd DMA" : "LovyanGFX sync",
+                (unsigned)(PANEL_LCD_SPI_HZ / 1000000u),
                 __DATE__, __TIME__);
   Serial.printf("[panel-fw][cp] reset reason: %d (%s) (1=poweron 3=sw 4=panic 5=int-wdt 6=task-wdt 7=wdt 9=brownout)\n",
                 (int)esp_reset_reason(), reset_reason_str());
