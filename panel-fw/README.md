@@ -48,6 +48,18 @@ near the top are 80 / 40 / 26.7 MHz. The LovyanGFX
 *DMA* flush (`pushImageDMA`) stays banned: it panics on this memory
 configuration (root cause documented in `src/main.cpp`).
 
+Panel tuning (readability pass 2026-12-08): the manual ST7796
+init runs the **QDtech vendor block** for this module by default
+(`PANEL_INIT_VENDOR 1` in `src/main.cpp`): vendor gamma curves,
+C5 VCOM 1.125 V, C1 power and 2-dot inversion, transplanted as
+one unit from the LCDWiki MSP3526 init. Set the flag to `0` to
+roll back to the LovyanGFX list0 tuning (gamma set B, VCOM
+0.90 V) for a bench A/B; the boot banner prints which block is
+live. The UI palette in `include/theme.h` is snapped to the
+RGB565 grid, and the large numeral fonts are bpp 8 (text fonts
+stay bpp 4 — the pinned LVGL 9.6.0 has no subpixel font path;
+see `include/lv_conf.h`).
+
 ## Build
 
 1. Install PlatformIO.

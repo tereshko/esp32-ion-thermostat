@@ -326,6 +326,13 @@ static lv_obj_t *Lwrap(lv_obj_t *p, int x, int y, int w, const char *txt) {
   lv_obj_t *l = L(p, x, y, F_CAPTION, C_MUT, txt);
   lv_obj_set_width(l, w);
   lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+  /* Readability pass 2026-12-08 (research lever 5): small
+   * text gets +1 px letter spacing, and wrapped notes get
+   * ~+20% line spacing (a fifth of the caption line height
+   * added between lines) — more air inside the strokes at
+   * 166 ppi without touching sizes or weights. */
+  lv_obj_set_style_text_letter_space(l, 1, 0);
+  lv_obj_set_style_text_line_space(l, lv_font_get_line_height(F_CAPTION) / 5, 0);
   return l;
 }
 
@@ -365,6 +372,15 @@ static void one_line(lv_obj_t *l, const lv_font_t *f) {
   lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
   if (f) lv_obj_set_height(l, lv_font_get_line_height(f));
 }
+/* Row names deliberately get NO letter spacing (readability
+ * pass 2026-12-08, research lever 5, bench rule from the
+ * task): +1 px was tried here and the host-render frames
+ * showed it pushing two previously-fitting names over their
+ * DOT cap ("Outdoor unit" -> "Outdoor u...", "Doorbell
+ * volume" -> "Doorbell vol..."), because the fitted zones
+ * have no slack to give. The +1 px spacing therefore applies
+ * only where text wraps instead of dotting: captions,
+ * footnotes and wrapped notes in Lwrap. */
 static void name_cap(lv_obj_t *name, int w) {
   lv_obj_set_width(name, w);
   one_line(name, lv_obj_get_style_text_font(name, LV_PART_MAIN));
@@ -775,7 +791,7 @@ static lv_obj_t *make_toggle(lv_obj_t *p, int x, int y, TogBind *bind, int slot,
   lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
   lv_obj_set_style_border_width(b, 1, 0);
   lv_obj_set_style_border_color(b, lv_color_hex(TOG_BD), 0);
-  lv_obj_set_style_bg_color(b, lv_color_hex(0x1668DC), LV_STATE_CHECKED);
+  lv_obj_set_style_bg_color(b, lv_color_hex(C_CYAN_HEX), LV_STATE_CHECKED);
   lv_obj_add_event_cb(b, tog_cb, LV_EVENT_VALUE_CHANGED, bind);
   tog_btn[slot] = b;
   tog_lbl[slot] = Lctr(b, &font_18, C_TEXT, init);
@@ -1295,7 +1311,7 @@ static void build_main(void) {
    * 44 px; grown symmetrically around the old center (96,373),
    * so the pill's center does not move. */
   lv_obj_set_size(sp_pill, 128, 46); lv_obj_set_pos(sp_pill, 96, 350);
-  style_pill(sp_pill, 0xF58220);
+  style_pill(sp_pill, C_HEAT_HEX);
   /* Build 2: state glyphs from font_msr (fire EF55 / ac_unit
    * EB3B / thermostat F076) in place of the old file's
    * E80E/E3AC. The label sits at (17,9) so the ink centers
@@ -1360,7 +1376,7 @@ static void build_adjust(void) {
   adj_single = lv_obj_create(scr);
   lv_obj_set_size(adj_single, 320, 210); lv_obj_set_pos(adj_single, 0, 90);
   style_plain_obj(adj_single);
-  stepper_btns_col(adj_single, 58, 62, 54, &font_32, A_ADJ_M, A_ADJ_P, 150, 0xF58220,
+  stepper_btns_col(adj_single, 58, 62, 54, &font_32, A_ADJ_M, A_ADJ_P, 150, C_HEAT_HEX,
                    &adj_m_btn, &adj_p_btn);
   /* the value is centered on the SCREEN axis x=160 (owner defect
    * 2026-12-04: "70" sat off-center): full-width label, optically
@@ -1386,7 +1402,7 @@ static void build_adjust(void) {
    * centers — fire (35,22), ac_unit (35,161) in block coords */
   L(adj_dual, 21, 8, &font_msr, C_HEAT, "\uEF55");
   L(adj_dual, 56, 14, &font_body, C_HEAT, "Heat");
-  stepper_btns_col(adj_dual, 62, 52, 46, &font_24, A_ADJH_M, A_ADJH_P, 150, 0xF58220, nullptr, nullptr);
+  stepper_btns_col(adj_dual, 62, 52, 46, &font_24, A_ADJH_M, A_ADJH_P, 150, C_HEAT_HEX, nullptr, nullptr);
   adj_h_val = LctrW(adj_dual, 0, 75 - lv_font_get_line_height(F_SET) / 2, 320,
                     F_SET, C_TEXT, "70");
   na_h.label = adj_h_val;
@@ -1491,7 +1507,7 @@ static lv_obj_t *sys_pill(lv_obj_t *scr, int y, lv_obj_t **val, const char *init
    * padding, bold chevron-down at the right inside the pill */
   lv_obj_t *p = mk_btn(scr);
   lv_obj_set_size(p, 200, 42); lv_obj_set_pos(p, 60, y);
-  style_pill(p, 0x1668DC);
+  style_pill(p, C_CYAN_HEX);
   *val = Llm(p, 16, &font_m24, C_TEXT, init);
   lv_obj_set_width(*val, 140);
   one_line(*val, &font_m24);
@@ -1587,7 +1603,7 @@ static void build_fan(void) {
   /* circulation pill -> modal card of values */
   lv_obj_t *p = mk_btn(scr);
   lv_obj_set_size(p, 170, 44); lv_obj_set_pos(p, 75, 322);
-  style_pill(p, 0x1668DC);
+  style_pill(p, C_CYAN_HEX);
   fan_circ_val = Lctr(p, &font_m24, C_TEXT, "15 min / hr");
   static const lv_point_precise_t cdn[3] = {{2, 2}, {10, 9}, {18, 2}};
   lv_obj_t *ch = mk_line(p, cdn, 3, 3, C_TEXT);
@@ -1624,7 +1640,7 @@ static void build_schedule(void) {
   struct Band { lv_obj_t **lbl; int y; uint32_t col; const char *init; int edit; };
   Band bands[3] = {
     {&sch_night, 116, 0x14406E, "Night · 0:00–10:00", 2},
-    {&sch_day, 196, 0x1668DC, "Day · 10:00–17:30", 0},
+    {&sch_day, 196, C_CYAN_HEX, "Day · 10:00–17:30", 0},
     {&sch_eve, 276, 0xC77414, "Evening · 17:30–24:00", 1},
   };
   for (int b = 0; b < 3; b++) {
@@ -1669,7 +1685,7 @@ static void build_profedit(void) {
 
   /* centered ecobee detail pattern: bold label, stepper pill row under it */
   LctrW(scr, 0, 88, 320, &font_b24, C_HEAT, "Heat");
-  stepper_btns_col(scr, 58, 120, 46, &font_32, A_PEH_M, A_PEH_P, 158, 0xF58220, nullptr, nullptr);
+  stepper_btns_col(scr, 58, 120, 46, &font_32, A_PEH_M, A_PEH_P, 158, C_HEAT_HEX, nullptr, nullptr);
   pe_h_val = step_val(scr, 112, 128, 96, &font_32, "70°");
 
   LctrW(scr, 0, 196, 320, &font_b24, C_COOL, "Cool");
@@ -1821,7 +1837,7 @@ static void build_reminders(void) {
   lv_obj_t *rrow = make_line_row(list, 54);
   lv_obj_t *rst = mk_btn(rrow);
   lv_obj_set_size(rst, 170, 38); lv_obj_set_pos(rst, 16, 8);
-  style_pill(rst, 0x1668DC);
+  style_pill(rst, C_CYAN_HEX);
   Lctr(rst, &font_18, C_TEXT, "Reset filter");
   lv_obj_add_event_cb(rst, reset_filter_cb, LV_EVENT_CLICKED, nullptr);
 
@@ -1838,14 +1854,14 @@ static void build_reminders(void) {
     lv_obj_t *mn = mk_btn(r);
     lv_obj_set_size(mn, 34, 34); lv_obj_set_pos(mn, 192, 8);
     lv_obj_set_ext_click_area(mn, 8);
-    style_pill(mn, 0x1668DC);
+    style_pill(mn, C_CYAN_HEX);
     Lctr(mn, &font_24, C_TEXT, "−");
     lv_obj_add_event_cb(mn, step_cb, LV_EVENT_CLICKED, (void *)(intptr_t)rs[i].am);
     *rs[i].val = step_val(r, 226, 13, 48, &font_24, rs[i].init);
     lv_obj_t *pl = mk_btn(r);
     lv_obj_set_size(pl, 34, 34); lv_obj_set_pos(pl, 274, 8);
     lv_obj_set_ext_click_area(pl, 8);
-    style_pill(pl, 0x1668DC);
+    style_pill(pl, C_CYAN_HEX);
     Lctr(pl, &font_24, C_TEXT, "+");
     lv_obj_add_event_cb(pl, step_cb, LV_EVENT_CLICKED, (void *)(intptr_t)rs[i].ap);
   }
@@ -2261,7 +2277,7 @@ static void build_door(void) {
   style_screen_grad(scr);
   lv_obj_t *box = lv_obj_create(scr);
   lv_obj_set_size(box, 288, 190); lv_obj_set_pos(box, 16, 20);
-  lv_obj_set_style_bg_color(box, lv_color_hex(0x1F1F1F), 0);
+  lv_obj_set_style_bg_color(box, lv_color_hex(PANEL_BG), 0);
   lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
   lv_obj_set_style_border_width(box, 0, 0);
   lv_obj_set_style_radius(box, 12, 0);
@@ -2272,12 +2288,12 @@ static void build_door(void) {
   LctrW(scr, 0, 268, 320, &font_18, C_MUT, "No live video: snapshot on ring only");
   lv_obj_t *mute = mk_btn(scr);
   lv_obj_set_size(mute, 120, 44); lv_obj_set_pos(mute, 28, 330);
-  style_pill(mute, 0x1668DC);
+  style_pill(mute, C_CYAN_HEX);
   Lctr(mute, &font_20, C_TEXT, "Mute");
   lv_obj_add_event_cb(mute, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_MAIN);
   lv_obj_t *main2 = mk_btn(scr);
   lv_obj_set_size(main2, 132, 44); lv_obj_set_pos(main2, 164, 330);
-  style_pill(main2, 0x1668DC);
+  style_pill(main2, C_CYAN_HEX);
   Lctr(main2, &font_20, C_TEXT, "Main screen");
   lv_obj_add_event_cb(main2, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_MAIN);
 }
@@ -2563,8 +2579,8 @@ void refresh_ui(bool force) {
       static const int cvals[4] = {0, 1, 2, 3}; /* Home Away Sleep Manual */
       picker_mark(&pk_sys_com, cvals, S.vac_on ? -1 : S.active_profile);
     }
-    uint32_t sc = 0x1668DC;
-    if (!sht_ok) { snprintf(buf, sizeof(buf), "Wall sensor not responding"); sc = 0xFF6B6B; }
+    uint32_t sc = C_CYAN_HEX;
+    if (!sht_ok) { snprintf(buf, sizeof(buf), "Wall sensor not responding"); sc = C_RED_HEX; }
     else if (m == 0) { snprintf(buf, sizeof(buf), "No Equipment Running"); }
     else if (m == 1) { snprintf(buf, sizeof(buf), rtf < eh - 0.2f ? "Heating to %d" : "Holding %d", eh); }
     else if (m == 2) { snprintf(buf, sizeof(buf), rtf > ec + 0.2f ? "Cooling to %d" : "Holding %d", ec); }
@@ -2635,7 +2651,7 @@ void refresh_ui(bool force) {
     lv_label_set_text(com_active, buf);
     for (int i = 0; i < 3; i++) {
       bool on = (!S.vac_on && S.active_profile == i);
-      lv_obj_set_style_border_color(com_cards[i], lv_color_hex(on ? 0x1668DC : CARD_BD), LV_PART_MAIN);
+      lv_obj_set_style_border_color(com_cards[i], lv_color_hex(on ? C_CYAN_HEX : CARD_BD), LV_PART_MAIN);
       lv_obj_set_style_border_width(com_cards[i], on ? 2 : 1, LV_PART_MAIN);
     }
   }

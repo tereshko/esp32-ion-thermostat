@@ -24,9 +24,12 @@
  * displayed correctly at 80 MHz on this same bench wiring. The
  * finished panel sits on one PCB with short traces, where
  * 80 MHz is the design point.
- * Panel init is the manual ST7796 sequence copied byte-for-byte
- * from panel-dma-fw (= LovyanGFX
- * Panel_ST7796 list0, gamma set B + INVON). PANEL_FLUSH_ESP_LCD_DMA
+ * Panel init is the manual ST7796 sequence from panel-dma-fw.
+ * Its gamma/power/VCOM block is selected by PANEL_INIT_VENDOR
+ * below: 1 (default since the 2026-12-08 readability pass) =
+ * the QDtech vendor block for this module, 0 = the original
+ * LovyanGFX Panel_ST7796 list0 tuning (gamma set B). INVON,
+ * COLMOD and MADCTL are shared by both. PANEL_FLUSH_ESP_LCD_DMA
  * below selects the path; = 0 restores the previous LovyanGFX
  * synchronous flush, unchanged, as a one-line fallback.
  *
@@ -100,6 +103,22 @@
  * See the file header for why this is not the banned design. */
 #ifndef PANEL_FLUSH_ASYNC
 #define PANEL_FLUSH_ASYNC 1
+#endif
+
+/* Panel tuning selection for the manual ST7796 init in
+ * esp_panel_init() (readability pass, 2026-12-08; research
+ * report: workspace/research_notes/
+ * st7796-readability-vs-ecobee-20261208-0609). 1 (default):
+ * the QDtech/LCDWiki vendor block for THIS module (MSP3526,
+ * ST7796 IPS) transplanted as one unit — B4 2-dot inversion,
+ * B7 entry mode, C0/C1 power, C5 VCOM 1.125 V, vendor E8 and
+ * E0/E1 gamma curves. 0: the previous LovyanGFX Panel_ST7796
+ * list0 tuning (gamma set B, VCOM 0.90 V, 1-dot inversion).
+ * Gamma, power and VCOM define one ladder and are only ever
+ * swapped as a whole block; flip this one define and rebuild
+ * to A/B them on the bench. */
+#ifndef PANEL_INIT_VENDOR
+#define PANEL_INIT_VENDOR 1
 #endif
 
 /* SPI clock of the esp_lcd path, in one place on purpose.
@@ -375,15 +394,21 @@ static void lcd_cmd(uint8_t cmd, const uint8_t *data, size_t n, uint32_t delay_m
 #define LCD_CMD1(cmd, v, dly) do { const uint8_t _v = (v); lcd_cmd((cmd), &_v, 1, (dly)); } while (0)
 #define LCD_CMDN(cmd, arr, dly) lcd_cmd((cmd), (arr), sizeof(arr), (dly))
 
-/* Manual ST7796 init = LovyanGFX Panel_ST7796 list0 (set B),
- * byte for byte, in the list's own order, plus the registers
- * LovyanGFX writes around it: COLMOD 0x55 (RGB565), MADCTL 0x08
+/* Manual ST7796 init. The frame around the tuning block is
+ * shared by both tunings and never changes: hardware reset
+ * timings (5/20/120 ms), COLMOD 0x55 (RGB565), MADCTL 0x08
  * (rotation 0 | BGR, per Panel_LCD::update_madctl with
- * rgb_order=false) and INVON (cfg.invert=true). Copied from
- * panel-dma-fw, where backends B/C ran exactly this on the real
- * panel. The completion semaphore is created here, before the
- * panel IO exists, so the done callback can post to it from the
- * first color transfer on. */
+ * rgb_order=false) and INVON (cfg.invert=true). Inside the
+ * CSCON unlock, PANEL_INIT_VENDOR selects the tuning block:
+ * 1 = the QDtech/LCDWiki vendor block for the MSP3526
+ * (ST7796_Init.txt for MSP3525/MSP3526, verbatim: B4 0x02
+ * 2-dot inversion, B7 0xC6, C0 {C0 00}, C1 0x13, C2 0xA7,
+ * C5 0x21 = VCOM 1.125 V, vendor E8, vendor E0/E1);
+ * 0 = LovyanGFX Panel_ST7796 list0 (set B), byte for byte in
+ * the list's own order, as backends B/C of panel-dma-fw ran
+ * it on the real panel. The completion semaphore is created
+ * here, before the panel IO exists, so the done callback can
+ * post to it from the first color transfer on. */
 static void esp_panel_init(uint32_t pclk_hz) {
   /* hardware reset on GPIO12 (active low) */
   pinMode(PIN_RST, OUTPUT);
@@ -432,21 +457,46 @@ static void esp_panel_init(uint32_t pclk_hz) {
    * as panel-dma-fw backend C — Build 1a bisect, see header. */
 
   static const uint8_t B6[]  = {0x80, 0x22, 0x3B};
+#if PANEL_INIT_VENDOR
+  /* QDtech vendor block (MSP3525/MSP3526 ST7796 IPS init),
+   * verbatim as one unit — see the function header. */
+  static const uint8_t C0[]  = {0xC0, 0x00};
+  static const uint8_t E8[]  = {0x40, 0x8A, 0x1B, 0x1B, 0x23, 0x0A, 0xA5, 0x33};
+  static const uint8_t E0V[] = {0xD2, 0x05, 0x08, 0x06, 0x05, 0x02, 0x2A,
+                                0x44, 0x46, 0x39, 0x15, 0x15, 0x2D, 0x32};
+  static const uint8_t E1V[] = {0x96, 0x08, 0x0C, 0x09, 0x09, 0x25, 0x2E,
+                                0x43, 0x42, 0x35, 0x11, 0x11, 0x28, 0x2E};
+#else
+  /* LovyanGFX Panel_ST7796 list0 (set B), verbatim. */
   static const uint8_t E8[]  = {0x40, 0x8A, 0x00, 0x00, 0x29, 0x19, 0xA5, 0x33};
   static const uint8_t E0B[] = {0xF0, 0x09, 0x0B, 0x06, 0x04, 0x15, 0x2F,
                                 0x54, 0x42, 0x3C, 0x17, 0x14, 0x18, 0x1B};
   static const uint8_t E1B[] = {0xE0, 0x09, 0x0B, 0x06, 0x04, 0x03, 0x2B,
                                 0x43, 0x42, 0x3B, 0x16, 0x14, 0x17, 0x1B};
+#endif
   LCD_CMD1(0xF0, 0xC3, 0);            /* CSCON: enable extension part I */
   LCD_CMD1(0xF0, 0x96, 0);            /* CSCON: enable extension part II */
+#if PANEL_INIT_VENDOR
+  LCD_CMD1(0xB4, 0x02, 0);            /* INVCTR: 2-dot inversion (vendor) */
+  LCD_CMD1(0xB7, 0xC6, 0);            /* EM: entry mode (vendor only) */
+  LCD_CMDN(0xB6, B6, 0);              /* DFUNCTR (shared frame, as list0) */
+  LCD_CMDN(0xE8, E8, 0);              /* DOCA (vendor bytes) */
+  LCD_CMDN(0xC0, C0, 0);              /* PWCTR1 (vendor only) */
+  LCD_CMD1(0xC1, 0x13, 0);            /* PWCTR2 (vendor) */
+  LCD_CMD1(0xC2, 0xA7, 0);            /* PWCTR3 (same in both blocks) */
+  LCD_CMD1(0xC5, 0x21, 120);          /* VMCTR: VCOM 1.125 V (vendor) */
+  LCD_CMDN(0xE0, E0V, 0);             /* GMCTRP1 (vendor gamma) */
+  LCD_CMDN(0xE1, E1V, 120);           /* GMCTRN1 (vendor gamma) */
+#else
   LCD_CMD1(0xB4, 0x01, 0);            /* INVCTR: 1-dot inversion */
   LCD_CMDN(0xB6, B6, 0);              /* DFUNCTR */
   LCD_CMDN(0xE8, E8, 0);              /* DOCA */
   LCD_CMD1(0xC1, 0x06, 0);            /* PWCTR2 */
   LCD_CMD1(0xC2, 0xA7, 0);            /* PWCTR3 */
-  LCD_CMD1(0xC5, 0x18, 120);          /* VMCTR (VCOM), list0 delay 120 */
+  LCD_CMD1(0xC5, 0x18, 120);          /* VMCTR (VCOM 0.90 V), list0 delay 120 */
   LCD_CMDN(0xE0, E0B, 0);             /* GMCTRP1 (set B gamma) */
   LCD_CMDN(0xE1, E1B, 120);           /* GMCTRN1, list0 delay 120 */
+#endif
   LCD_CMD1(0xF0, 0x3C, 0);            /* CSCON: disable part I */
   LCD_CMD1(0xF0, 0x69, 0);            /* CSCON: disable part II */
   LCD_CMD1(0x3A, 0x55, 0);            /* COLMOD: RGB565 */
@@ -1250,9 +1300,14 @@ void setup(void) {
    * watchdog vs brownout), then a [cp] line after every init
    * stage (plus one per screen inside build_all_screens), so a
    * crash or hang localizes from a single monitor log. */
-  Serial.printf("[panel-fw] boot — full UI build 1.2 (LVGL9, display: %s, SPI %u MHz, no ESPHome), build %s %s\n",
+  Serial.printf("[panel-fw] boot — full UI build 1.2 (LVGL9, display: %s, SPI %u MHz, init: %s, no ESPHome), build %s %s\n",
                 PANEL_FLUSH_ESP_LCD_DMA ? "esp_lcd DMA" : "LovyanGFX sync",
                 (unsigned)(PANEL_LCD_SPI_HZ / 1000000u),
+#if PANEL_FLUSH_ESP_LCD_DMA
+                PANEL_INIT_VENDOR ? "QDtech vendor" : "LovyanGFX list0",
+#else
+                "LovyanGFX internal",
+#endif
                 __DATE__, __TIME__);
   Serial.printf("[panel-fw][cp] reset reason: %d (%s) (1=poweron 3=sw 4=panic 5=int-wdt 6=task-wdt 7=wdt 9=brownout)\n",
                 (int)esp_reset_reason(), reset_reason_str());
