@@ -10,6 +10,21 @@
  * LV_COLOR_DEPTH (16 == RGB565, bit-identical setting). */
 #define LV_COLOR_FORMAT_DEFAULT LV_COLOR_FORMAT_RGB565
 
+/* Subpixel text (readability pass 2026-12-08): NOT enabled,
+ * because the pinned LVGL 9.6.0 cannot do it. The LVGL 9.2
+ * docs describe --lcd fonts + LV_SUBPX_BGR, but in this
+ * 9.6.0 tree there is no LV_SUBPX_BGR anywhere (checked
+ * lv_conf_template.h, Kconfig, lv_conf_internal.h) and
+ * nothing in the renderer reads lv_font_t.subpx — the only
+ * writers are the binfont/freetype/imgfont loaders. Verified
+ * empirically on the host harness: a --lcd font_body renders
+ * its glyphs smeared 3x wide (the fmt_txt path treats the
+ * subpixel box_w as pixels). So the text fonts stay plain
+ * grayscale-AA bpp 4; do not regenerate them with --lcd and
+ * do not define LV_SUBPX_BGR here — it would be a dead macro
+ * pretending to a feature this LVGL does not have. Revisit
+ * if LVGL is ever upgraded past the 9.4 font rework. */
+
 /* Gradient dithering: LVGL 9.6 has no gradient dithering in the
  * software renderer; LV_DITHER_GRADIENT / LV_DITHER_ERROR_DIFFUSION
  * were LVGL 8 options and are deliberately not defined here. */

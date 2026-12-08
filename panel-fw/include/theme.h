@@ -22,27 +22,40 @@
 #include <lvgl.h>
 #include "fonts.h"
 
-/* ================= colors (ECOBEE-DESIGN-TOKENS.md) ================= */
-#define C_TEXT   lv_color_hex(0xE8EAED)   /* primary text: titles, row names
+/* ================= colors (ECOBEE-DESIGN-TOKENS.md) =================
+ * Readability pass 2026-12-08 (research lever 4): every value
+ * below is snapped to the nearest color EXACTLY representable
+ * in RGB565 — each channel rounded to the 5/6/5 grid and
+ * re-expanded to 8 bits — so flat fills and AA edges land on
+ * the framebuffer grid instead of being re-quantised by the
+ * RGB565 conversion. The design values they came from are in
+ * the header palette table above (e.g. C_TEXT designs as
+ * #E8EAED, stored snapped as #E7EBEF; per-channel delta is
+ * at most 3/255). */
+#define C_TEXT   lv_color_hex(0xE7EBEF)   /* primary text: titles, row names
                                            * (report 03 section 5; was pure
                                            * white 0xFFFFFF, which the report
                                            * flags as too harsh at 21:1) */
-#define C_MUT    lv_color_hex(0xA9ADB3)   /* value tone: row values, captions
+#define C_MUT    lv_color_hex(0xADAEB5)   /* value tone: row values, captions
                                            * and footnotes, chevrons,
                                            * inactive bar icons (report 03
                                            * sections 2/4/5; was 0xB5B5B5) */
-#define C_DIM    lv_color_hex(0x808080)   /* faintest text: standby date,
+#define C_DIM    lv_color_hex(0x848284)   /* faintest text: standby date,
                                            * schedule hint (not a role color) */
-#define C_CYAN   lv_color_hex(0x1668DC)   /* ecobee accent blue: official pdp_closeup render,
+#define C_CYAN_HEX 0x1869DE               /* accent as a raw hex, for the uint32_t
+                                           * color parameters (style_pill) */
+#define C_CYAN   lv_color_hex(C_CYAN_HEX) /* ecobee accent blue: official pdp_closeup render,
                                            * modal cluster #1666DC / area median #156AE6
                                            * (2026-12-04 daylight pass). Name kept from the
                                            * cyan era; this is THE chrome accent:
                                            * selection, toggle ON, Voice mic,
                                            * menu current-value sub-lines. State
                                            * coloring NEVER uses it (C_COOL does). */
-#define C_HEAT   lv_color_hex(0xF58220)   /* ecobee heating orange (full saturation;
+#define C_HEAT_HEX 0xF78221               /* heat orange as a raw hex (style_pill,
+                                           * stepper ring parameters) */
+#define C_HEAT   lv_color_hex(C_HEAT_HEX) /* ecobee heating orange (full saturation;
                                            * official Lite render strokes over black: #C24C19) */
-#define C_COOL_HEX 0x4DA3FF               /* cold-state blue as a raw hex, for the
+#define C_COOL_HEX 0x4AA2FF               /* cold-state blue as a raw hex, for the
                                            * uint32_t color parameters (stepper
                                            * ring helper) */
 #define C_COOL   lv_color_hex(C_COOL_HEX) /* bright cool blue for cool-STATE coloring
@@ -50,25 +63,26 @@
                                            * on par with C_HEAT, where C_CYAN measures
                                            * 4.0:1). The chrome/selection accent stays
                                            * C_CYAN; only state sites use C_COOL. */
-#define C_GREEN  lv_color_hex(0x7FD08A)
-#define C_RED    lv_color_hex(0xFF6B6B)   /* errors only (report 03 section 4) */
+#define C_GREEN  lv_color_hex(0x7BCF8C)
+#define C_RED_HEX 0xFF696B                /* error red as a raw hex */
+#define C_RED    lv_color_hex(C_RED_HEX)  /* errors only (report 03 section 4) */
 #define BG_TOP   0x000000                 /* BLACK — corrected 2026-12-04: the blue background
                                            * was an artifact of the owner's phone night-mode
                                            * processing of his photos. Official daylight renders
                                            * (lite_front, support_homescreen) measure the
                                            * screen background as pure #000000 */
 #define BG_BOT   0x000000                 /* flat black, NO gradient (both stops #000) */
-#define PANEL_BG 0x1F1F1F                 /* dropdowns / cards: neutral dark gray on black
+#define PANEL_BG 0x212021                 /* dropdowns / cards: neutral dark gray on black
                                            * (official lite_front render neutral band median) */
-#define DIVIDER  0x2E2E2E                 /* hairlines: neutral gray (renders: #2A2A2A-#363636) */
-#define SEL_LIGHT 0xDCE6F2                /* ecobee selection fill: the picked row / active
+#define DIVIDER  0x312C31                 /* hairlines: neutral gray (renders: #2A2A2A-#363636) */
+#define SEL_LIGHT 0xDEE7EF                /* ecobee selection fill: the picked row / active
                                            * hub tab / picked segment is a LIGHT card with
                                            * DARK text (owner photos: mode picker, fan
                                            * segment, bottom-bar "72" disc) */
-#define ON_LIGHT 0x12233D                 /* dark navy text/glyph on SEL_LIGHT */
-#define CARD_BD  0x333333
-#define TOG_OFF  0x2A2A2A
-#define TOG_BD   0x484848
+#define ON_LIGHT 0x102439                 /* dark navy text/glyph on SEL_LIGHT */
+#define CARD_BD  0x313431
+#define TOG_OFF  0x292829
+#define TOG_BD   0x4A494A
 #define STANDBY_BG 0x000000
 
 /* ================= text roles (report 03 section 5) =================

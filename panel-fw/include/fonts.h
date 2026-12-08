@@ -1,5 +1,11 @@
-/* Converted fonts (lv_font_conv 1.5.3, bpp 4) — see src/fonts/.
+/* Converted fonts (lv_font_conv 1.5.3) — see src/fonts/.
  * Sources are REAL TTFs in tools/fonts/.
+ * BPP split (readability pass 2026-12-08): the big display
+ * numeral fonts (font_44, font_120, font_huge, font_set) are
+ * bpp 8 for finer AA steps on large glyphs; all text fonts
+ * stay bpp 4 grayscale. Subpixel (--lcd) fonts were evaluated
+ * and REJECTED: the pinned LVGL 9.6.0 has no subpixel path
+ * for bitmap fonts (see lv_conf.h) and renders them garbled.
  *
  * Typeface: Nunito (Google Fonts, OFL) — chosen 2026-12-04 by
  * measured glyph match against the owner's ecobee (new UI):
