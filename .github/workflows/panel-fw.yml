@@ -1,0 +1,44 @@
+name: panel-fw
+
+# R1 (external review 2026-12-08): the panel firmware builds on
+# every push/PR, like the node firmware (esphome-compile.yml)
+# and the unit suite (tests.yml). A red build means the panel
+# change is not done. The host-render frames are uploaded as an
+# artifact so a UI change can be eyeballed from CI alone.
+on:
+  push:
+  pull_request:
+
+jobs:
+  panel-fw:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Cache PlatformIO and panel libdeps
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            panel-fw/.pio/libdeps
+          key: panel-fw-pio-${{ hashFiles('panel-fw/platformio.ini') }}
+          restore-keys: |
+            panel-fw-pio-
+      - name: Install PlatformIO
+        run: pip install platformio
+      - name: Build panel firmware (default + release envs)
+        working-directory: panel-fw
+        run: pio run
+      - name: Install host-render dependency (libpng)
+        run: sudo apt-get update && sudo apt-get install -y libpng-dev
+      - name: Render UI frames on the host LVGL build
+        working-directory: panel-fw
+        run: ./tools/host-render/run.sh
+      - name: Upload rendered frames
+        uses: actions/upload-artifact@v4
+        with:
+          name: panel-ui-frames
+          path: panel-fw/tools/host-render/out/*.png
+          if-no-files-found: error
