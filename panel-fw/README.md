@@ -13,7 +13,9 @@ written directly on LovyanGFX + LVGL.
 
 ## Hardware
 
-- ESP32-S3 **N8R8** dev board (8 MB flash, 8 MB octal PSRAM)
+- ESP32-S3 dev board (module marked **N16R8**; the flash chip is
+  8 MB — bootloader-verified, see the flash-size note below —
+  with 8 MB octal PSRAM)
 - ST7796 320x480 SPI display module (MSP3526 class), portrait, 80 MHz SPI
 - FT6336 capacitive touch (I2C; raw reader on the default display
   path, LovyanGFX Touch_FT5x06 on the fallback path)
