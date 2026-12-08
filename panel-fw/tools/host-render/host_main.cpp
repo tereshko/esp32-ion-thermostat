@@ -157,5 +157,12 @@ int main(int argc, char **argv) {
   if (!render_screen(SCR_VOLUME, out_dir + "/volume.png")) return 15;
   if (!render_screen(SCR_VACATION, out_dir + "/vacation.png")) return 16;
   if (!render_screen(SCR_REMINDERS, out_dir + "/reminders.png")) return 17;
+  /* Fan Mode segmented control check (owner defect 2026-12-08):
+   * both selection states, so the Auto/On labels can be inspected
+   * at pixel level in the selected and unselected halves. */
+  S.fan_mode = 0;
+  if (!render_screen(SCR_FAN, out_dir + "/fan.png")) return 18;
+  S.fan_mode = 1;
+  if (!render_screen(SCR_FAN, out_dir + "/fan_on.png")) return 19;
   return 0;
 }
