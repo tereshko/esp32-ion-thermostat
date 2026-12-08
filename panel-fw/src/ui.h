@@ -77,8 +77,13 @@ int  eff_cool(void);
  * [perf] Serial timing (perf pass 2026-12-06): transfer time inside
  * the flush vs the rest of lv_timer_handler (render), plus the
  * wall-clock duration of a full screen-change redraw. Set to 0 to
- * strip every [perf] line and all timing calls. */
+ * strip every [perf] line and all timing calls. The default lives
+ * here behind #ifndef (R6): [env:panel-fw-release] in
+ * platformio.ini overrides it with -DPERF_LOG=0; the default env
+ * keeps it on while bench logs are still owed. */
+#ifndef PERF_LOG
 #define PERF_LOG 1
+#endif
 #if PERF_LOG
 void perf_screen_mark(int idx);   /* nav_load_now(): an actual screen load starts here */
 void perf_screen_done(void);      /* disp_flush(): last band landed — records only, no print */

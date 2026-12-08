@@ -2,8 +2,14 @@
  * Sources are REAL TTFs in tools/fonts/.
  * BPP split (readability pass 2026-12-08): the big display
  * numeral fonts (font_44, font_120, font_huge, font_set) are
- * bpp 8 for finer AA steps on large glyphs; all text fonts
- * stay bpp 4 grayscale. Subpixel (--lcd) fonts were evaluated
+ * bpp 8 for finer AA steps on large glyphs. The TEXT fonts
+ * joined them at bpp 8 later the same day (C2/C3 of the
+ * external review, owner-adopted), with an alpha-gamma remap
+ * (a^0.85) applied by tools/fonts/font_gamma.py to restore
+ * the drawn stroke weight that linear coverage quantization
+ * thins out; regenerate them ONLY via tools/fonts/
+ * build_fonts.sh. The display-numeral fonts keep linear
+ * alpha (no gamma). Subpixel (--lcd) fonts were evaluated
  * and REJECTED: the pinned LVGL 9.6.0 has no subpixel path
  * for bitmap fonts (see lv_conf.h) and renders them garbled.
  *
