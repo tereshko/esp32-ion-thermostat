@@ -68,7 +68,9 @@ extern const lv_font_t font_mic_big;
  * shapes. MSR glyphs sit optically centered in their em box
  * (ink bbox centers within 1 px of the label center), so labels
  * center the ink directly. The old font_icon/font_icon24 stay
- * for the glyphs not migrated (bar mic, weather-era marks). */
+ * in the tree for the glyphs not migrated (weather-era marks);
+ * as of the UI-tails build the bar mic also rides font_msr, so
+ * no code references the two legacy icon fonts. */
 extern const lv_font_t font_msr;
 
 /* Text role scale (Build 2, 2026-12-07): list/menu typography
@@ -80,6 +82,13 @@ extern const lv_font_t font_msr;
  *   font_body     Nunito 600, 24 px — list-row labels
  *   font_title    Nunito 700, 28 px — screen titles (the header
  *                 helpers, plus the PIN screen's own title)
+ *   font_set      Nunito 700, 40 px — the F_SET role (UI report
+ *                 03 section 5): the Adjust dual setpoint digits.
+ *                 Same digit-only range as font_44, which stays
+ *                 for the standby clock and Weather (not
+ *                 setpoints); the single Adjust value and the
+ *                 main temperature keep the 300-weight display
+ *                 fonts (F_TEMP role).
  * 500/600 are instanced from the Nunito variable font
  * (tools/fonts/Nunito-500.ttf, Nunito-600.ttf); 400/700 are
  * the project statics. Same character range as the legacy
@@ -91,5 +100,6 @@ extern const lv_font_t font_caption;
 extern const lv_font_t font_value;
 extern const lv_font_t font_body;
 extern const lv_font_t font_title;
+extern const lv_font_t font_set;
 
 #endif /* PANEL_FONTS_H */
