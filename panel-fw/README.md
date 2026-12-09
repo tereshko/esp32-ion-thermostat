@@ -16,7 +16,9 @@ written directly on LovyanGFX + LVGL.
 - ESP32-S3 dev board (module marked **N16R8**; the flash chip is
   8 MB — bootloader-verified, see the flash-size note below —
   with 8 MB octal PSRAM)
-- ST7796 320x480 SPI display module (MSP3526 class), portrait, 80 MHz SPI
+- ST7796 320x480 SPI display module (MSP3526 class), portrait,
+  80 MHz SPI by design (currently set to 40 MHz — diagnostic, see
+  the stack note below)
 - FT6336 capacitive touch (I2C; raw reader on the default display
   path, LovyanGFX Touch_FT5x06 on the fallback path)
 - SHT40 temperature/humidity sensor (I2C 0x44) and TSL2591 light
@@ -39,8 +41,12 @@ two 20-line draw buffers let LVGL render the next strip while
 the previous one is still clocking out; setting the flag to `0`
 restores the serialized flush (each strip waits for its own DMA
 completion before LVGL may reuse the buffer). The SPI clock is
-`PANEL_LCD_SPI_HZ` in `src/main.cpp`, default **80 MHz** (owner's
-decision 2026-12-07, shipped since Build 1a). Mind the ESP32-S3
+`PANEL_LCD_SPI_HZ` in `src/main.cpp`: the design value is
+**80 MHz** (owner's decision 2026-12-07, shipped since Build 1a),
+but the tree currently carries **40 MHz** as a diagnostic step in
+the display-corruption investigation (since 2026-12-08); the build
+likewise uses -Os instead of the usual -O2 while the investigation
+runs. Mind the ESP32-S3
 SPI divider ladder when touching it: the direct 80 MHz path is
 taken only for requests strictly above 60 MHz, so the earlier
 "60 MHz" default silently ran at 40 MHz — the achievable steps
