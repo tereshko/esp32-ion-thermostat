@@ -462,9 +462,14 @@ static lv_obj_t *Lfootnote(lv_obj_t *list, const char *txt) {
  * Row geometry (measured on the approved variant-A renders,
  * 2026-12-09): info row 63 px (name y=7, value y=33);
  * stepper row: label y=7, the − / + buttons (40 px, or 34 px
- * on Reminders) at y=35, x=16 and x=320−16−size, the value
- * centered in the free span between them; toggle row 88 px
- * (label y=7, the 64x44 pill at (16,35)). ---- */
+ * on Reminders) at y=35, pulled IN from the screen edges to
+ * fixed symmetric positions around the center (owner,
+ * 2026-12-09: at the edges the group read as torn apart) —
+ * minus at x=65 (x=68 on Reminders), the plus 150 px further
+ * right, the value ink-centered at x=160 in the span between
+ * them with a ~37 px gap to the widest value's ink on each
+ * side; toggle rows are SINGLE-LINE 54 px (owner,
+ * 2026-12-09): name left, the 64x44 pill at (240,5). ---- */
 static void one_line(lv_obj_t *l, const lv_font_t *f) {
   lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_CLIP);
   if (f) lv_obj_set_height(l, lv_font_get_line_height(f));
@@ -489,12 +494,12 @@ static void name_cap(lv_obj_t *name, int w) {
  * with them inline. The constants, from the approved
  * renders: name line at y=7, control line at y=35, value
  * line of an info row at y=33, text inset x=16, full text
- * width 288. */
+ * width 288. (Toggle rows carry no STACK_ constant: they are
+ * single-line 54 px rows, the pre-stack pattern.) */
 #define STACK_NAME_Y 7
 #define STACK_CTRL_Y 35
 #define STACK_VAL_Y 33
 #define STACK_INFO_H 63
-#define STACK_TOG_H 88
 static lv_obj_t *stack_name(lv_obj_t *row, const char *name) {
   lv_obj_t *l = L(row, 16, STACK_NAME_Y, F_BODY, C_TEXT, name);
   lv_obj_set_width(l, 288);
@@ -1143,21 +1148,21 @@ static void reconcile_auto_pairs(void) {
   pair_gap_fix(S.vac_h, S.vac_c);
 }
 
-/* Touch-N-Go (owner rule, 2026-12-07): a Temperature-screen
- * edit that actually MOVES the live pair drops the active
- * profile to Manual (3). The live pair already holds the
- * effective pair at that moment — apply_profile() copied the
- * profile's values into it when the profile was activated,
- * and Manual in apply_profile() only marks, never copies —
- * so the edit applies on top with no temperature jump, the
- * stored profile pairs stay untouched and the HVAC mode is
- * not changed. A tap at the rail moves nothing and switches
- * nothing. The vacation branches of the adjust actions and
- * the profile editor edit their pairs deliberately and never
- * call this. */
-static void manual_if_moved(int h0, int c0) {
-  if (S.heat_sp != h0 || S.cool_sp != c0) S.active_profile = 3;
-}
+/* Touch-N-Go, reworked (owner rules, 2026-12-09): an edit
+ * here just moves the live pair — no stored flag flips with
+ * it. The DISPLAYED profile is derived from the pair and the
+ * mode (derived_profile() above refresh_ui()): an edit that
+ * breaks the match with the active profile's stored pair
+ * shows Manual, and an edit that lands exactly on a stored
+ * pair shows that profile again. The 2026-12-07 rule ("an
+ * edit drops the stored selection to Manual") is gone: it
+ * made the stored selection and the displayed one fight —
+ * the bench case was Home picked, heat set to 75 by hand,
+ * and Comfort still showing Home because the flag had been
+ * written by a path the edit did not take. The vacation
+ * branches of the adjust actions and the profile editor
+ * edit their own pairs and are outside the derivation, as
+ * before. */
 
 static void step_cb(lv_event_t *e) {
   int a = (int)(intptr_t)lv_event_get_user_data(e);
@@ -1169,38 +1174,34 @@ static void step_cb(lv_event_t *e) {
         if (S.ui_mode == 2) { if (S.vac_c > 50) S.vac_c -= 1; }
         else { if (S.vac_h > 50) S.vac_h -= 1; }
       } else {
-        int h0 = S.heat_sp, c0 = S.cool_sp;
         if (S.ui_mode == 2) { if (S.cool_sp > 50) S.cool_sp -= 1; }
         else { if (S.heat_sp > 50) S.heat_sp -= 1; }
-        manual_if_moved(h0, c0);
       } break;
     case A_ADJ_P:
       if (S.vac_on) {
         if (S.ui_mode == 2) { if (S.vac_c < 99) S.vac_c += 1; }
         else { if (S.vac_h < 85) S.vac_h += 1; }
       } else {
-        int h0 = S.heat_sp, c0 = S.cool_sp;
         if (S.ui_mode == 2) { if (S.cool_sp < 99) S.cool_sp += 1; }
         else { if (S.heat_sp < 85) S.heat_sp += 1; }
-        manual_if_moved(h0, c0);
       } break;
     /* adjust, dual heat */
     case A_ADJH_M:
       if (S.vac_on) { if (S.vac_h > 50) S.vac_h -= 1; if (S.vac_c < S.vac_h + 3) S.vac_c = S.vac_h + 3; }
-      else { int h0 = S.heat_sp, c0 = S.cool_sp; if (S.heat_sp > 50) S.heat_sp -= 1; if (S.cool_sp < S.heat_sp + 3) S.cool_sp = S.heat_sp + 3; manual_if_moved(h0, c0); }
+      else { if (S.heat_sp > 50) S.heat_sp -= 1; if (S.cool_sp < S.heat_sp + 3) S.cool_sp = S.heat_sp + 3; }
       break;
     case A_ADJH_P:
       if (S.vac_on) { if (S.vac_h < 85 && S.vac_h < S.vac_c - 3) S.vac_h += 1; }
-      else { int h0 = S.heat_sp, c0 = S.cool_sp; if (S.heat_sp < 85 && S.heat_sp < S.cool_sp - 3) S.heat_sp += 1; manual_if_moved(h0, c0); }
+      else { if (S.heat_sp < 85 && S.heat_sp < S.cool_sp - 3) S.heat_sp += 1; }
       break;
     /* adjust, dual cool */
     case A_ADJC_M:
       if (S.vac_on) { if (S.vac_c > S.vac_h + 3) S.vac_c -= 1; }
-      else { int h0 = S.heat_sp, c0 = S.cool_sp; if (S.cool_sp > S.heat_sp + 3) S.cool_sp -= 1; manual_if_moved(h0, c0); }
+      else { if (S.cool_sp > S.heat_sp + 3) S.cool_sp -= 1; }
       break;
     case A_ADJC_P:
       if (S.vac_on) { if (S.vac_c < 99) S.vac_c += 1; }
-      else { int h0 = S.heat_sp, c0 = S.cool_sp; if (S.cool_sp < 99) S.cool_sp += 1; manual_if_moved(h0, c0); }
+      else { if (S.cool_sp < 99) S.cool_sp += 1; }
       break;
     /* profile editor */
     case A_PEH_M: {
@@ -1298,7 +1299,7 @@ static void stepper_btns(lv_obj_t *p, int bx, int by, int bs, const lv_font_t *f
  * the "%" wrapped onto a second line below — the label was
  * 42 px wide and LVGL's default long mode is WRAP). Callers pass
  * the full free zone between the − and + buttons (the stacked
- * stepper rows: 208 px with 40 px buttons, 220 px with 34 px
+ * stepper rows: 110 px with 40 px buttons, 116 px with 34 px
  * buttons, centered on the screen axis), and the long mode is
  * CLIP: a value can neither wrap nor paint outside its zone. */
 static lv_obj_t *step_val(lv_obj_t *p, int x, int y, int w, const lv_font_t *f, const char *init) {
@@ -1891,20 +1892,21 @@ static void build_schedule(void) {
   for (int i = 0; i < 7; i++)
     sch_d[i] = LctrW(scr, 8 + i * 44, 80, 44, &font_20, C_MUT, dn[i]);
   struct Band { lv_obj_t **lbl; int y; uint32_t col; const char *init; int edit; };
-  /* Band pitch compressed 80 -> 74 and blocks 30 -> 28
-   * (2026-12-09): the profiles toggle below became a stacked
-   * row (88 px instead of 54), and the 34 px come out of the
-   * bands — the same trade the approved prototype made. */
+  /* Band pitch 80, blocks 30 px tall: the original layout.
+   * A compressed pitch (74 / 28) lived here for one build
+   * (2026-12-09) to pay for the stacked 88 px toggle row;
+   * the toggle is single-line again, so the bands got their
+   * room back. */
   Band bands[3] = {
-    {&sch_night, 104, 0x14406E, "Night · 0:00–10:00", 2},
-    {&sch_day, 178, C_CYAN_HEX, "Day · 10:00–17:30", 0},
-    {&sch_eve, 252, 0xC77414, "Evening · 17:30–24:00", 1},
+    {&sch_night, 116, 0x14406E, "Night · 0:00–10:00", 2},
+    {&sch_day, 196, C_CYAN_HEX, "Day · 10:00–17:30", 0},
+    {&sch_eve, 276, 0xC77414, "Evening · 17:30–24:00", 1},
   };
   for (int b = 0; b < 3; b++) {
     *bands[b].lbl = L(scr, 10, bands[b].y, &font_20, C_MUT, bands[b].init);
     for (int i = 0; i < 7; i++) {
       lv_obj_t *blk = lv_obj_create(scr);
-      lv_obj_set_size(blk, 40, 28);
+      lv_obj_set_size(blk, 40, 30);
       lv_obj_set_pos(blk, 10 + i * 44, bands[b].y + 24);
       lv_obj_set_style_bg_color(blk, lv_color_hex(bands[b].col), 0);
       lv_obj_set_style_bg_opa(blk, LV_OPA_COVER, 0);
@@ -1918,18 +1920,18 @@ static void build_schedule(void) {
     lv_obj_t *tap = ghost_btn(scr, 0, bands[b].y - 4, 320, 58);
     lv_obj_add_event_cb(tap, prof_row_cb, LV_EVENT_CLICKED, (void *)(intptr_t)bands[b].edit);
   }
-  LctrW(scr, 0, 318, 320, &font_18, C_DIM, "Tap a period to edit its setpoints");
+  LctrW(scr, 0, 342, 320, &font_18, C_DIM, "Tap a period to edit its setpoints");
 
   /* the profiles master switch, inherited from the removed
-   * Time profiles list — a stacked toggle row since
-   * 2026-12-09, like every toggle row */
+   * Time profiles list — a single-line toggle row (owner,
+   * 2026-12-09), like every toggle row */
   lv_obj_t *trow = lv_obj_create(scr);
-  lv_obj_set_size(trow, 320, STACK_TOG_H); lv_obj_set_pos(trow, 0, 334);
+  lv_obj_set_size(trow, 320, 54); lv_obj_set_pos(trow, 0, 372);
   style_rowbtn(trow, DIVIDER);
   lv_obj_set_scrollable(trow, false);
-  stack_name(trow, "Time profiles on");
-  make_toggle(trow, 16, STACK_CTRL_Y, &tog_profiles, TG_PROFILES, "Off");
-  lv_obj_t *note = Lwrap(scr, 16, 430, 288,
+  name_cap(Llm(trow, 16, &font_body, C_TEXT, "Time profiles on"), 216);
+  make_toggle(trow, 240, 5, &tog_profiles, TG_PROFILES, "Off");
+  lv_obj_t *note = Lwrap(scr, 16, 434, 288,
       "At a period boundary the period pair becomes the live pair.");
   lv_obj_set_style_text_align(note, LV_TEXT_ALIGN_CENTER, 0);
 }
@@ -1941,26 +1943,39 @@ static void build_profedit(void) {
   style_screen_grad(scr);
   pe_title = make_menu_header(scr, "Day", true);
 
-  /* centered ecobee detail pattern: bold label, stepper pill row under it */
-  LctrW(scr, 0, 88, 320, &font_b24, C_HEAT, "Heat");
-  stepper_btns_col(scr, 58, 120, 46, &font_32, A_PEH_M, A_PEH_P, 158, C_HEAT_HEX, nullptr, nullptr);
-  pe_h_val = step_val(scr, 112, 128, 96, &font_32, "70°");
+  /* centered ecobee detail pattern: bold label, stepper pill
+   * row under it. The whole pair block is centered on the
+   * screen (owner, 2026-12-09, the same ask as the Adjust
+   * screen): measured on the host frame, the block's ink ran
+   * y=91..273 (center 182), so every element sits 58 px lower
+   * than the original layout and the ink center lands on
+   * y=240. The block's internal composition is unchanged. */
+  LctrW(scr, 0, 146, 320, &font_b24, C_HEAT, "Heat");
+  stepper_btns_col(scr, 58, 178, 46, &font_32, A_PEH_M, A_PEH_P, 158, C_HEAT_HEX, nullptr, nullptr);
+  pe_h_val = step_val(scr, 112, 186, 96, &font_32, "70°");
 
-  LctrW(scr, 0, 196, 320, &font_b24, C_COOL, "Cool");
-  stepper_btns_col(scr, 58, 228, 46, &font_32, A_PEC_M, A_PEC_P, 158, C_COOL_HEX, nullptr, nullptr);
-  pe_c_val = step_val(scr, 112, 236, 96, &font_32, "74°");
+  LctrW(scr, 0, 254, 320, &font_b24, C_COOL, "Cool");
+  stepper_btns_col(scr, 58, 286, 46, &font_32, A_PEC_M, A_PEC_P, 158, C_COOL_HEX, nullptr, nullptr);
+  pe_c_val = step_val(scr, 112, 294, 96, &font_32, "74°");
   make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
 }
 
 /* ================= COMFORT PROFILES ================= */
 /* Shared with the System screen's Comfort Setting pill:
  * Home/Away/Sleep load their pair, Manual (3) only marks the
- * profile — the live pair stays as the user set it. */
+ * profile — the live pair stays as the user set it. Picking a
+ * profile also puts the system into Auto (owner rule,
+ * 2026-12-09): the comfort profiles are Auto-mode activities,
+ * and the coupling runs both ways — picking Heat/Cool on the
+ * System screen shows Manual in Comfort (that half needs no
+ * code here: the DISPLAYED profile is derived, see
+ * derived_profile() above refresh_ui()). */
 static void apply_profile(int p) {
   if (p == 0) { S.heat_sp = S.home_h; S.cool_sp = S.home_c; }
   else if (p == 1) { S.heat_sp = S.away_h; S.cool_sp = S.away_c; }
   else if (p == 2) { S.heat_sp = S.sleep_h; S.cool_sp = S.sleep_c; }
   S.active_profile = p;
+  S.ui_mode = 3;   /* Auto */
 }
 static void comfort_cb(lv_event_t *e) {
   apply_profile((int)(intptr_t)lv_event_get_user_data(e));
@@ -2055,9 +2070,9 @@ static void build_vacation(void) {
   make_menu_header(scr, "Vacation", true);
   lv_obj_t *list = make_list(scr);
 
-  lv_obj_t *trow = make_line_row(list, STACK_TOG_H);
-  stack_name(trow, "Vacation mode");
-  make_toggle(trow, 16, STACK_CTRL_Y, &tog_vac, TG_VAC, "Off");
+  lv_obj_t *trow = make_line_row(list, 54);
+  name_cap(Llm(trow, 16, &font_body, C_TEXT, "Vacation mode"), 216);
+  make_toggle(trow, 240, 5, &tog_vac, TG_VAC, "Off");
 
   struct V { const char *name; lv_obj_t **val; const char *init; int am, ap; };
   V vs[3] = {
@@ -2066,14 +2081,15 @@ static void build_vacation(void) {
     {"Keep at or below", &lbl_vac_c, "85°", A_VC_M, A_VC_P},
   };
   for (int i = 0; i < 3; i++) {
-    /* stacked stepper row: label line, then − at the left
-     * edge, + at the right edge, the value centered in the
-     * free span between them (owner, 2026-12-09) */
+    /* stacked stepper row: label line, then the − / + pair
+     * pulled in around the center (x=65, +150), the value
+     * ink-centered at x=160 in the span between them
+     * (owner, 2026-12-09) */
     lv_obj_t *r = make_line_row(list, 84);
     stack_name(r, vs[i].name);
-    stepper_btns(r, 16, STACK_CTRL_Y, 40, &font_24, vs[i].am, vs[i].ap, 248);
-    *vs[i].val = step_val(r, 56, STACK_CTRL_Y + (40 - lv_font_get_line_height(&font_24)) / 2,
-                          208, &font_24, vs[i].init);
+    stepper_btns(r, 65, STACK_CTRL_Y, 40, &font_24, vs[i].am, vs[i].ap, 150);
+    *vs[i].val = step_val(r, 105, STACK_CTRL_Y + (40 - lv_font_get_line_height(&font_24)) / 2,
+                          110, &font_24, vs[i].init);
   }
   Lfootnote(list,
       "While vacation is on, the vacation pair rules the main screen. Turn it off with the same switch.");
@@ -2126,16 +2142,18 @@ static void build_reminders(void) {
   for (int i = 0; i < 4; i++) {
     /* stacked stepper row with the smaller 34 px buttons
      * this screen always had (78 px row); the buttons keep
-     * their 8 px extended click area */
+     * their 8 px extended click area and sit pulled in
+     * around the center like the other stepper rows
+     * (x=68, +150; the widest value here is "60%") */
     lv_obj_t *r = make_line_row(list, 78);
     stack_name(r, rs[i].name);
     lv_obj_t *mn = nullptr, *pl = nullptr;
-    stepper_btns_col(r, 16, STACK_CTRL_Y, 34, &font_24, rs[i].am, rs[i].ap, 254,
+    stepper_btns_col(r, 68, STACK_CTRL_Y, 34, &font_24, rs[i].am, rs[i].ap, 150,
                      C_CYAN_HEX, &mn, &pl);
     lv_obj_set_ext_click_area(mn, 8);
     lv_obj_set_ext_click_area(pl, 8);
-    *rs[i].val = step_val(r, 50, STACK_CTRL_Y + (34 - lv_font_get_line_height(&font_24)) / 2,
-                          220, &font_24, rs[i].init);
+    *rs[i].val = step_val(r, 102, STACK_CTRL_Y + (34 - lv_font_get_line_height(&font_24)) / 2,
+                          116, &font_24, rs[i].init);
   }
   make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
 }
@@ -2167,9 +2185,9 @@ static void build_brightness(void) {
    * stepper values; the Settings list keeps the "%" form. */
   lv_obj_t *brow = make_line_row(list, 84);
   stack_name(brow, "Level");
-  stepper_btns(brow, 16, STACK_CTRL_Y, 40, &font_24, A_BR_M, A_BR_P, 248);
-  lbl_bright_val = step_val(brow, 56, STACK_CTRL_Y + (40 - lv_font_get_line_height(&font_24)) / 2,
-                            208, &font_24, "85");
+  stepper_btns(brow, 65, STACK_CTRL_Y, 40, &font_24, A_BR_M, A_BR_P, 150);
+  lbl_bright_val = step_val(brow, 105, STACK_CTRL_Y + (40 - lv_font_get_line_height(&font_24)) / 2,
+                            110, &font_24, "85");
   lv_obj_t *lrow = lv_obj_create(list);
   lv_obj_set_width(lrow, lv_pct(100)); lv_obj_set_height(lrow, 34); lv_obj_set_flex_grow(lrow, 0);
   style_plain_obj(lrow);
@@ -2182,9 +2200,9 @@ static void build_brightness(void) {
    * scroll, for a status readout. */
   lv_obj_set_width(lbl_lux_val, 260);
   lv_label_set_long_mode(lbl_lux_val, LV_LABEL_LONG_MODE_CLIP);
-  lv_obj_t *trow = make_line_row(list, STACK_TOG_H);
-  stack_name(trow, "Auto from light sensor");
-  make_toggle(trow, 16, STACK_CTRL_Y, &tog_bauto, TG_BAUTO, "On");
+  lv_obj_t *trow = make_line_row(list, 54);
+  name_cap(Llm(trow, 16, &font_body, C_TEXT, "Auto from light sensor"), 216);
+  make_toggle(trow, 240, 5, &tog_bauto, TG_BAUTO, "On");
   Lfootnote(list,
       "A manual level set here turns auto off. Auto uses the TSL2591 light sensor when it is connected.");
   make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
@@ -2203,9 +2221,9 @@ static void build_volume(void) {
    * S.vol_pct — the owner's one-off exception, 2026-12-09.) */
   lv_obj_t *vrow = make_line_row(list, 84);
   stack_name(vrow, "Level");
-  stepper_btns(vrow, 16, STACK_CTRL_Y, 40, &font_24, A_VO_M, A_VO_P, 248);
-  lbl_vol_val = step_val(vrow, 56, STACK_CTRL_Y + (40 - lv_font_get_line_height(&font_24)) / 2,
-                         208, &font_24, "70");
+  stepper_btns(vrow, 65, STACK_CTRL_Y, 40, &font_24, A_VO_M, A_VO_P, 150);
+  lbl_vol_val = step_val(vrow, 105, STACK_CTRL_Y + (40 - lv_font_get_line_height(&font_24)) / 2,
+                         110, &font_24, "70");
   Lfootnote(list,
       "Speaker and amplifier are not connected yet — this is the volume of the future doorbell. The value is saved.");
   make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
@@ -2260,13 +2278,13 @@ static void build_settings(void) {
   row_chev(rb);
   lv_obj_add_event_cb(rb, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_BRIGHTNESS);
 
-  lv_obj_t *tn = make_line_row(list, STACK_TOG_H);
-  stack_name(tn, "Night mode");
-  make_toggle(tn, 16, STACK_CTRL_Y, &tog_night, TG_NIGHT, "On");
+  lv_obj_t *tn = make_line_row(list, 54);
+  name_cap(Llm(tn, 16, &font_body, C_TEXT, "Night mode"), 216);
+  make_toggle(tn, 240, 5, &tog_night, TG_NIGHT, "On");
 
-  lv_obj_t *ts = make_line_row(list, STACK_TOG_H);
-  stack_name(ts, "Touch sounds");
-  make_toggle(ts, 16, STACK_CTRL_Y, &tog_snd, TG_SND, "Off");
+  lv_obj_t *ts = make_line_row(list, 54);
+  name_cap(Llm(ts, 16, &font_body, C_TEXT, "Touch sounds"), 216);
+  make_toggle(ts, 240, 5, &tog_snd, TG_SND, "Off");
 
   lv_obj_t *rv = make_row(list, STACK_INFO_H);
   stack_name(rv, "Doorbell volume");
@@ -2274,9 +2292,9 @@ static void build_settings(void) {
   row_chev(rv);
   lv_obj_add_event_cb(rv, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_VOLUME);
 
-  lv_obj_t *tp2 = make_line_row(list, STACK_TOG_H);
-  stack_name(tp2, "PIN lock");
-  make_toggle(tp2, 16, STACK_CTRL_Y, &tog_pin, TG_PIN, "Off");
+  lv_obj_t *tp2 = make_line_row(list, 54);
+  name_cap(Llm(tp2, 16, &font_body, C_TEXT, "PIN lock"), 216);
+  make_toggle(tp2, 240, 5, &tog_pin, TG_PIN, "Off");
 
   lv_obj_t *rp = make_row(list, 54);
   Llm(rp, 16, &font_body, C_TEXT, "Change PIN");
@@ -2676,6 +2694,35 @@ static void num_show(NumAnim *n, int target, bool snap) {
   lv_anim_start(&a);
 }
 
+/* ================= the DISPLAYED profile (owner rules,
+ * 2026-12-09) =================
+ * What the panel calls the active comfort profile is DERIVED,
+ * never read from the stored selection: S.active_profile now
+ * only records the last explicit pick (it persists, and
+ * apply_profile() still writes it), but every display — the
+ * main-screen profile name, the Comfort cards' marks, the
+ * System screen's Comfort Setting pill and picker — computes
+ * its value here, so the stored flag and the shown one can
+ * never disagree. Derivation, in order:
+ *   (vacation on -> "Vacation"; the call sites keep that
+ *    short-circuit, as before — it is not part of this value)
+ *   mode is not Auto (Heat / Cool / Off)        -> Manual
+ *   Auto, and the live pair equals a stored profile pair,
+ *     first match in Home, Away, Sleep, Day, Evening, Night
+ *     order                                     -> that profile
+ *   Auto, no pair matches                       -> Manual
+ * Returns an index into prof_names[7] (3 = Manual). */
+static int derived_profile(void) {
+  if (S.ui_mode != 3) return 3;
+  if (S.heat_sp == S.home_h && S.cool_sp == S.home_c) return 0;
+  if (S.heat_sp == S.away_h && S.cool_sp == S.away_c) return 1;
+  if (S.heat_sp == S.sleep_h && S.cool_sp == S.sleep_c) return 2;
+  if (S.heat_sp == S.day_h && S.cool_sp == S.day_c) return 4;
+  if (S.heat_sp == S.eve_h && S.cool_sp == S.eve_c) return 5;
+  if (S.heat_sp == S.night_h && S.cool_sp == S.night_c) return 6;
+  return 3;
+}
+
 /* ================= refresh_ui (port of the YAML script) =================
  * Same structure as the ESPHome script: a signature gate skips the
  * run when the active page and every input are unchanged (label
@@ -2693,6 +2740,9 @@ void refresh_ui(bool force) {
   int m = S.ui_mode;
   int eh = eff_heat();
   int ec = eff_cool();
+  /* the profile every display below names/marks (derived,
+   * never the stored selection — see derived_profile()) */
+  int dprof = derived_profile();
   /* Running state from demand (F3): the same formula and
    * thresholds counters_tick() in main.cpp accrues the bench
    * statistics on — Heat/Auto demand heat below eh - 0.3 F,
@@ -2814,7 +2864,7 @@ void refresh_ui(bool force) {
     if (hum_ok) snprintf(buf, sizeof(buf), "%.0f%%", hum);
     else snprintf(buf, sizeof(buf), "--%%");
     set_text_if(lbl_hum, buf);
-    set_text_if(lbl_main_prof, S.vac_on ? "Vacation" : prof_names[S.active_profile]);
+    set_text_if(lbl_main_prof, S.vac_on ? "Vacation" : prof_names[dprof]);
     { /* B4: the main digits and the standby digits are the same
        * string — one persistent buffer, set_text_static, no
        * realloc on the 1 Hz path. Both labels are written ONLY
@@ -2910,12 +2960,12 @@ void refresh_ui(bool force) {
   if (act == g_scr[SCR_SYSTEM]) {
     /* ---------- SYSTEM (ecobee frame) ---------- */
     set_text_if(sys_mode_val, mode_en[m]);
-    set_text_if(sys_com_val, S.vac_on ? "Vacation" : prof_names[S.active_profile]);
+    set_text_if(sys_com_val, S.vac_on ? "Vacation" : prof_names[dprof]);
     {
       static const int mvals[4] = {1, 2, 3, 0}; /* rows: Heat Cool Auto Off */
       picker_mark(&pk_sys_mode, mvals, m);
       static const int cvals[4] = {0, 1, 2, 3}; /* Home Away Sleep Manual */
-      picker_mark(&pk_sys_com, cvals, S.vac_on ? -1 : S.active_profile);
+      picker_mark(&pk_sys_com, cvals, S.vac_on ? -1 : dprof);
     }
     uint32_t sc = C_CYAN_HEX;
     if (!sht_ok) { snprintf(buf, sizeof(buf), "Wall sensor not responding"); sc = C_RED_HEX; }
@@ -2976,7 +3026,7 @@ void refresh_ui(bool force) {
     {
       snprintf(buf, sizeof(buf), "HVAC Mode: %s", mode_en[m]);
       set_text_if(menu_val_system, buf);
-      snprintf(buf, sizeof(buf), "Active: %s", S.vac_on ? "Vacation" : prof_names[S.active_profile]);
+      snprintf(buf, sizeof(buf), "Active: %s", S.vac_on ? "Vacation" : prof_names[dprof]);
       set_text_if(menu_val_comfort, buf);
     }
     snprintf(buf, sizeof(buf), "%d° / %d°", S.home_h, S.home_c);
@@ -2985,10 +3035,10 @@ void refresh_ui(bool force) {
     set_text_if(com_t_away, buf);
     snprintf(buf, sizeof(buf), "%d° / %d°", S.sleep_h, S.sleep_c);
     set_text_if(com_t_sleep, buf);
-    snprintf(buf, sizeof(buf), "Now: %s", S.vac_on ? "Vacation" : prof_names[S.active_profile]);
+    snprintf(buf, sizeof(buf), "Now: %s", S.vac_on ? "Vacation" : prof_names[dprof]);
     set_text_if(com_active, buf);
     for (int i = 0; i < 3; i++) {
-      bool on = (!S.vac_on && S.active_profile == i);
+      bool on = (!S.vac_on && dprof == i);
       set_border_color_if(com_cards[i], lv_color_hex(on ? C_CYAN_HEX : CARD_BD), LV_PART_MAIN);
       set_border_width_if(com_cards[i], on ? 2 : 1, LV_PART_MAIN);
       set_hidden_if(com_chks[i], !on);

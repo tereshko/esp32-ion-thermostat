@@ -182,5 +182,9 @@ int main(int argc, char **argv) {
    * owner approved as a one-off exception lives only here, so
    * the frame set needs the screen to inspect it. */
   if (!render_screen(SCR_VOICE, out_dir + "/voice.png")) return 21;
+  /* Profile editor check (2026-12-09): the Heat/Cool pair
+   * block's vertical centering is measured on this frame, so
+   * the frame set needs the screen. */
+  if (!render_screen(SCR_PROFEDIT, out_dir + "/profedit.png")) return 22;
   return 0;
 }
