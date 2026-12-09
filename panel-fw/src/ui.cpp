@@ -433,77 +433,79 @@ static lv_obj_t *Lfootnote(lv_obj_t *list, const char *txt) {
   return l;
 }
 
-/* ---- name/value row fit (owner defect 2026-12-04: on About,
- * "Ion thermostat" ran INTO its value "SYST0101CW · v4.79" —
- * labels were sized to their initial text and the right-aligned
- * value, re-measured on refresh, slid left over the name).
- * Rule for every name+value row:
- * - STRICTLY ONE LINE. Both labels get a fixed height of exactly
- *   one line of their font. The height is the load-bearing part:
- *   with a content-sized height LVGL wraps the text to the
- *   label's width and grows the box instead of truncating, and
- *   a two-line label middle-aligned in a 50 px row paints over
- *   both dividers (host-render pass 2026-12-07: About at the
- *   Build 2 role fonts — "Panel / firmware", "Furnac / e", the
- *   values wrapping the same way).
- * - Text that does not fit its zone SCROLLS, it is never cut
- *   (owner rule 2026-12-08: «текст должен или влезть, или как
- *   дорожка ездить» — the About photo showed "Panel firm...",
- *   "SYST0101..." ellipses). The long mode is SCROLL_CIRCULAR:
- *   a label whose text fits renders static and unchanged; only
- *   an overflowing label runs the circular ticker. LVGL forces
- *   LEFT alignment while a label actually overflows, so a
- *   right-aligned value that scrolls shows its start first and
- *   keeps its right alignment whenever it fits again. Scroll
- *   speed is set through the label's anim-duration style as an
- *   LVGL speed value: 50 px/s (LVGL's own default is 40 px/s,
- *   LV_LABEL_DEF_SCROLL_SPEED in lv_label.c). A text re-set
- *   mid-scroll (the refresh paths rewrite these values in
- *   place) keeps the running animation's position — LVGL
- *   carries act_time across lv_label_refr_text — so periodic
- *   refreshes do not restart the ticker.
- * - Zones: the name takes the width its text needs, up to ~45%
- *   of the row; it may stretch past 45% only when the value's
- *   worst string still fits in what remains. The value takes
- *   the rest of the row, right-aligned, and scrolls inside it
- *   when it overflows. ---- */
+/* ---- name/value row fit (owner, 2026-12-09: the stacked
+ * restack supersedes the 2026-12-04/08 one-line regime).
+ * History: name and value used to share ONE line in fitted
+ * zones (the name capped near 45% of the row, the value
+ * right-aligned in the rest), and a value that overflowed its
+ * zone ran a circular ticker (owner rule 2026-12-08). The
+ * ticker is GONE (owner, 2026-12-09): a scrolling label
+ * re-renders forever, and the external review of 2026-12-08
+ * traced the bench's visible display glitches to exactly
+ * that constant redraw traffic on a marginal SPI wire.
+ * The rule now, ecobee's own pattern:
+ * - List rows are TWO-LINE STACKED (helpers below): the name
+ *   on its own line (F_BODY, x=16, y=7), the value or the
+ *   control under it at FULL row width (x=16, w=288). With
+ *   the whole width per line, every current string fits on
+ *   one line; a longer future value WRAPS to a second line
+ *   (LV_LABEL_LONG_MODE_WRAP) instead of scrolling.
+ * - Labels that stay single-line by design (menu names and
+ *   sub-lines, the System pill values) are CLIPPED, never
+ *   scrolled — one_line() below. Their strings are short and
+ *   bounded; the fixed one-line height stays load-bearing
+ *   (a content-sized height would let LVGL wrap the text and
+ *   grow the box over the row's dividers).
+ * - The ONE sanctioned clip of a live value: the Wi-Fi
+ *   screen's network name (owner, 2026-12-09) — an SSID can
+ *   be 32 chars and has no second line to wrap into there.
+ * Row geometry (measured on the approved variant-A renders,
+ * 2026-12-09): info row 63 px (name y=7, value y=33);
+ * stepper row: label y=7, the − / + buttons (40 px, or 34 px
+ * on Reminders) at y=35, x=16 and x=320−16−size, the value
+ * centered in the free span between them; toggle row 88 px
+ * (label y=7, the 64x44 pill at (16,35)). ---- */
 static void one_line(lv_obj_t *l, const lv_font_t *f) {
-  lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_SCROLL_CIRCULAR);
-  lv_obj_set_style_anim_duration(l, lv_anim_speed_clamped(50, 300, 10000),
-                                 LV_PART_MAIN);
+  lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_CLIP);
   if (f) lv_obj_set_height(l, lv_font_get_line_height(f));
 }
-/* Row names deliberately get NO letter spacing (readability
- * pass 2026-12-08, research lever 5, bench rule from the
- * task): +1 px was tried here and the host-render frames
- * showed it pushing two previously-fitting names over their
- * fit cap ("Outdoor unit", "Doorbell volume" — both started
- * scrolling), because the fitted zones have no slack to
- * give. The +1 px spacing therefore applies only where text
- * wraps instead of scrolling: captions, footnotes and
- * wrapped notes in Lwrap. */
+/* Single-line names deliberately get NO letter spacing
+ * (readability pass 2026-12-08, research lever 5, bench rule
+ * from the task): +1 px was tried here and the host-render
+ * frames showed it pushing two previously-fitting names over
+ * their cap ("Outdoor unit", "Doorbell volume"), because the
+ * capped zones have no slack to give. The +1 px spacing
+ * therefore applies only where text wraps: captions,
+ * footnotes and wrapped notes in Lwrap. */
 static void name_cap(lv_obj_t *name, int w) {
   lv_obj_set_width(name, w);
   one_line(name, lv_obj_get_style_text_font(name, LV_PART_MAIN));
 }
-static void row_pair_fit(lv_obj_t *name, lv_obj_t *val, int row_w, int name_x,
-                         int right_inset, const lv_font_t *vf, const char *worst) {
-  lv_point_t sz;
-  lv_text_get_size(&sz, worst, vf, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-  int worst_vw = (int)sz.x + 4;
-  const lv_font_t *nf = lv_obj_get_style_text_font(name, LV_PART_MAIN);
-  lv_text_get_size(&sz, lv_label_get_text(name), nf, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-  int nw = (int)sz.x + 2;
-  int cap = row_w * 45 / 100;
-  int stretch = row_w - name_x - 8 - right_inset - worst_vw;
-  int lim = cap > stretch ? cap : stretch;
-  if (nw > lim) nw = lim;
-  int vw = row_w - name_x - 8 - right_inset - nw;
-  if (vw < 60) { vw = 60; nw = row_w - name_x - 8 - right_inset - vw; }
-  lv_obj_set_width(val, vw);
-  lv_obj_set_style_text_align(val, LV_TEXT_ALIGN_RIGHT, 0);
-  one_line(val, vf);
-  name_cap(name, nw);
+
+/* ---- stacked row building blocks (see the fit rule above).
+ * The row GEOMETRY is fixed here as constants and each screen
+ * builder composes the row primitives (make_row /
+ * make_line_row / make_toggle / stepper_btns / step_val)
+ * with them inline. The constants, from the approved
+ * renders: name line at y=7, control line at y=35, value
+ * line of an info row at y=33, text inset x=16, full text
+ * width 288. */
+#define STACK_NAME_Y 7
+#define STACK_CTRL_Y 35
+#define STACK_VAL_Y 33
+#define STACK_INFO_H 63
+#define STACK_TOG_H 88
+static lv_obj_t *stack_name(lv_obj_t *row, const char *name) {
+  lv_obj_t *l = L(row, 16, STACK_NAME_Y, F_BODY, C_TEXT, name);
+  lv_obj_set_width(l, 288);
+  one_line(l, F_BODY);
+  return l;
+}
+static lv_obj_t *stack_value(lv_obj_t *row, const char *init) {
+  lv_obj_t *l = L(row, 16, STACK_VAL_Y, F_VALUE, C_MUT, init);
+  lv_obj_set_width(l, 288);
+  lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_WRAP);
+  return l;
 }
 
 static void style_screen(lv_obj_t *scr, uint32_t bg) {
@@ -1240,8 +1242,10 @@ static void step_cb(lv_event_t *e) {
     case A_AH_M: if (S.alert_hum > 40) S.alert_hum -= 5; break;
     case A_AH_P: if (S.alert_hum < 80) S.alert_hum += 5; break;
     /* brightness / volume steppers (the sliders are gone, owner
-     * 2026-12-07: no sliders anywhere). Step 5, the ranges the
-     * sliders had (brightness 15..100, volume 0..100). The step
+     * 2026-12-07: no sliders anywhere — the Voice screen's
+     * volume slider is the single later exception, 2026-12-09,
+     * and it writes this same S.vol_pct). Step 5, the ranges
+     * the sliders had (brightness 15..100, volume 0..100). The step
      * is computed in integer percent, the representation the
      * slider wrote, so repeated steps cannot drift the float.
      * A brightness tap that changes the level sets bright_auto
@@ -1293,10 +1297,10 @@ static void stepper_btns(lv_obj_t *p, int bx, int by, int bs, const lv_font_t *f
  * 2026-12-04: on Reminders the humidity value showed "60" with
  * the "%" wrapped onto a second line below — the label was
  * 42 px wide and LVGL's default long mode is WRAP). Callers pass
- * the full free zone between the − and + buttons (48 px on both
- * stepper-row layouts), sized by the widest value any stepper
- * can show ("120", "80%"), and the long mode is CLIP: a value
- * can neither wrap nor paint outside its zone. */
+ * the full free zone between the − and + buttons (the stacked
+ * stepper rows: 208 px with 40 px buttons, 220 px with 34 px
+ * buttons, centered on the screen axis), and the long mode is
+ * CLIP: a value can neither wrap nor paint outside its zone. */
 static lv_obj_t *step_val(lv_obj_t *p, int x, int y, int w, const lv_font_t *f, const char *init) {
   lv_obj_t *l = LctrW(p, x, y, w, f, C_TEXT, init);
   lv_label_set_long_mode(l, LV_LABEL_LONG_CLIP);
@@ -1304,7 +1308,7 @@ static lv_obj_t *step_val(lv_obj_t *p, int x, int y, int w, const lv_font_t *f, 
 }
 
 /* ================= dynamic widget handles (refresh targets) ================= */
-static lv_obj_t *lbl_mode_pill, *lbl_hum, *lbl_big;
+static lv_obj_t *lbl_mode_pill, *lbl_hum, *lbl_big, *lbl_main_prof;
 static lv_obj_t *mode_pill_btn, *mode_pill_half_l, *mode_pill_half_r;
 static Picker pk_main_mode, pk_sys_mode, pk_sys_com, pk_fan_circ;
 static lv_obj_t *sp_pill, *sp_icon, *sp_val;
@@ -1315,7 +1319,8 @@ static lv_obj_t *adj_single, *adj_dual, *adj_val, *adj_h_val, *adj_c_val, *adj_n
 static lv_obj_t *adj_m_btn, *adj_p_btn;
 static lv_obj_t *sch_night, *sch_day, *sch_eve, *sch_d[7];
 static lv_obj_t *pe_title, *pe_h_val, *pe_c_val;
-static lv_obj_t *com_t_home, *com_t_away, *com_t_sleep, *com_active, *com_cards[3];
+static lv_obj_t *com_t_home, *com_t_away, *com_t_sleep, *com_active, *com_cards[3], *com_chks[3];
+static lv_obj_t *voice_vol_slider;
 static lv_obj_t *sen_v_wall, *sen_v_avg, *sen_chks[4];
 static lv_obj_t *lbl_vac_days, *lbl_vac_h, *lbl_vac_c;
 static lv_obj_t *lbl_filter_val, *bar_filter, *lbl_wd_noheat, *lbl_wd_long, *lbl_alert_low, *lbl_alert_hum;
@@ -1529,6 +1534,13 @@ static void build_main(void) {
   lv_obj_align(sp_val, LV_ALIGN_CENTER, 12, 0);
   lv_obj_add_event_cb(sp_pill, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_ADJUST);
 
+  /* active comfort profile name, centered under the setpoint
+   * pill (owner, 2026-12-09: after picking Home in Comfort it
+   * was not visible anywhere on the main screen WHICH profile
+   * is active — the ecobee main screen names it). refresh_ui
+   * keeps the word current ("Vacation" while vac_on). */
+  lbl_main_prof = LctrW(scr, 0, 404, 320, F_VALUE, C_MUT, "Home");
+
   /* mode choice = centered modal card (ecobee-mode-picker.jpg),
    * built last so it opens above everything on this screen */
   static const char *dd_names[4] = {"Heat", "Cool", "Auto", "Off"};
@@ -1586,8 +1598,13 @@ static void build_adjust(void) {
    * digits are font_set at half the size and never reach the
    * rings. The other screens' stepper rows keep their own
    * geometry too. */
+  /* Vertical centering (owner, 2026-12-09): the value+steppers
+   * group sat high — host-frame ink measurement put the single
+   * digits' ink center at y=179 against the screen middle 240.
+   * The whole block moves down 61 px so the digits' ink center
+   * lands on y=240; the note in refresh follows it (383). */
   adj_single = lv_obj_create(scr);
-  lv_obj_set_size(adj_single, 320, 210); lv_obj_set_pos(adj_single, 0, 90);
+  lv_obj_set_size(adj_single, 320, 210); lv_obj_set_pos(adj_single, 0, 151);
   style_plain_obj(adj_single);
   stepper_btns_col(adj_single, 18, 57, 64, &font_32, A_ADJ_M, A_ADJ_P, 220, C_HEAT_HEX,
                    &adj_m_btn, &adj_p_btn);
@@ -1607,8 +1624,11 @@ static void build_adjust(void) {
    * The block is 254 tall so the dropped Cool row (bottom
    * 236) stays inside it, and refresh moves adj_note down
    * with the dual view (see the ADJUST refresh section). */
+  /* Same centering for the dual block: the two digits' combined
+   * ink center measured y=223.5, so the block moves down 17 px
+   * (note in refresh follows it, 365). */
   adj_dual = lv_obj_create(scr);
-  lv_obj_set_size(adj_dual, 320, 254); lv_obj_set_pos(adj_dual, 0, 80);
+  lv_obj_set_size(adj_dual, 320, 254); lv_obj_set_pos(adj_dual, 0, 97);
   style_plain_obj(adj_dual);
   lv_obj_set_hidden(adj_dual, true);
   /* Build 2: font_msr glyphs; positions keep the old ink
@@ -1626,7 +1646,7 @@ static void build_adjust(void) {
                     F_SET, C_TEXT, "76");
   na_c.label = adj_c_val;
 
-  adj_note = LctrW(scr, 0, 322, 320, &font_m20, C_MUT, "Hold until I change it manually");
+  adj_note = LctrW(scr, 0, 383, 320, &font_m20, C_MUT, "Hold until I change it manually");
 
   /* no Done button (owner, 2026-12-07: redundant next to the
    * header X): it only ever navigated to the main screen, which
@@ -1871,17 +1891,21 @@ static void build_schedule(void) {
   for (int i = 0; i < 7; i++)
     sch_d[i] = LctrW(scr, 8 + i * 44, 80, 44, &font_20, C_MUT, dn[i]);
   struct Band { lv_obj_t **lbl; int y; uint32_t col; const char *init; int edit; };
+  /* Band pitch compressed 80 -> 74 and blocks 30 -> 28
+   * (2026-12-09): the profiles toggle below became a stacked
+   * row (88 px instead of 54), and the 34 px come out of the
+   * bands — the same trade the approved prototype made. */
   Band bands[3] = {
-    {&sch_night, 116, 0x14406E, "Night · 0:00–10:00", 2},
-    {&sch_day, 196, C_CYAN_HEX, "Day · 10:00–17:30", 0},
-    {&sch_eve, 276, 0xC77414, "Evening · 17:30–24:00", 1},
+    {&sch_night, 104, 0x14406E, "Night · 0:00–10:00", 2},
+    {&sch_day, 178, C_CYAN_HEX, "Day · 10:00–17:30", 0},
+    {&sch_eve, 252, 0xC77414, "Evening · 17:30–24:00", 1},
   };
   for (int b = 0; b < 3; b++) {
     *bands[b].lbl = L(scr, 10, bands[b].y, &font_20, C_MUT, bands[b].init);
     for (int i = 0; i < 7; i++) {
       lv_obj_t *blk = lv_obj_create(scr);
-      lv_obj_set_size(blk, 40, 30);
-      lv_obj_set_pos(blk, 10 + i * 44, bands[b].y + 26);
+      lv_obj_set_size(blk, 40, 28);
+      lv_obj_set_pos(blk, 10 + i * 44, bands[b].y + 24);
       lv_obj_set_style_bg_color(blk, lv_color_hex(bands[b].col), 0);
       lv_obj_set_style_bg_opa(blk, LV_OPA_COVER, 0);
       lv_obj_set_style_border_width(blk, 0, 0);
@@ -1891,20 +1915,21 @@ static void build_schedule(void) {
     }
     /* the whole band (label + day blocks) is the tap target
      * into the period's editor */
-    lv_obj_t *tap = ghost_btn(scr, 0, bands[b].y - 4, 320, 64);
+    lv_obj_t *tap = ghost_btn(scr, 0, bands[b].y - 4, 320, 58);
     lv_obj_add_event_cb(tap, prof_row_cb, LV_EVENT_CLICKED, (void *)(intptr_t)bands[b].edit);
   }
-  LctrW(scr, 0, 342, 320, &font_18, C_DIM, "Tap a period to edit its setpoints");
+  LctrW(scr, 0, 318, 320, &font_18, C_DIM, "Tap a period to edit its setpoints");
 
   /* the profiles master switch, inherited from the removed
-   * Time profiles list */
+   * Time profiles list — a stacked toggle row since
+   * 2026-12-09, like every toggle row */
   lv_obj_t *trow = lv_obj_create(scr);
-  lv_obj_set_size(trow, 320, 54); lv_obj_set_pos(trow, 0, 372);
+  lv_obj_set_size(trow, 320, STACK_TOG_H); lv_obj_set_pos(trow, 0, 334);
   style_rowbtn(trow, DIVIDER);
   lv_obj_set_scrollable(trow, false);
-  name_cap(Llm(trow, 16, &font_body, C_TEXT, "Time profiles on"), 216);
-  make_toggle(trow, 240, 5, &tog_profiles, TG_PROFILES, "Off");
-  lv_obj_t *note = Lwrap(scr, 16, 434, 288,
+  stack_name(trow, "Time profiles on");
+  make_toggle(trow, 16, STACK_CTRL_Y, &tog_profiles, TG_PROFILES, "Off");
+  lv_obj_t *note = Lwrap(scr, 16, 430, 288,
       "At a period boundary the period pair becomes the live pair.");
   lv_obj_set_style_text_align(note, LV_TEXT_ALIGN_CENTER, 0);
 }
@@ -1963,11 +1988,25 @@ static void build_comfort(void) {
     lv_obj_set_style_pad_all(card, 0, 0);
     lv_obj_set_scrollable(card, false);
     lv_obj_set_clickable(card, true);
-    lv_obj_t *cnm = L(card, 14, 12, &font_body, C_TEXT, cs[i].name);
-    *cs[i].val = Lrm(card, -14, &font_value, C_MUT, cs[i].init);
-    lv_obj_align(*cs[i].val, LV_ALIGN_TOP_RIGHT, -14, 12);
-    row_pair_fit(cnm, *cs[i].val, 288, 14, 14, F_VALUE, "99° / 99°");
-    L(card, 14, 46, &font_18, C_MUT, "heat / cool");
+    /* stacked card (owner, 2026-12-09, the approved renders):
+     * name on its own line with the "heat / cool" caption at
+     * its right end, the pair value under the name at full
+     * width. The ACTIVE card is marked three ways: the accent
+     * border refresh paints, the "Now:" line under the cards,
+     * and a check at the value line's right end — the MSR set
+     * has no check glyph, so the check is the montserrat OK
+     * the Sensors screen already uses for its selection. */
+    lv_obj_t *cnm = L(card, 14, 10, F_BODY, C_TEXT, cs[i].name);
+    lv_obj_set_width(cnm, 190);
+    one_line(cnm, F_BODY);
+    lv_obj_t *cap = L(card, 0, 0, &font_18, C_MUT, "heat / cool");
+    lv_obj_align(cap, LV_ALIGN_TOP_RIGHT, -14, 14);
+    *cs[i].val = L(card, 14, 38, F_VALUE, C_MUT, cs[i].init);
+    lv_obj_set_width(*cs[i].val, 260);
+    lv_label_set_long_mode(*cs[i].val, LV_LABEL_LONG_MODE_WRAP);
+    com_chks[i] = L(card, 0, 0, &lv_font_montserrat_20, C_CYAN, LV_SYMBOL_OK);
+    lv_obj_align(com_chks[i], LV_ALIGN_TOP_RIGHT, -14, 40);
+    lv_obj_set_hidden(com_chks[i], true);
     com_cards[i] = card;
     row_guard_attach(card);   /* travel guard, same as the list rows */
     lv_obj_add_event_cb(card, comfort_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
@@ -1996,10 +2035,9 @@ static void build_sensors(void) {
     {"Average of all", &sen_v_avg, "--"},
   };
   for (int i = 0; i < 4; i++) {
-    lv_obj_t *r = make_row(list, 56);
-    lv_obj_t *nm = Llm(r, 16, &font_body, C_TEXT, rs[i].name);
-    lv_obj_t *v = Lrm(r, -44, &font_value, C_MUT, rs[i].init);
-    row_pair_fit(nm, v, 320, 16, 44, F_VALUE, "no signal");
+    lv_obj_t *r = make_row(list, STACK_INFO_H);
+    stack_name(r, rs[i].name);
+    lv_obj_t *v = stack_value(r, rs[i].init);
     if (rs[i].val) *rs[i].val = v;
     sen_chks[i] = row_chk(r, -12, i != 3);
     lv_obj_add_event_cb(r, sensor_row_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
@@ -2017,9 +2055,9 @@ static void build_vacation(void) {
   make_menu_header(scr, "Vacation", true);
   lv_obj_t *list = make_list(scr);
 
-  lv_obj_t *trow = make_line_row(list, 54);
-  name_cap(Llm(trow, 16, &font_body, C_TEXT, "Vacation mode"), 216);
-  make_toggle(trow, 240, 5, &tog_vac, TG_VAC, "Off");
+  lv_obj_t *trow = make_line_row(list, STACK_TOG_H);
+  stack_name(trow, "Vacation mode");
+  make_toggle(trow, 16, STACK_CTRL_Y, &tog_vac, TG_VAC, "Off");
 
   struct V { const char *name; lv_obj_t **val; const char *init; int am, ap; };
   V vs[3] = {
@@ -2028,10 +2066,14 @@ static void build_vacation(void) {
     {"Keep at or below", &lbl_vac_c, "85°", A_VC_M, A_VC_P},
   };
   for (int i = 0; i < 3; i++) {
-    lv_obj_t *r = make_line_row(list, 54);
-    name_cap(Llm(r, 16, &font_body, C_TEXT, vs[i].name), 160);
-    stepper_btns(r, 184, 7, 40, &font_24, vs[i].am, vs[i].ap, 88);
-    *vs[i].val = step_val(r, 224, 13, 48, &font_24, vs[i].init);
+    /* stacked stepper row: label line, then − at the left
+     * edge, + at the right edge, the value centered in the
+     * free span between them (owner, 2026-12-09) */
+    lv_obj_t *r = make_line_row(list, 84);
+    stack_name(r, vs[i].name);
+    stepper_btns(r, 16, STACK_CTRL_Y, 40, &font_24, vs[i].am, vs[i].ap, 248);
+    *vs[i].val = step_val(r, 56, STACK_CTRL_Y + (40 - lv_font_get_line_height(&font_24)) / 2,
+                          208, &font_24, vs[i].init);
   }
   Lfootnote(list,
       "While vacation is on, the vacation pair rules the main screen. Turn it off with the same switch.");
@@ -2051,10 +2093,9 @@ static void build_reminders(void) {
   make_menu_header(scr, "Reminders", true);
   lv_obj_t *list = make_list(scr);
 
-  lv_obj_t *frow = make_line_row(list, 50);
-  lv_obj_t *fnm = Llm(frow, 16, &font_body, C_TEXT, "Furnace filter");
-  lbl_filter_val = Lrm(frow, -16, &font_value, C_MUT, "0 of 1000 h");
-  row_pair_fit(fnm, lbl_filter_val, 320, 16, 16, F_VALUE, "1000 of 1000 h");
+  lv_obj_t *frow = make_line_row(list, STACK_INFO_H);
+  stack_name(frow, "Furnace filter");
+  lbl_filter_val = stack_value(frow, "0 of 1000 h");
 
   lv_obj_t *brow = lv_obj_create(list);
   lv_obj_set_width(brow, lv_pct(100)); lv_obj_set_height(brow, 28); lv_obj_set_flex_grow(brow, 0);
@@ -2083,21 +2124,18 @@ static void build_reminders(void) {
     {"Alert: humidity above", &lbl_alert_hum, "60%", A_AH_M, A_AH_P},
   };
   for (int i = 0; i < 4; i++) {
-    lv_obj_t *r = make_line_row(list, 50);
-    name_cap(Llm(r, 16, &font_body, C_TEXT, rs[i].name), 168);
-    lv_obj_t *mn = mk_btn(r);
-    lv_obj_set_size(mn, 34, 34); lv_obj_set_pos(mn, 192, 8);
+    /* stacked stepper row with the smaller 34 px buttons
+     * this screen always had (78 px row); the buttons keep
+     * their 8 px extended click area */
+    lv_obj_t *r = make_line_row(list, 78);
+    stack_name(r, rs[i].name);
+    lv_obj_t *mn = nullptr, *pl = nullptr;
+    stepper_btns_col(r, 16, STACK_CTRL_Y, 34, &font_24, rs[i].am, rs[i].ap, 254,
+                     C_CYAN_HEX, &mn, &pl);
     lv_obj_set_ext_click_area(mn, 8);
-    style_pill(mn, C_CYAN_HEX);
-    Lctr(mn, &font_24, C_TEXT, "−");
-    lv_obj_add_event_cb(mn, step_cb, LV_EVENT_CLICKED, (void *)(intptr_t)rs[i].am);
-    *rs[i].val = step_val(r, 226, 13, 48, &font_24, rs[i].init);
-    lv_obj_t *pl = mk_btn(r);
-    lv_obj_set_size(pl, 34, 34); lv_obj_set_pos(pl, 274, 8);
     lv_obj_set_ext_click_area(pl, 8);
-    style_pill(pl, C_CYAN_HEX);
-    Lctr(pl, &font_24, C_TEXT, "+");
-    lv_obj_add_event_cb(pl, step_cb, LV_EVENT_CLICKED, (void *)(intptr_t)rs[i].ap);
+    *rs[i].val = step_val(r, 50, STACK_CTRL_Y + (34 - lv_font_get_line_height(&font_24)) / 2,
+                          220, &font_24, rs[i].init);
   }
   make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
 }
@@ -2124,14 +2162,14 @@ static void build_brightness(void) {
   style_screen_grad(scr);
   make_menu_header(scr, "Brightness", true);
   lv_obj_t *list = make_list(scr);
-  /* stepper row, same layout as the Vacation rows (owner
-   * 2026-12-07: no sliders anywhere). The value is the bare
-   * percent number, like the other stepper values; the Settings
-   * list keeps the "%" form. */
-  lv_obj_t *brow = make_line_row(list, 54);
-  name_cap(Llm(brow, 16, &font_body, C_TEXT, "Level"), 160);
-  stepper_btns(brow, 184, 7, 40, &font_24, A_BR_M, A_BR_P, 88);
-  lbl_bright_val = step_val(brow, 224, 13, 48, &font_24, "85");
+  /* stacked stepper row, same layout as the Vacation rows.
+   * The value is the bare percent number, like the other
+   * stepper values; the Settings list keeps the "%" form. */
+  lv_obj_t *brow = make_line_row(list, 84);
+  stack_name(brow, "Level");
+  stepper_btns(brow, 16, STACK_CTRL_Y, 40, &font_24, A_BR_M, A_BR_P, 248);
+  lbl_bright_val = step_val(brow, 56, STACK_CTRL_Y + (40 - lv_font_get_line_height(&font_24)) / 2,
+                            208, &font_24, "85");
   lv_obj_t *lrow = lv_obj_create(list);
   lv_obj_set_width(lrow, lv_pct(100)); lv_obj_set_height(lrow, 34); lv_obj_set_flex_grow(lrow, 0);
   style_plain_obj(lrow);
@@ -2144,9 +2182,9 @@ static void build_brightness(void) {
    * scroll, for a status readout. */
   lv_obj_set_width(lbl_lux_val, 260);
   lv_label_set_long_mode(lbl_lux_val, LV_LABEL_LONG_MODE_CLIP);
-  lv_obj_t *trow = make_line_row(list, 54);
-  name_cap(Llm(trow, 16, &font_body, C_TEXT, "Auto from light sensor"), 216);
-  make_toggle(trow, 240, 5, &tog_bauto, TG_BAUTO, "On");
+  lv_obj_t *trow = make_line_row(list, STACK_TOG_H);
+  stack_name(trow, "Auto from light sensor");
+  make_toggle(trow, 16, STACK_CTRL_Y, &tog_bauto, TG_BAUTO, "On");
   Lfootnote(list,
       "A manual level set here turns auto off. Auto uses the TSL2591 light sensor when it is connected.");
   make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
@@ -2159,13 +2197,15 @@ static void build_volume(void) {
   style_screen_grad(scr);
   make_menu_header(scr, "Volume", true);
   lv_obj_t *list = make_list(scr);
-  /* stepper row, same layout as the Vacation rows (owner
-   * 2026-12-07: no sliders anywhere); bare percent number as
-   * the value, like the other stepper values. */
-  lv_obj_t *vrow = make_line_row(list, 54);
-  name_cap(Llm(vrow, 16, &font_body, C_TEXT, "Level"), 160);
-  stepper_btns(vrow, 184, 7, 40, &font_24, A_VO_M, A_VO_P, 88);
-  lbl_vol_val = step_val(vrow, 224, 13, 48, &font_24, "70");
+  /* stacked stepper row, same layout as the Vacation rows;
+   * bare percent number as the value, like the other stepper
+   * values. (The Voice screen's slider drives this same
+   * S.vol_pct — the owner's one-off exception, 2026-12-09.) */
+  lv_obj_t *vrow = make_line_row(list, 84);
+  stack_name(vrow, "Level");
+  stepper_btns(vrow, 16, STACK_CTRL_Y, 40, &font_24, A_VO_M, A_VO_P, 248);
+  lbl_vol_val = step_val(vrow, 56, STACK_CTRL_Y + (40 - lv_font_get_line_height(&font_24)) / 2,
+                         208, &font_24, "70");
   Lfootnote(list,
       "Speaker and amplifier are not connected yet — this is the volume of the future doorbell. The value is saved.");
   make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
@@ -2186,14 +2226,16 @@ static void build_wifi(void) {
     {"IP address", &lbl_wifi_ip, "—"},
     {"Home Assistant", nullptr, "no link (by design)"},
   };
-  static const char *worst[5] = {"Not used", "—", "—", "—", "no link (by design)"};
   for (int i = 0; i < 5; i++) {
-    lv_obj_t *r = make_line_row(list, 48);
-    lv_obj_t *nm = Llm(r, 16, &font_body, C_TEXT, rs[i].name);
-    lv_obj_t *v = Lrm(r, -16, &font_value, C_MUT, rs[i].init);
-    row_pair_fit(nm, v, 320, 16, 16, F_VALUE, worst[i]);
+    lv_obj_t *r = make_line_row(list, STACK_INFO_H);
+    stack_name(r, rs[i].name);
+    lv_obj_t *v = stack_value(r, rs[i].init);
     if (rs[i].val) *rs[i].val = v;
   }
+  /* the network name is the ONE clipped value in the UI
+   * (owner, 2026-12-09): an SSID can run 32 chars, and this
+   * is the sanctioned exception to the wrap rule */
+  lv_label_set_long_mode(lbl_wifi_ssid, LV_LABEL_LONG_MODE_CLIP);
   Lfootnote(list, "No radio in this build — flashing is by USB cable.");
   make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
 }
@@ -2212,46 +2254,42 @@ static void build_settings(void) {
    * list's Settings row (manual tree; flow audit 2026-12-04
    * moved Brightness / Volume / Wi-Fi / Statistics / Voice /
    * Doorbell / About out of the General list's Panel section). */
-  lv_obj_t *rb = make_row(list, 54);
-  lv_obj_t *rbn = Llm(rb, 16, &font_body, C_TEXT, "Brightness");
-  set_val_bright = Lrm(rb, -40, &font_value, C_MUT, "Auto");
-  row_pair_fit(rbn, set_val_bright, 320, 16, 40, F_VALUE, "100%");
+  lv_obj_t *rb = make_row(list, STACK_INFO_H);
+  stack_name(rb, "Brightness");
+  set_val_bright = stack_value(rb, "Auto");
   row_chev(rb);
   lv_obj_add_event_cb(rb, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_BRIGHTNESS);
 
-  lv_obj_t *tn = make_line_row(list, 54);
-  name_cap(Llm(tn, 16, &font_body, C_TEXT, "Night mode"), 216);
-  make_toggle(tn, 240, 5, &tog_night, TG_NIGHT, "On");
+  lv_obj_t *tn = make_line_row(list, STACK_TOG_H);
+  stack_name(tn, "Night mode");
+  make_toggle(tn, 16, STACK_CTRL_Y, &tog_night, TG_NIGHT, "On");
 
-  lv_obj_t *ts = make_line_row(list, 54);
-  name_cap(Llm(ts, 16, &font_body, C_TEXT, "Touch sounds"), 216);
-  make_toggle(ts, 240, 5, &tog_snd, TG_SND, "Off");
+  lv_obj_t *ts = make_line_row(list, STACK_TOG_H);
+  stack_name(ts, "Touch sounds");
+  make_toggle(ts, 16, STACK_CTRL_Y, &tog_snd, TG_SND, "Off");
 
-  lv_obj_t *rv = make_row(list, 54);
-  lv_obj_t *rvn = Llm(rv, 16, &font_body, C_TEXT, "Doorbell volume");
-  set_val_vol = Lrm(rv, -40, &font_value, C_MUT, "70%");
-  row_pair_fit(rvn, set_val_vol, 320, 16, 40, F_VALUE, "100%");
+  lv_obj_t *rv = make_row(list, STACK_INFO_H);
+  stack_name(rv, "Doorbell volume");
+  set_val_vol = stack_value(rv, "70%");
   row_chev(rv);
   lv_obj_add_event_cb(rv, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_VOLUME);
 
-  lv_obj_t *tp2 = make_line_row(list, 54);
-  name_cap(Llm(tp2, 16, &font_body, C_TEXT, "PIN lock"), 216);
-  make_toggle(tp2, 240, 5, &tog_pin, TG_PIN, "Off");
+  lv_obj_t *tp2 = make_line_row(list, STACK_TOG_H);
+  stack_name(tp2, "PIN lock");
+  make_toggle(tp2, 16, STACK_CTRL_Y, &tog_pin, TG_PIN, "Off");
 
   lv_obj_t *rp = make_row(list, 54);
   Llm(rp, 16, &font_body, C_TEXT, "Change PIN");
   row_chev(rp);
   lv_obj_add_event_cb(rp, pin_change_cb, LV_EVENT_CLICKED, nullptr);
 
-  lv_obj_t *un = make_line_row(list, 54);
-  lv_obj_t *unn = Llm(un, 16, &font_body, C_TEXT, "Units");
-  lv_obj_t *unv = Lrm(un, -16, &font_value, C_MUT, "°F");
-  row_pair_fit(unn, unv, 320, 16, 16, F_VALUE, "°F");
+  lv_obj_t *un = make_line_row(list, STACK_INFO_H);
+  stack_name(un, "Units");
+  stack_value(un, "°F");
 
-  lv_obj_t *rw = make_row(list, 54);
-  lv_obj_t *rwn = Llm(rw, 16, &font_body, C_TEXT, "Wi-Fi");
-  menu_val_wifi = Lrm(rw, -40, &font_value, C_MUT, "—");
-  row_pair_fit(rwn, menu_val_wifi, 320, 16, 40, F_VALUE, "—");
+  lv_obj_t *rw = make_row(list, STACK_INFO_H);
+  stack_name(rw, "Wi-Fi");
+  menu_val_wifi = stack_value(rw, "—");
   row_chev(rw);
   lv_obj_add_event_cb(rw, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_WIFI);
 
@@ -2284,19 +2322,13 @@ static void build_about(void) {
     {"Ion bus", nullptr, "not connected (bench)"},
     {"Data", nullptr, "are not sent anywhere"},
   };
-  static const char *worst[9] = {
-    "LovyanGFX · panel 1.0", "panel-fw 1.0", "SYST0101CW · v4.79",
-    "Heil G80 · bus 0x44", "Heil HVA9 · bus 0x53", "—", "99 d 23 h",
-    "not connected (bench)", "are not sent anywhere"
-  };
   for (int i = 0; i < 9; i++) {
     lv_obj_t *r = lv_obj_create(list);
-    lv_obj_set_width(r, lv_pct(100)); lv_obj_set_height(r, 50); lv_obj_set_flex_grow(r, 0);
+    lv_obj_set_width(r, lv_pct(100)); lv_obj_set_height(r, STACK_INFO_H); lv_obj_set_flex_grow(r, 0);
     style_rowbtn(r, DIVIDER);
     lv_obj_set_scrollable(r, false);
-    lv_obj_t *nm = Llm(r, 16, &font_body, C_TEXT, rs[i].name);
-    lv_obj_t *v = Lrm(r, -16, &font_value, C_MUT, rs[i].init);
-    row_pair_fit(nm, v, 320, 16, 16, F_VALUE, worst[i]);
+    stack_name(r, rs[i].name);
+    lv_obj_t *v = stack_value(r, rs[i].init);
     if (rs[i].val) *rs[i].val = v;
   }
   make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
@@ -2316,12 +2348,10 @@ static void build_stats(void) {
     {"Fan", &st_fan, "0 min"},
     {"Cycles", &st_cyc, "0"},
   };
-  static const char *worst[4] = {"99999 min", "99999 min", "99999 min", "99999"};
   for (int i = 0; i < 4; i++) {
-    lv_obj_t *r = make_line_row(list, 50);
-    lv_obj_t *nm = Llm(r, 16, &font_body, C_TEXT, rs[i].name);
-    *rs[i].val = Lrm(r, -16, &font_value, C_MUT, rs[i].init);
-    row_pair_fit(nm, *rs[i].val, 320, 16, 16, F_VALUE, worst[i]);
+    lv_obj_t *r = make_line_row(list, STACK_INFO_H);
+    stack_name(r, rs[i].name);
+    *rs[i].val = stack_value(r, rs[i].init);
   }
   Lfootnote(list,
       "Bench counters: a call is counted from room temperature against the setpoints. Full statistics — stages, CFM, run hours — arrive when the panel joins the bus.");
@@ -2488,6 +2518,11 @@ static void build_pin(void) {
 }
 
 /* ================= VOICE (stub, as the YAML) ================= */
+static void voice_vol_cb(lv_event_t *e) {
+  lv_obj_t *s = lv_event_get_target_obj(e);
+  S.vol_pct = (int)lv_slider_get_value(s);
+  refresh_ui(true);
+}
 static void build_voice(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_VOICE] = scr;
@@ -2509,6 +2544,42 @@ static void build_voice(void) {
           : "The SPH0645 microphone and speaker are not connected yet. The screen comes alive at the voice stage.");
   lv_obj_set_style_text_align(n, LV_TEXT_ALIGN_CENTER, 0);
   lv_label_set_long_mode(n, LV_LABEL_LONG_WRAP);
+
+  /* Volume Level slider — the owner's ONE-OFF exception
+   * (2026-12-09) to his no-sliders rule (2026-12-07): the
+   * ecobee voice screen carries a slider here and he wants
+   * the same on ours. It drives the SAME S.vol_pct as the
+   * Volume screen's steppers: a drag applies immediately and
+   * persists through the same gated save as every other edit,
+   * and refresh_ui keeps the two controls in sync both ways.
+   * ecobee styling: a thin track with a round knob. No speaker
+   * glyphs at the ends — neither the MSR subset nor font_icon
+   * carries a volume glyph, so the slider stays plain. */
+  LctrW(scr, 0, 336, 320, &font_b24, C_TEXT, "Volume Level");
+  lv_obj_t *sl = lv_slider_create(scr);
+  voice_vol_slider = sl;
+  lv_slider_set_range(sl, 0, 100);
+  lv_slider_set_value(sl, S.vol_pct, LV_ANIM_OFF);
+  lv_obj_set_size(sl, 232, 20);
+  lv_obj_set_pos(sl, 44, 368);
+  lv_obj_set_style_bg_color(sl, lv_color_hex(TOG_OFF), LV_PART_MAIN);
+  lv_obj_set_style_bg_opa(sl, LV_OPA_COVER, LV_PART_MAIN);
+  lv_obj_set_style_radius(sl, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+  lv_obj_set_style_border_width(sl, 0, LV_PART_MAIN);
+  lv_obj_set_style_shadow_width(sl, 0, LV_PART_MAIN);
+  lv_obj_set_style_pad_top(sl, 7, LV_PART_MAIN);
+  lv_obj_set_style_pad_bottom(sl, 7, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(sl, C_CYAN, LV_PART_INDICATOR);
+  lv_obj_set_style_bg_opa(sl, LV_OPA_COVER, LV_PART_INDICATOR);
+  lv_obj_set_style_radius(sl, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
+  lv_obj_set_style_bg_color(sl, lv_color_hex(SEL_LIGHT), LV_PART_KNOB);
+  lv_obj_set_style_bg_opa(sl, LV_OPA_COVER, LV_PART_KNOB);
+  lv_obj_set_style_radius(sl, LV_RADIUS_CIRCLE, LV_PART_KNOB);
+  lv_obj_set_style_border_width(sl, 0, LV_PART_KNOB);
+  lv_obj_set_style_shadow_width(sl, 0, LV_PART_KNOB);
+  lv_obj_set_style_pad_all(sl, 7, LV_PART_KNOB);
+  lv_obj_add_event_cb(sl, voice_vol_cb, LV_EVENT_VALUE_CHANGED, nullptr);
+
   make_bottom_bar(scr, 2);
 }
 
@@ -2743,6 +2814,7 @@ void refresh_ui(bool force) {
     if (hum_ok) snprintf(buf, sizeof(buf), "%.0f%%", hum);
     else snprintf(buf, sizeof(buf), "--%%");
     set_text_if(lbl_hum, buf);
+    set_text_if(lbl_main_prof, S.vac_on ? "Vacation" : prof_names[S.active_profile]);
     { /* B4: the main digits and the standby digits are the same
        * string — one persistent buffer, set_text_static, no
        * realloc on the 1 Hz path. Both labels are written ONLY
@@ -2829,10 +2901,10 @@ void refresh_ui(bool force) {
       set_border_color_if(adj_p_btn, acc, LV_PART_MAIN);
     }
     set_text_if(adj_note, S.vac_on ? "Vacation setpoint" : "Hold until I change it manually");
-    /* the note stays attached under the visible block: the
-     * dual block reaches 24 px lower than the single one
-     * (widened Heat/Cool gap), so the note follows it down */
-    { int ny = (m == 3) ? 348 : 322;
+    /* the note stays attached under the visible block, at the
+     * gap it had before the 2026-12-09 centering moved both
+     * blocks down (single 383, dual 365) */
+    { int ny = (m == 3) ? 365 : 383;
       if (lv_obj_get_y(adj_note) != ny) lv_obj_set_y(adj_note, ny); }
   }
   if (act == g_scr[SCR_SYSTEM]) {
@@ -2919,6 +2991,7 @@ void refresh_ui(bool force) {
       bool on = (!S.vac_on && S.active_profile == i);
       set_border_color_if(com_cards[i], lv_color_hex(on ? C_CYAN_HEX : CARD_BD), LV_PART_MAIN);
       set_border_width_if(com_cards[i], on ? 2 : 1, LV_PART_MAIN);
+      set_hidden_if(com_chks[i], !on);
     }
   }
   if (act == g_scr[SCR_SENSORS]) {
@@ -2969,6 +3042,12 @@ void refresh_ui(bool force) {
     set_text_if(set_val_vol, buf);
     snprintf(buf, sizeof(buf), "%d", S.vol_pct);
     set_text_if(lbl_vol_val, buf);
+  }
+  if (act == g_scr[SCR_VOICE]) {
+    /* ---------- VOICE (slider follows S.vol_pct, e.g. after
+     * the Volume screen's steppers moved it) ---------- */
+    if (voice_vol_slider && lv_slider_get_value(voice_vol_slider) != S.vol_pct)
+      lv_slider_set_value(voice_vol_slider, S.vol_pct, LV_ANIM_OFF);
   }
   if (act == g_scr[SCR_WIFI] || act == g_scr[SCR_ABOUT] || act == g_scr[SCR_MENU]) {
     /* ---------- WI-FI / ABOUT (no radio in this build) ---------- */

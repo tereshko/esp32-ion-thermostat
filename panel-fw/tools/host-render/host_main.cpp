@@ -178,5 +178,9 @@ int main(int argc, char **argv) {
   if (!render_screen(SCR_FAN, out_dir + "/fan.png")) return 18;
   S.fan_mode = 1;
   if (!render_screen(SCR_FAN, out_dir + "/fan_on.png")) return 19;
+  /* Voice screen check (2026-12-09): the volume slider the
+   * owner approved as a one-off exception lives only here, so
+   * the frame set needs the screen to inspect it. */
+  if (!render_screen(SCR_VOICE, out_dir + "/voice.png")) return 21;
   return 0;
 }
