@@ -1,0 +1,115 @@
+# Open items — the consolidated index
+
+Every open item in one place, grouped by what blocks it. The detail
+for most items lives in the three TODO files at the repository root;
+this index exists so nothing depends on remembering which file holds
+what.
+
+- `../TODO-REVIEW-2026-12-05.md` — node firmware + HA package review
+  (items 1–19).
+- `../TODO-PANEL-2026-12-06.md` — panel queue (F-10, PERF_LOG, UI
+  queue).
+- `../TODO-REVIEW-2026-12-07.md` — the 2026-12-07 review outcome
+  (A1–B7 and the LOW list).
+
+## Waiting for an owner's decision
+
+- **A1 / R2 — security hardening of the node and panel APIs**
+  (encryption keys, OTA password, fallback AP password). The owner
+  deferred this explicitly on 2026-12-08: *"Don't touch the keys for
+  now. Put it in the todo."* **Do not implement, and do not reflash
+  the live node for it, until the owner reopens it.**
+  `../TODO-REVIEW-2026-12-05.md` item 12, `../TODO-REVIEW-2026-12-07.md`.
+- **B3 — PIN behaviour at boot.** Today the panel always boots to the
+  main screen and the PIN attempt counters are RAM-only (power loss
+  resets them — protection against accidental presses, not against
+  physical access). Whether boot should ask for the PIN is
+  undecided. `../TODO-REVIEW-2026-12-07.md`.
+- **B7 — nursery sensor range check.** The steering law checks NaN
+  and staleness (900 s) but not plausibility; a sensor reporting
+  garbage in range would steer. Recommendation on file: accept
+  5–40 °C. Undecided. `../TODO-REVIEW-2026-12-07.md`,
+  `STATUS-AND-PLAN.md` D12.
+- **F-10 — panel runtime statistics persistence.** Stats are
+  runtime-only today; persisting them (NVS wear vs usefulness) is
+  undecided. `../TODO-PANEL-2026-12-06.md`.
+- **D2 — LVGL default theme off.** Saves flash/RAM but changes two
+  visible deltas (scrollbar, switch styling); gated on the owner
+  accepting both deltas.
+- **Honest-board purchase** (panel): the owner decided 2026-12-08 to
+  buy a genuine board on principle; the choice between the two
+  sourced options is his. Board №2 of the clone pair is unverified
+  either way (`PANEL-HARDWARE-AND-DESIGN.md` §1).
+- **PCB v2 order** — waits for the owner's word plus the J9 BUS GND
+  decision and the DC-DC pin check (`PANEL-HARDWARE-AND-DESIGN.md`
+  §5).
+
+## Waiting for the bench (owner's hardware time)
+
+- **40 MHz verdict** — the diagnostic SPI clock (PR #14) has never
+  been judged against 80 MHz on the bench. Until it is, the tree
+  stays on the diagnostic configuration.
+- **`[perf]` / `[hb]` logs** — PERF_LOG stays on in the diagnostic
+  env until the owner sends the measurement logs; only then does it
+  get switched off (`../TODO-PANEL-2026-12-06.md`).
+- **B5 — bigger draw buffers (30–40 lines)** — gated on the `[hb]`
+  free-RAM log; the buffers are deliberately not raised blind.
+- **E1–E6 — the A/B experiment list** from the 2026-12-07 research
+  (series resistors, native pins, clock steps, …): all pending bench
+  sessions. `../RESEARCH-SPI-80MHZ-2026-12-07.md`.
+- **SHT40 NO-ACK** on the aux I2C bus — module or wiring, unresolved
+  (`../TODO-PANEL-2026-12-06.md` A1).
+- **4605 read retry in a clean session** — static analysis says the
+  thermostat serves the table; the one live attempt met silence for
+  node-side reasons (`WRITE-4605-SEMANTICS.md` §3.2).
+
+## Node firmware — known, queued, deliberately untouched
+
+- **4608 slow-poll + cached-Wi-Fi injection — remove.** The slow poll
+  reads the thermostat's Wi-Fi table (4608) and the node injects the
+  cached credentials into its emulated devices. It was a diagnostic
+  aid; it moves the thermostat's Wi-Fi password through the node for
+  no remaining benefit. Removal is queued, not done
+  (`../TODO-REVIEW-2026-12-05.md` item 1).
+- **Stock setters writing 3B02/3B03 without the write-core guards.**
+  About 13 stock setters write setpoint tables directly; they are
+  unreachable from the YAML (no entities bind them), so the risk is
+  latent, not live (item 2).
+- **HA package dormant fixes** — the (not installed) HA package has
+  four known defects queued for the day it is installed: the
+  non-atomic setpoint-pair write, the 23:00 period wrap, vacation
+  heat minimum 40 vs the firmware's 50, and the heartbeat design
+  conflicting with decision D11 (items 3–6).
+- **Furnace watchdog (TODO-14)** — decisions are made (notifications
+  only; freeze protection is a separate node and never switches
+  heating off by itself); implementation is queued (item 14).
+- **BLE-loss steering behaviour** (item 13) and the **4605↔emulator
+  mode-encoding discrepancy** (item 17; the core table in
+  `../TESTING.md` is the resolution of record) remain open as
+  documented.
+
+## Panel firmware — approved or designed, not implemented
+
+- **Accordion submenus** — selections expand inline under the row
+  (the ecobee pattern the owner specified); not yet implemented.
+- **Wi-Fi provisioning from the panel screen** — scan, pick, type the
+  password on the panel keyboard, store in NVS only. The Settings
+  Wi-Fi screen must be real provisioning, not a stub; not yet
+  implemented.
+- **HaloWatch spring animations** — approved as the motion reference
+  (picker feel, transitions, list physics, rolling digits); not
+  implemented (`research/HALOWATCH-NOTES.md`).
+- **B1 — screen fade transitions** — needs a navigation rework;
+  deferred, not forgotten.
+- **About version string** — "panel-fw 1.0" on the About screen vs
+  "build 1.2" in the boot banner; cosmetic, still open
+  (`../TODO-REVIEW-2026-12-07.md` LOW list).
+
+## Process state
+
+- The node carries two December fixes in the tree (crash `88c4068`,
+  fan ownership `b0cedd2`) that are **not flashed** — flashing waits
+  for the owner's word, as always.
+- Failover (the node taking over if the Ion dies) is designed, not
+  written: parameters in `STATUS-AND-PLAN.md` §7; the phase-7 shadow
+  build does not exist yet.

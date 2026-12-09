@@ -1,10 +1,64 @@
 # Project status, decisions and plan
 
-Status as of **2026-11-26 (end of day)**. This page is the newcomer's
+Status as of **2026-11-26 (end of day)**; addendum below brings it to
+**2026-12-09**. This page is the newcomer's
 orientation: where the project has been, why it took the turns it took,
 where it stands right now, and what happens next. Engineering detail
 lives in the linked documents; this page carries no new claims of its
 own.
+
+---
+
+## Addendum — 2026-12-01 → 2026-12-09
+
+Four statements in the 2026-11-26 text below are superseded:
+
+1. **"The mode byte is still unidentified" (§3, §10) — resolved
+   2026-12-01.** The mode lives in table 4605, row byte 8 (field-store
+   offset 0x14; 0 auto / 1 heat / 2 cool / 3 off / 4 fan-only). The
+   node writes it by full 35-byte read-modify-write; all four values
+   were verified live against wall photos the same day (fan-only not
+   tested live). Full write semantics: `WRITE-4605-SEMANTICS.md`;
+   the live test: `../TESTING.md`.
+2. **The D6 power question (§3, `HARDWARE-AND-POWER.md` §2.6) —
+   resolved.** The option fitted is the isolated Mornsun chain
+   (1 A slow-blow fuse → KBP210 bridge → 470 µF → URB4805). The node
+   has run on bus power since 2026-11-30.
+3. **Node state since 2026-11-30:** the unified build is in service
+   (10 template setpoints in HA, OAT from the outdoor unit, Room 1/2
+   steering live). Two December fixes are in the tree but **not
+   flashed**: the `rx_hex_log_` crash fix (`88c4068`, crash of
+   2026-12-01 16:44) and the fan-ownership fix (`b0cedd2`,
+   2026-12-07). Flashing waits for the owner's word.
+4. **A second device exists now: the wall panel** (`panel-fw/`,
+   PlatformIO/Arduino, portrait 320×480, 22 screens), developed
+   through PR #2–#17 in December. Its hardware, design system and
+   the SPI investigation live in `PANEL-HARDWARE-AND-DESIGN.md`; the
+   PR-by-PR record is `HISTORY.md`; all open items are indexed in
+   `OPEN-ITEMS.md`.
+
+### Panel decisions (D13+, December 2026)
+
+The node decisions D1–D12 stand below (§6). The panel added its own:
+
+- **D13 — the panel copies the current ecobee UI**, black `#000000`
+  background, accent `#1668DC`, tokens measured from daylight /
+  official sources only (the night-photo blue was a phone artifact).
+  `research/ECOBEE-DESIGN-TOKENS.md`.
+- **D14 — the UI is frozen** (2026-12-08, amended 2026-12-09): a
+  closed font set, stacked two-line rows, toggle rows single-line,
+  no scrolling text anywhere (Wi-Fi names clip — the one exception),
+  steppers everywhere except the Voice volume slider. The standing
+  text is the header of `panel-fw/include/theme.h`.
+- **D15 — panel builds ship in batches, only on the owner's word**,
+  and the delivering agent verifies every build by eye on rendered
+  frames before handing it over.
+- **D16 — the Comfort profile is derived, not stored** (PR #17):
+  derivation order and the two-way Comfort↔System-Mode coupling are
+  in `PANEL-HARDWARE-AND-DESIGN.md` §8.
+- **D17 — security hardening (keys/OTA/AP passwords) is deferred by
+  the owner** (2026-12-08) and must not be implemented until he
+  reopens it. `OPEN-ITEMS.md`.
 
 System under work: ICP Ion SYST0101CW wall control (firmware v4.79)
 on the proprietary RS-485 bus of a Heil G80CTL1352422A furnace
