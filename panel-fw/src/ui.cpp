@@ -115,6 +115,15 @@ static void nav_load_now(int idx) {
   perf_screen_mark(idx);
 #endif
   lv_screen_load(g_scr[idx]);
+  /* Wi-Fi scan on ENTRY (owner, 2026-12-09): the network
+   * search starts when the user walks INTO the Wi-Fi screen —
+   * this funnel is the one place every screen change passes
+   * through, so entry is exact. net_request_scan() itself
+   * no-ops while a scan or a connect attempt is in flight, so
+   * landing here from the password screen (attempt running)
+   * or mid-scan never disturbs the radio; the "Networks"
+   * row's manual rescan stays available on top of this. */
+  if (idx == SCR_WIFI) net_request_scan();
   /* Owner bug (2026-12-08): scroll position leaked between
    * screens — scroll General down, open Settings, and Settings
    * starts at the bottom. The screens are built once and kept;
@@ -671,7 +680,27 @@ static void x_cb(lv_event_t *e) {
  * are the same button with the same handler (go_back: on hub
  * pages the stack is empty, so it lands home); only the glyph
  * differs. */
-static void make_x_btn(lv_obj_t *scr) {
+/* Header ink alignment (owner defect 2026-12-09: on the bench
+ * the X hung visibly BELOW the "Temperature" title). Measured
+ * on host-render frames, BEFORE: every title's ink bbox center
+ * sat at x=159.0, not 160 (font_title's bearing asymmetry —
+ * "Voice" measured 158.5), and both header glyphs sat at ink
+ * center y=24.5 while the titles' optical centers are higher.
+ * The string-free anchor for a title's optical center is its
+ * CAP BAND: font_title's caps are 19 px tall starting 4 px
+ * under the label top, so the cap-band center sits at
+ * label_y + 13.5 — menu header (label y=8) -> 21.5, title
+ * header (label y=10) -> 23.5. (The raw ink bbox is NOT the
+ * anchor: the 'p' descender in "Temperature" drags its bbox
+ * center to 26.0 while its cap band centers on 23.5, exactly
+ * where "Voice" centers too.) The X's ink center lands at
+ * glyph_top + 13.5 (button at y=4, ink fills its 20x20 line
+ * box), the back chevron's at label_y + 16.5; the glyph tops
+ * below put both on their header's cap-band center. Title
+ * labels shift +1 px in x, which lands the ink centers on
+ * 160.0 / 159.5. The two header builders are the ONLY callers,
+ * so the alignment holds structurally for every screen. */
+static void make_x_btn(lv_obj_t *scr, int glyph_top) {
   lv_obj_t *x = mk_btn(scr);
   lv_obj_set_size(x, 48, 44);
   lv_obj_set_pos(x, 4, 4);
@@ -685,18 +714,17 @@ static void make_x_btn(lv_obj_t *scr) {
   static const lv_point_precise_t xp1[2] = {{2, 2}, {18, 18}};
   static const lv_point_precise_t xp2[2] = {{18, 2}, {2, 18}};
   lv_obj_t *x1 = mk_line(x, xp1, 2, 4, C_TEXT);
-  lv_obj_set_pos(x1, 13, 11);
+  lv_obj_set_pos(x1, 13, glyph_top);
   lv_obj_t *x2 = mk_line(x, xp2, 2, 4, C_TEXT);
-  lv_obj_set_pos(x2, 13, 11);
+  lv_obj_set_pos(x2, 13, glyph_top);
 }
 /* back chevron for sub screens: identical button geometry,
  * position and handler as the X — only the glyph changes.
  * Build 2: the arrow_back_ios_new glyph (font_msr) replaces
- * the drawn polyline. The drawn ink (20x20 box at (13,11),
- * 4 px stroke) was centered at (23,21) in the button; the
- * glyph's ink center sits at (14,13) inside its label, so the
- * label goes at (9,8) and the ink lands on the same center. */
-static void make_back_btn(lv_obj_t *scr) {
+ * the drawn polyline. Its ink center sits 12.5 px under the
+ * label top, so the label y is picked per header type by the
+ * same cap-band rule as the X (see the note above). */
+static void make_back_btn(lv_obj_t *scr, int glyph_top) {
   lv_obj_t *b = mk_btn(scr);
   lv_obj_set_size(b, 48, 44);
   lv_obj_set_pos(b, 4, 4);
@@ -706,16 +734,16 @@ static void make_back_btn(lv_obj_t *scr) {
   lv_obj_set_style_border_width(b, 0, 0);
   lv_obj_set_style_radius(b, 0, 0);
   lv_obj_add_event_cb(b, x_cb, LV_EVENT_CLICKED, nullptr);
-  L(b, 9, 8, &font_msr, C_TEXT, "\uE2EA");
+  L(b, 9, glyph_top, &font_msr, C_TEXT, "\uE2EA");
 }
 static lv_obj_t *make_menu_header(lv_obj_t *scr, const char *subtitle, bool sub) {
-  if (sub) make_back_btn(scr); else make_x_btn(scr);
-  LctrW(scr, 0, 8, 320, F_TITLE, C_TEXT, "Main Menu");
+  if (sub) make_back_btn(scr, 5); else make_x_btn(scr, 8);
+  LctrW(scr, 1, 8, 320, F_TITLE, C_TEXT, "Main Menu");
   return LctrW(scr, 0, 44, 320, &font_m20, C_TEXT, subtitle);
 }
 static void make_title_header(lv_obj_t *scr, const char *title) {
-  make_x_btn(scr);
-  LctrW(scr, 0, 10, 320, F_TITLE, C_TEXT, title);
+  make_x_btn(scr, 10);
+  LctrW(scr, 1, 10, 320, F_TITLE, C_TEXT, title);
 }
 
 /* ---- hub bottom bar = Main Menu screen switcher ----
@@ -2372,7 +2400,7 @@ static void build_volume(void) {
  * (Scan again / Change network), then one stacked row per
  * found network (pool of WIFI_SCAN_MAX, refilled by refresh
  * whenever net.cpp bumps g_scan_gen). Entering the screen
- * while unconnected starts a scan by itself (refresh_ui). */
+ * starts a scan by itself (nav_load_now, the load funnel). */
 static char wifi_pw_target[33] = "";
 
 static void wifi_net_row_cb(lv_event_t *e) {
@@ -2563,6 +2591,27 @@ static void zip_kb_event(lv_event_t *e) {
   if (lv_event_get_code(e) == LV_EVENT_READY) zip_save_cb(e);
   else if (lv_event_get_code(e) == LV_EVENT_CANCEL) zip_cancel_cb(e);
 }
+/* The ZIP pad's own key map (owner, 2026-12-09): the stock
+ * NUMBER keyboard also carries a keyboard-mode key, +/-, "."
+ * and cursor arrows — none of which a 5-digit ZIP can use.
+ * This map has ONLY the digits, backspace and the check mark,
+ * phone-pad style; the keyboard's built-in handler turns
+ * LV_SYMBOL_BACKSPACE into a delete and LV_SYMBOL_OK into
+ * LV_EVENT_READY, which zip_kb_event routes to the same save
+ * as the Save pill. The Wi-Fi password keyboard keeps the
+ * full stock QWERTY maps — this map is the ZIP screen's own. */
+static const char * const zip_kb_map[] = {
+  "1", "2", "3", "\n",
+  "4", "5", "6", "\n",
+  "7", "8", "9", "\n",
+  LV_SYMBOL_BACKSPACE, "0", LV_SYMBOL_OK, ""
+};
+static const lv_buttonmatrix_ctrl_t zip_kb_ctrl[] = {
+  (lv_buttonmatrix_ctrl_t)1, (lv_buttonmatrix_ctrl_t)1, (lv_buttonmatrix_ctrl_t)1,
+  (lv_buttonmatrix_ctrl_t)1, (lv_buttonmatrix_ctrl_t)1, (lv_buttonmatrix_ctrl_t)1,
+  (lv_buttonmatrix_ctrl_t)1, (lv_buttonmatrix_ctrl_t)1, (lv_buttonmatrix_ctrl_t)1,
+  (lv_buttonmatrix_ctrl_t)1, (lv_buttonmatrix_ctrl_t)1, (lv_buttonmatrix_ctrl_t)1
+};
 static void build_zip(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_ZIP] = scr;
@@ -2576,7 +2625,13 @@ static void build_zip(void) {
   lv_textarea_set_accepted_chars(zip_ta, "0123456789");
   lv_obj_set_style_text_align(zip_ta, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
   style_keypad_ta(zip_ta);
-  lv_textarea_set_placeholder_text(zip_ta, "ZIP");
+  /* NO placeholder in the field (owner, 2026-12-09): the
+   * keyboard focuses the textarea on entry, so the cursor is
+   * already in the field — and the placeholder text drew
+   * right over it. The field opens EMPTY with just the
+   * blinking cursor; the caption above ("Weather for this
+   * ZIP code") already says what the field is. style_keypad_ta
+   * leaves the placeholder blank; nothing re-adds one here. */
   keypad_btn(scr, 16, "Cancel", zip_cancel_cb);
   keypad_btn(scr, 168, "Save", zip_save_cb);
   lv_obj_t *kb = lv_keyboard_create(scr);
@@ -2590,7 +2645,8 @@ static void build_zip(void) {
   lv_obj_set_align(kb, LV_ALIGN_TOP_LEFT);
   lv_obj_set_pos(kb, 0, 242);
   lv_keyboard_set_textarea(kb, zip_ta);
-  lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_NUMBER);
+  lv_keyboard_set_map(kb, LV_KEYBOARD_MODE_USER_1, zip_kb_map, zip_kb_ctrl);
+  lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_USER_1);
   style_keyboard(kb);
   lv_obj_add_event_cb(kb, zip_kb_event, LV_EVENT_ALL, nullptr);
 }
@@ -2837,7 +2893,11 @@ static void build_pin(void) {
    * running under Cancel (owner defect 2026-12-07: "Repeat new
    * PIN" collided with it — "PINancel"; same fixed-zone rule as
    * the name/value rows). Widest title is "Repeat new PIN". */
-  pin_title = LctrW(scr, 0, 16, 216, &font_title, C_TEXT, "Enter PIN");
+  /* x=1: the same +1 title shift as the shared headers
+   * (font_title's ink runs 1 px left of its advance center —
+   * see the header ink-alignment note at make_x_btn), applied
+   * within this screen's own 216-wide zone */
+  pin_title = LctrW(scr, 1, 16, 216, &font_title, C_TEXT, "Enter PIN");
   lv_label_set_long_mode(pin_title, LV_LABEL_LONG_DOT);
   lv_obj_t *cancel = mk_btn(scr);
   lv_obj_set_size(cancel, 84, 40); lv_obj_set_pos(cancel, 228, 12);
@@ -3432,11 +3492,12 @@ void refresh_ui(bool force) {
     /* ---------- WI-FI / ABOUT (live radio state, net.cpp) ---------- */
     int wst = g_wifi_state;
     bool conn = (wst == WIFI_UI_CONNECTED || wst == WIFI_UI_CONNECTED_LIST);
-    set_text_if(lbl_wifi_status,
-                wst == WIFI_UI_SCANNING ? "Scanning..." :
-                wst == WIFI_UI_CONNECTING ? "Connecting..." :
-                conn ? "Connected" :
-                wst == WIFI_UI_FAILED ? "Connection failed" : "Not connected");
+    /* Status is BINARY (owner, 2026-12-09): "Connected" or
+     * "Not connected", never a narration of the radio's
+     * intermediate states. A failed attempt still gets its
+     * plain-language error line below (PR #19 behavior); the
+     * Status row itself does not carry it. */
+    set_text_if(lbl_wifi_status, conn ? "Connected" : "Not connected");
     set_text_if(lbl_wifi_ssid, conn ? g_wifi_ssid : "—");
     if (conn) { snprintf(buf, sizeof(buf), "%d dBm", g_wifi_rssi); set_text_if(lbl_wifi_sig, buf); }
     else set_text_if(lbl_wifi_sig, "—");
@@ -3456,17 +3517,16 @@ void refresh_ui(bool force) {
     /* ---------- WI-FI screen dynamics (provisioning) ---------- */
     int wst = g_wifi_state;
     bool conn = (wst == WIFI_UI_CONNECTED || wst == WIFI_UI_CONNECTED_LIST);
-    /* entering the screen unconnected starts a scan by
-     * itself; a FAILED state is left alone so its error (and
-     * the user's place) survives until he acts */
-    if (wst == WIFI_UI_IDLE) net_request_scan();
+    /* No scan originates here anymore: the search starts on
+     * screen ENTRY (nav_load_now) or from the "Networks" row.
+     * A FAILED state is left alone so its error (and the
+     * user's place) survives until he acts. */
     bool show_err = (wst == WIFI_UI_FAILED) && g_wifi_err[0] != 0;
     set_hidden_if(wifi_err_lbl, !show_err);
     if (show_err) set_text_if(wifi_err_lbl, g_wifi_err);
-    set_text_if(wifi_act_val,
-                wst == WIFI_UI_SCANNING ? "Scanning..." :
-                wst == WIFI_UI_CONNECTING ? "Connecting..." :
-                conn ? "Change network" : "Scan again");
+    /* the action row always names the action (owner,
+     * 2026-12-09: no state narration anywhere on this screen) */
+    set_text_if(wifi_act_val, conn ? "Change network" : "Scan again");
     /* refill the result rows once per result set */
     static int wifi_rows_gen = -1;
     if (wifi_rows_gen != g_scan_gen) {

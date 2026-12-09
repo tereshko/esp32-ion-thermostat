@@ -17,9 +17,10 @@
  * the plain globals below in refresh_ui() and issues commands
  * through the net_request_*() functions. Scans and connects
  * use the Arduino WiFi async APIs, so the UI never blocks on
- * the radio; the weather fetch is the one sanctioned exception
- * (a single short HTTPS GET per state-machine step, on a
- * 30-minute cadence — see net.cpp).
+ * the radio; the weather fetch's HTTPS GETs are blocking by
+ * nature, so they run in a dedicated task on the other core
+ * (see net.cpp) and only their results cross into the
+ * globals below.
  *
  * The host-render harness does NOT link net.cpp: it defines
  * these same globals and command functions with stub data
