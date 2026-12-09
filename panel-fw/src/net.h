@@ -22,6 +22,14 @@
  * (see net.cpp) and only their results cross into the
  * globals below.
  *
+ * Radio discipline (owner rule, 2026-12-09): no network
+ * operations beyond getting connected while the status is not
+ * Connected — a weather cycle is issued only from the
+ * connected-idle state, and a scan/connect requested during
+ * a fetch queues behind it (the fetch yields at its own
+ * checkpoints). Scan, connect, restore and fetch never
+ * overlap; net_loop() is the single owner of that order.
+ *
  * The host-render harness does NOT link net.cpp: it defines
  * these same globals and command functions with stub data
  * (tools/host-render/host_main.cpp), so the frames show the
