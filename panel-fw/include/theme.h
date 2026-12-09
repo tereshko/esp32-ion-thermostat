@@ -1,6 +1,6 @@
 /* ============================================================
- * OWNER'S STANDING RULE (2026-12-08): FROZEN FONTS, FROZEN
- * VISUALS.
+ * OWNER'S STANDING RULES (2026-12-08, amended by the owner
+ * 2026-12-08/09): FROZEN FONT SET, STACKED ROWS, NO TICKER.
  *
  * The font inventory of this UI is FIXED and finite: the role
  * fonts (F_CAPTION / F_VALUE / F_BODY / F_TITLE / F_SET), the
@@ -9,11 +9,31 @@
  * still reference. That set is CLOSED: no new fonts, no
  * one-off sizes, no per-screen typefaces.
  *
- * The visuals are FROZEN: layout, icons and palette do not
- * change. Work from here on is behavior and text-fit only,
- * expressed within the set above. Text that does not fit its
- * box SCROLLS (one_line() in ui.cpp); it is never shrunk,
- * re-fonted or ellipsised to fit.
+ * Row layout (owner, 2026-12-08/09 — the ecobee pattern):
+ * list rows are TWO-LINE STACKED. The name sits on its own
+ * line; the value or the control sits under it at full width.
+ * Row text roles: F_BODY at 22 px (names), F_VALUE at 20 px
+ * (values) — the sizes the owner picked from side-by-side
+ * renders (variant A, 2026-12-09).
+ *
+ * NO SCROLLING TEXT ANYWHERE (owner, 2026-12-09): no label in
+ * this UI runs a ticker. Text fits by construction — stacked
+ * rows give every line the full width, and a long value wraps
+ * to a second line. The single sanctioned exception is the
+ * Wi-Fi screen's network name, which is CLIPPED when it
+ * overflows (owner, 2026-12-09). The 2026-12-08 "text scrolls"
+ * rule is superseded: an endlessly scrolling label also
+ * re-renders forever, and on the bench's marginal SPI wiring
+ * that constant traffic is what made transfer glitches
+ * visible (external review 2026-12-08).
+ *
+ * One more recorded exception: the Voice screen's volume
+ * SLIDER (owner, 2026-12-09) is a one-off exception to the
+ * no-sliders rule (2026-12-07). Every other adjustment on
+ * this panel is steppers.
+ *
+ * Everything else about the visuals stays frozen: palette,
+ * icons and the non-row layouts do not change.
  * ============================================================ */
 
 /* Theme: the SINGLE place that defines the palette and the
@@ -105,8 +125,8 @@
 
 /* ================= text roles (report 03 section 5) =================
  * F_CAPTION  18/400  footnotes, hints          (font_caption)
- * F_VALUE    22/500  row values                (font_value)
- * F_BODY     24/600  row names                 (font_body)
+ * F_VALUE    20/500  row values                (font_value)
+ * F_BODY     22/600  row names                 (font_body)
  * F_TITLE    28/700  screen titles             (font_title)
  * F_SET      40/700  setpoint digits (Adjust dual pair) (font_set)
  * F_TEMP    128/300  main temperature          (font_huge)
