@@ -218,6 +218,32 @@ that comment.
   forces system mode Auto. The coupling runs both ways: setting
   Heat/Cool in System Mode shows Comfort = Manual; choosing Home in
   Comfort shows System Mode = Auto.
+- **Picking Manual sets Off (2026-12-09).** Manual is a derived
+  state with no stored pair, so the comfort picker's Manual row
+  needed an explicit action: it sets the system mode to Off, which
+  makes the derivation show Manual everywhere without touching the
+  pair; the user then picks Heat/Cool himself (still Manual). The
+  picker cards also gained title lines the same day — the comfort
+  card reads "Comfort Setting" (on a bench photo the titleless
+  card had inherited the "System Mode" heading visible behind its
+  scrim).
+- **One master volume (2026-12-09).** The panel has exactly one
+  slider: the master Volume on Settings → Volume, one value for
+  every sound the panel makes. It briefly lived on the Voice
+  screen (PR #16) and was removed from there the same day it was
+  consolidated; a "Doorbell volume" naming was considered and
+  cancelled by the owner the same day. Footnote/note paragraphs
+  also dropped to a new 16 px note role (font_note) that day, and
+  the Brightness auto toggle shortened to "Auto light" (the long
+  label clipped into its pill on the physical panel).
+- **Wi-Fi provisioning + weather (2026-12-09).** The panel's
+  radio is used for the first time: provisioning from the panel
+  screen itself (scan, pick, on-panel keyboard; credentials only
+  in NVS, namespace `netcfg`) and Open-Meteo weather by ZIP code
+  (no API key; geocoding + forecast every 30 min while
+  connected). State machine in `panel-fw/src/net.cpp`, polled
+  from the main loop; still no Home Assistant link and no OTA.
+  Bench verification pending (see `OPEN-ITEMS.md`).
 
 ## 9. The SPI / display-corruption investigation
 

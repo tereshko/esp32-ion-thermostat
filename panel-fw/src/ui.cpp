@@ -8,6 +8,7 @@
 #include "ui.h"
 #include "fonts.h"
 #include "theme.h"
+#include "net.h"
 #include <math.h>
 #include <string.h>
 #include <stdio.h>
@@ -34,7 +35,7 @@ static const char *kScrName[SCR_COUNT] = {
   "main", "standby", "adjust", "menu", "system", "fan", "schedule",
   "profedit", "comfort", "sensors", "vacation", "reminders", "weather",
   "brightness", "volume", "wifi", "settings", "about", "stats", "pin",
-  "voice", "door"
+  "voice", "door", "wifipw", "zip"
 };
 
 int eff_heat(void) { return S.vac_on ? S.vac_h : S.heat_sp; }
@@ -405,16 +406,30 @@ static lv_obj_t *LctrW(lv_obj_t *p, int x, int y, int w, const lv_font_t *f, lv_
   return l;
 }
 static lv_obj_t *Lwrap(lv_obj_t *p, int x, int y, int w, const char *txt) {
-  lv_obj_t *l = L(p, x, y, F_CAPTION, C_MUT, txt);
+  /* F_NOTE (owner, 2026-12-09): wrapped explanatory text —
+   * footnotes and note paragraphs — is the panel's small
+   * print and renders at 16 px, one role step under the
+   * captions. Every Lfootnote and every centered note rides
+   * this helper or Lnote_ctr below, so the class moves as
+   * one. */
+  lv_obj_t *l = L(p, x, y, F_NOTE, C_MUT, txt);
   lv_obj_set_width(l, w);
   lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
   /* Readability pass 2026-12-08 (research lever 5): small
    * text gets +1 px letter spacing, and wrapped notes get
-   * ~+20% line spacing (a fifth of the caption line height
+   * ~+20% line spacing (a fifth of the note line height
    * added between lines) — more air inside the strokes at
    * 166 ppi without touching sizes or weights. */
   lv_obj_set_style_text_letter_space(l, 1, 0);
-  lv_obj_set_style_text_line_space(l, lv_font_get_line_height(F_CAPTION) / 5, 0);
+  lv_obj_set_style_text_line_space(l, lv_font_get_line_height(F_NOTE) / 5, 0);
+  return l;
+}
+/* centered variant for the free-standing note paragraphs
+ * (Voice, Weather): same F_NOTE role and spacing as Lwrap,
+ * centered in its box. */
+static lv_obj_t *Lnote_ctr(lv_obj_t *p, int x, int y, int w, const char *txt) {
+  lv_obj_t *l = Lwrap(p, x, y, w, txt);
+  lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
   return l;
 }
 
@@ -1032,7 +1047,8 @@ static void picker_scrim_cb(lv_event_t *e) {
   lv_obj_set_hidden((lv_obj_t *)lv_event_get_user_data(e), true);
 }
 static void picker_build(lv_obj_t *scr, Picker *pk, int n, int row_h,
-                         const char **names, const int *vals, lv_event_cb_t cb) {
+                         const char **names, const int *vals, lv_event_cb_t cb,
+                         const char *title) {
   pk->n = n;
   lv_obj_t *ov = lv_obj_create(scr);
   pk->ov = ov;
@@ -1056,6 +1072,19 @@ static void picker_build(lv_obj_t *scr, Picker *pk, int n, int row_h,
   lv_obj_set_clickable(scrim, true);
   lv_obj_add_event_cb(scrim, picker_scrim_cb, LV_EVENT_CLICKED, ov);
   const int cw = 244;                    /* ~76% of 320 */
+  /* Card title (owner defect, 2026-12-09): the cards used to
+   * be titleless, and on the System screen the section heading
+   * BEHIND the scrim ("System Mode", y=100) sits right above
+   * the centered card while the heading the open picker
+   * belongs to ("Comfort Setting", y=196) hides behind it —
+   * so the comfort picker read as a "System Mode" card on the
+   * bench photo. The card now carries its own title line; the
+   * mode pickers pass "System Mode" (correct there), the
+   * comfort picker passes "Comfort Setting". The fan
+   * circulation picker passes NULL and keeps the old
+   * titleless card: it opens under a "Fan Mode" header its
+   * pill already names, and no misreading was reported. */
+  const int title_h = title ? 38 : 0;
   /* Card border hygiene (owner defect 2026-12-04: the selected
    * row's light fill spilled past the card's rounded corners and
    * stray pixels lined the top/side edges). Three causes, three
@@ -1067,7 +1096,7 @@ static void picker_build(lv_obj_t *scr, Picker *pk, int n, int row_h,
    * take the content width (pct 100); (3) the card height ignored
    * its own border, so the last row overflowed 2 px at the
    * bottom — the height now includes the 2 border pixels. */
-  const int ch = n * row_h + 2;
+  const int ch = title_h + n * row_h + 2;
   lv_obj_t *card = lv_obj_create(ov);
   lv_obj_set_size(card, cw, ch);
   lv_obj_set_pos(card, (320 - cw) / 2, (480 - ch) / 2);
@@ -1082,6 +1111,22 @@ static void picker_build(lv_obj_t *scr, Picker *pk, int n, int row_h,
   lv_obj_set_layout(card, LV_LAYOUT_FLEX);
   lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
   lv_obj_set_style_pad_row(card, 0, 0);
+  if (title) {
+    lv_obj_t *t = lv_label_create(card);
+    lv_label_set_text(t, title);
+    lv_obj_set_width(t, lv_pct(100));
+    lv_obj_set_height(t, title_h);
+    lv_obj_set_flex_grow(t, 0);
+    lv_obj_set_style_text_font(t, F_BODY, 0);
+    lv_obj_set_style_text_color(t, C_TEXT, 0);
+    lv_obj_set_style_text_align(t, LV_TEXT_ALIGN_CENTER, 0);
+    /* center the title's line box in its row and rule it off
+     * from the options with the card's hairline */
+    lv_obj_set_style_pad_top(t, (title_h - lv_font_get_line_height(F_BODY)) / 2, 0);
+    lv_obj_set_style_border_width(t, 1, 0);
+    lv_obj_set_style_border_color(t, lv_color_hex(DIVIDER), 0);
+    lv_obj_set_style_border_side(t, LV_BORDER_SIDE_BOTTOM, 0);
+  }
   for (int i = 0; i < n; i++) {
     lv_obj_t *row = mk_btn(card);
     lv_obj_set_width(row, lv_pct(100));
@@ -1127,7 +1172,7 @@ enum StepAct {
   A_PEH_M, A_PEH_P, A_PEC_M, A_PEC_P,
   A_VD_M, A_VD_P, A_VH_M, A_VH_P, A_VC_M, A_VC_P,
   A_WN_M, A_WN_P, A_WL_M, A_WL_P, A_AL_M, A_AL_P, A_AH_M, A_AH_P,
-  A_BR_M, A_BR_P, A_VO_M, A_VO_P
+  A_BR_M, A_BR_P
 };
 /* The >= 3 F heat/cool gap binds ONLY in Auto (owner rule,
  * 2026-12-07). The single-mode steppers below edit their setpoint
@@ -1242,13 +1287,13 @@ static void step_cb(lv_event_t *e) {
     case A_AL_P: if (S.alert_low < 65) S.alert_low += 1; break;
     case A_AH_M: if (S.alert_hum > 40) S.alert_hum -= 5; break;
     case A_AH_P: if (S.alert_hum < 80) S.alert_hum += 5; break;
-    /* brightness / volume steppers (the sliders are gone, owner
-     * 2026-12-07: no sliders anywhere — the Voice screen's
-     * volume slider is the single later exception, 2026-12-09,
-     * and it writes this same S.vol_pct). Step 5, the ranges
-     * the sliders had (brightness 15..100, volume 0..100). The step
-     * is computed in integer percent, the representation the
-     * slider wrote, so repeated steps cannot drift the float.
+    /* brightness steppers (the sliders are gone, owner
+     * 2026-12-07: no sliders anywhere — the ONE exception is
+     * the master Volume slider, 2026-12-09, which writes
+     * S.vol_pct directly from its own callback; it has no
+     * stepper actions). Step 5, the range the slider had
+     * (brightness 15..100). The step is computed in integer
+     * percent, so repeated steps cannot drift the float.
      * A brightness tap that changes the level sets bright_auto
      * = 0, exactly what the slider's change callback did; a tap
      * at the rail changes nothing and leaves auto alone, also
@@ -1261,8 +1306,6 @@ static void step_cb(lv_event_t *e) {
       int pct = (int)(S.bright_man * 100.0f + 0.5f);
       if (pct < 100) { pct = (pct + 5 > 100) ? 100 : pct + 5; S.bright_man = pct / 100.0f; S.bright_auto = 0; }
     } break;
-    case A_VO_M: if (S.vol_pct > 0) S.vol_pct = (S.vol_pct < 5) ? 0 : S.vol_pct - 5; break;
-    case A_VO_P: if (S.vol_pct < 100) S.vol_pct = (S.vol_pct > 95) ? 100 : S.vol_pct + 5; break;
   }
   refresh_ui(true);
 }
@@ -1321,13 +1364,18 @@ static lv_obj_t *adj_m_btn, *adj_p_btn;
 static lv_obj_t *sch_night, *sch_day, *sch_eve, *sch_d[7];
 static lv_obj_t *pe_title, *pe_h_val, *pe_c_val;
 static lv_obj_t *com_t_home, *com_t_away, *com_t_sleep, *com_active, *com_cards[3], *com_chks[3];
-static lv_obj_t *voice_vol_slider;
+static lv_obj_t *vol_slider;
 static lv_obj_t *sen_v_wall, *sen_v_avg, *sen_chks[4];
 static lv_obj_t *lbl_vac_days, *lbl_vac_h, *lbl_vac_c;
 static lv_obj_t *lbl_filter_val, *bar_filter, *lbl_wd_noheat, *lbl_wd_long, *lbl_alert_low, *lbl_alert_hum;
-static lv_obj_t *lbl_lux_val, *set_val_bright, *set_val_vol, *lbl_vol_val, *lbl_bright_val;
+static lv_obj_t *lbl_lux_val, *set_val_bright, *set_val_vol, *lbl_bright_val;
 static lv_obj_t *menu_val_comfort, *menu_val_system;
 static lv_obj_t *lbl_wifi_status, *lbl_wifi_ssid, *lbl_wifi_sig, *lbl_wifi_ip, *menu_val_wifi;
+static lv_obj_t *wifi_act_val, *wifi_err_lbl;
+static lv_obj_t *wifi_rows[WIFI_SCAN_MAX], *wifi_row_ssid[WIFI_SCAN_MAX], *wifi_row_meta[WIFI_SCAN_MAX];
+static lv_obj_t *lbl_main_wx;
+static lv_obj_t *wx_temp, *wx_cond, *wx_place, *wx_hilo, *wx_zip_val, *wx_note;
+static lv_obj_t *pw_ssid_lbl, *pw_ta, *zip_ta, *pw_kb, *zip_kb;
 static lv_obj_t *about_ver, *about_ip, *about_up;
 static lv_obj_t *st_heat, *st_cool, *st_fan, *st_cyc;
 static lv_obj_t *pin_dots_c[4], *pin_msg, *pin_title;
@@ -1395,6 +1443,14 @@ static void build_main(void) {
   lv_obj_t *wx = ghost_btn(scr, 8, 8, 64, 46);
   make_weather_icon(wx, 32, 23, C_TEXT);
   lv_obj_add_event_cb(wx, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_WEATHER);
+  /* the current outdoor temperature under the weather slot
+   * (2026-12-09: the Weather screen's data finally exists —
+   * Open-Meteo by ZIP, src/net.cpp). "--" until the first
+   * fetch lands; refresh_ui keeps it current. The slot column
+   * (x 8..72) is empty below the top row down to the humidity
+   * line, so the value sits under the icon as part of the
+   * slot without touching the mode pill at x=83. */
+  lbl_main_wx = LctrW(scr, 0, 58, 80, &font_m20, C_TEXT, "--");
 
   /* slot 2: mode pill, centered on x=120, ONE fixed size for
    * every mode (owner defect 2026-12-07: the width followed the
@@ -1546,7 +1602,7 @@ static void build_main(void) {
    * built last so it opens above everything on this screen */
   static const char *dd_names[4] = {"Heat", "Cool", "Auto", "Off"};
   static const int dd_modes[4] = {1, 2, 3, 0};
-  picker_build(scr, &pk_main_mode, 4, 52, dd_names, dd_modes, dd_row_cb);
+  picker_build(scr, &pk_main_mode, 4, 52, dd_names, dd_modes, dd_row_cb, "System Mode");
 }
 
 /* ================= STANDBY ================= */
@@ -1730,7 +1786,21 @@ static void sys_dd_mrow_cb(lv_event_t *e) {
   refresh_ui(true);
 }
 static void sys_dd_crow_cb(lv_event_t *e) {
-  apply_profile((int)(intptr_t)lv_event_get_user_data(e));
+  int p = (int)(intptr_t)lv_event_get_user_data(e);
+  if (p == 3) {
+    /* Manual (owner, 2026-12-09): Manual is a DERIVED display
+     * state, not a stored pair, so there is nothing to load —
+     * and until today there was also no way to CHOOSE it: a
+     * user whose pair matched Home could not detach from the
+     * profile without changing temperatures. Picking Manual
+     * sets the system mode to Off. The derivation (non-Auto ->
+     * Manual) then shows Manual everywhere, the pair stays
+     * untouched, and the user picks Heat/Cool himself from
+     * there — which keeps showing Manual, per the same rule. */
+    S.ui_mode = 0;   /* Off */
+  } else {
+    apply_profile(p);
+  }
   picker_hide(&pk_sys_com);
   refresh_ui(true);
 }
@@ -1771,10 +1841,10 @@ static void build_system(void) {
    * pattern), built last so they open above everything */
   static const char *mnames[4] = {"Heat", "Cool", "Auto", "Off"};
   static const int mvals[4] = {1, 2, 3, 0};
-  picker_build(scr, &pk_sys_mode, 4, 52, mnames, mvals, sys_dd_mrow_cb);
+  picker_build(scr, &pk_sys_mode, 4, 52, mnames, mvals, sys_dd_mrow_cb, "System Mode");
   static const char *cnames[4] = {"Home", "Away", "Sleep", "Manual"};
   static const int cvals[4] = {0, 1, 2, 3};
-  picker_build(scr, &pk_sys_com, 4, 52, cnames, cvals, sys_dd_crow_cb);
+  picker_build(scr, &pk_sys_com, 4, 52, cnames, cvals, sys_dd_crow_cb, "Comfort Setting");
 }
 
 /* ================= FAN (owner photo ecobee-fan-live.jpg) =================
@@ -1869,7 +1939,7 @@ static void build_fan(void) {
   static const char *cnames[7] = {"0 min / hr", "5 min / hr", "10 min / hr",
                                   "15 min / hr", "20 min / hr", "25 min / hr", "30 min / hr"};
   static const int cvals[7] = {0, 5, 10, 15, 20, 25, 30};
-  picker_build(scr, &pk_fan_circ, 7, 46, cnames, cvals, circ_row_cb);
+  picker_build(scr, &pk_fan_circ, 7, 46, cnames, cvals, circ_row_cb, nullptr);
 }
 
 /* ================= SCHEDULE =================
@@ -2158,18 +2228,37 @@ static void build_reminders(void) {
   make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
 }
 
-/* ================= WEATHER (stub, as the YAML) ================= */
+/* ================= WEATHER (Open-Meteo by ZIP, 2026-12-09) ====
+ * Data comes from src/net.cpp (Open-Meteo, free, no key): the
+ * ZIP (stored in NVS) resolves to coordinates + place name,
+ * and the forecast answers current temperature, condition and
+ * today's high/low in Fahrenheit. This screen shows the ZIP
+ * row (tap -> SCR_ZIP keypad) over the current conditions;
+ * without a ZIP or data it says so plainly — no fake values. */
+static void wx_zip_row_cb(lv_event_t *e) {
+  (void)e;
+  if (zip_ta) lv_textarea_set_text(zip_ta, g_wx_zip);
+  go(SCR_ZIP);
+}
 static void build_weather(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_WEATHER] = scr;
   style_screen_grad(scr);
   make_menu_header(scr, "Weather", false);
-  LctrW(scr, 0, 120, 320, &font_44, C_TEXT, "--");
-  LctrW(scr, 0, 182, 320, &font_m20, C_MUT, "No weather source");
-  lv_obj_t *n = LctrW(scr, 30, 224, 260, &font_18, C_DIM,
-      "This build has no Home Assistant link, so there is no weather source. The screen comes alive if you let the panel receive data.");
-  lv_obj_set_style_text_align(n, LV_TEXT_ALIGN_CENTER, 0);
-  lv_label_set_long_mode(n, LV_LABEL_LONG_WRAP);
+  lv_obj_t *zr = mk_btn(scr);
+  lv_obj_set_size(zr, 320, STACK_INFO_H); lv_obj_set_pos(zr, 0, 84);
+  style_rowbtn(zr, DIVIDER);
+  stack_name(zr, "ZIP code");
+  wx_zip_val = stack_value(zr, "Not set");
+  row_chev(zr);
+  lv_obj_add_event_cb(zr, wx_zip_row_cb, LV_EVENT_CLICKED, nullptr);
+  wx_temp = LctrW(scr, 0, 176, 320, &font_44, C_TEXT, "--");
+  wx_cond = LctrW(scr, 0, 240, 320, &font_m20, C_MUT, "Set ZIP code");
+  wx_place = LctrW(scr, 0, 272, 320, &font_18, C_MUT, "");
+  lv_label_set_long_mode(wx_place, LV_LABEL_LONG_MODE_CLIP);
+  wx_hilo = LctrW(scr, 0, 300, 320, &font_18, C_MUT, "");
+  wx_note = Lnote_ctr(scr, 30, 344, 260,
+      "Weather by Open-Meteo (free, no account). It refreshes every 30 minutes while Wi-Fi is connected.");
   make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
 }
 
@@ -2201,35 +2290,105 @@ static void build_brightness(void) {
   lv_obj_set_width(lbl_lux_val, 260);
   lv_label_set_long_mode(lbl_lux_val, LV_LABEL_LONG_MODE_CLIP);
   lv_obj_t *trow = make_line_row(list, 54);
-  name_cap(Llm(trow, 16, &font_body, C_TEXT, "Auto from light sensor"), 216);
+  /* "Auto light" (owner, 2026-12-09): the full "Auto from
+   * light sensor" overran its 216 px cap on the physical
+   * panel and ran under the pill ("...sensc"), whatever the
+   * host frame's 1 px of slack said — the bench photo is the
+   * authority. The footnote below keeps the full explanation. */
+  name_cap(Llm(trow, 16, &font_body, C_TEXT, "Auto light"), 216);
   make_toggle(trow, 240, 5, &tog_bauto, TG_BAUTO, "On");
   Lfootnote(list,
       "A manual level set here turns auto off. Auto uses the TSL2591 light sensor when it is connected.");
   make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
 }
 
-/* ================= VOLUME ================= */
+/* ================= VOLUME =================
+ * The panel's ONE slider (owner, 2026-12-09, consolidated the
+ * same day): this screen is the MASTER volume — one value for
+ * every sound the thermostat makes (voice, chimes, alerts).
+ * The slider spent its first hours on the Voice screen
+ * (PR #16); the owner then consolidated volume into this
+ * screen as the single place, and the Voice slider was
+ * removed again. The control itself is the PR #16 slider
+ * unchanged — thin track, round light knob, no end glyphs
+ * (neither icon set carries a volume glyph) — driving
+ * S.vol_pct 0..100: a drag applies immediately and persists
+ * through the same gated save as every other edit. */
+static void vol_slider_cb(lv_event_t *e) {
+  lv_obj_t *s = lv_event_get_target_obj(e);
+  S.vol_pct = (int)lv_slider_get_value(s);
+  refresh_ui(true);
+}
 static void build_volume(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_VOLUME] = scr;
   style_screen_grad(scr);
   make_menu_header(scr, "Volume", true);
   lv_obj_t *list = make_list(scr);
-  /* stacked stepper row, same layout as the Vacation rows;
-   * bare percent number as the value, like the other stepper
-   * values. (The Voice screen's slider drives this same
-   * S.vol_pct — the owner's one-off exception, 2026-12-09.) */
+  /* stacked row: the "Level" name line, the slider under it
+   * at the PR #16 geometry (232x20, x=44 on the screen axis —
+   * inside this full-width row the same absolute position). */
   lv_obj_t *vrow = make_line_row(list, 84);
   stack_name(vrow, "Level");
-  stepper_btns(vrow, 65, STACK_CTRL_Y, 40, &font_24, A_VO_M, A_VO_P, 150);
-  lbl_vol_val = step_val(vrow, 105, STACK_CTRL_Y + (40 - lv_font_get_line_height(&font_24)) / 2,
-                         110, &font_24, "70");
+  lv_obj_t *sl = lv_slider_create(vrow);
+  vol_slider = sl;
+  lv_slider_set_range(sl, 0, 100);
+  lv_slider_set_value(sl, S.vol_pct, LV_ANIM_OFF);
+  lv_obj_set_size(sl, 232, 20);
+  lv_obj_set_pos(sl, 44, 42);
+  lv_obj_set_style_bg_color(sl, lv_color_hex(TOG_OFF), LV_PART_MAIN);
+  lv_obj_set_style_bg_opa(sl, LV_OPA_COVER, LV_PART_MAIN);
+  lv_obj_set_style_radius(sl, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+  lv_obj_set_style_border_width(sl, 0, LV_PART_MAIN);
+  lv_obj_set_style_shadow_width(sl, 0, LV_PART_MAIN);
+  lv_obj_set_style_pad_top(sl, 7, LV_PART_MAIN);
+  lv_obj_set_style_pad_bottom(sl, 7, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(sl, C_CYAN, LV_PART_INDICATOR);
+  lv_obj_set_style_bg_opa(sl, LV_OPA_COVER, LV_PART_INDICATOR);
+  lv_obj_set_style_radius(sl, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
+  lv_obj_set_style_bg_color(sl, lv_color_hex(SEL_LIGHT), LV_PART_KNOB);
+  lv_obj_set_style_bg_opa(sl, LV_OPA_COVER, LV_PART_KNOB);
+  lv_obj_set_style_radius(sl, LV_RADIUS_CIRCLE, LV_PART_KNOB);
+  lv_obj_set_style_border_width(sl, 0, LV_PART_KNOB);
+  lv_obj_set_style_shadow_width(sl, 0, LV_PART_KNOB);
+  lv_obj_set_style_pad_all(sl, 7, LV_PART_KNOB);
+  lv_obj_add_event_cb(sl, vol_slider_cb, LV_EVENT_VALUE_CHANGED, nullptr);
   Lfootnote(list,
-      "Speaker and amplifier are not connected yet — this is the volume of the future doorbell. The value is saved.");
+      "One volume for every sound the thermostat makes — voice, chimes and alerts. The value is saved.");
   make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
 }
 
-/* ================= WI-FI ================= */
+/* ================= WI-FI (provisioning, 2026-12-09) =================
+ * The panel's Wi-Fi screen is REAL provisioning now (owner
+ * requirement, 2026-12-05): the network is picked on this
+ * screen, the password is typed on the panel keyboard
+ * (SCR_WIFIPW), and credentials live only in NVS — the radio
+ * work itself lives in src/net.cpp behind the globals in
+ * net.h; this screen only reads state and issues requests.
+ *
+ * Layout (the usual scrollable list): the four stacked info
+ * rows (Status / Network / Signal / IP), an error line that
+ * appears after a failed attempt, the "Networks" action row
+ * (Scan again / Change network), then one stacked row per
+ * found network (pool of WIFI_SCAN_MAX, refilled by refresh
+ * whenever net.cpp bumps g_scan_gen). Entering the screen
+ * while unconnected starts a scan by itself (refresh_ui). */
+static char wifi_pw_target[33] = "";
+
+static void wifi_net_row_cb(lv_event_t *e) {
+  int i = (int)(intptr_t)lv_event_get_user_data(e);
+  if (i < 0 || i >= g_scan_count) return;
+  if (g_scan[i].secured) {
+    wifi_pw_open(g_scan[i].ssid);
+    go(SCR_WIFIPW);
+  } else {
+    net_request_connect(g_scan[i].ssid, "");
+  }
+}
+static void wifi_act_cb(lv_event_t *e) {
+  (void)e;
+  net_request_scan();
+}
 static void build_wifi(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_WIFI] = scr;
@@ -2237,14 +2396,13 @@ static void build_wifi(void) {
   make_menu_header(scr, "Wi-Fi", true);
   lv_obj_t *list = make_list(scr);
   struct R { const char *name; lv_obj_t **val; const char *init; };
-  R rs[5] = {
-    {"Status", &lbl_wifi_status, "Not used"},
+  R rs[4] = {
+    {"Status", &lbl_wifi_status, "Not connected"},
     {"Network", &lbl_wifi_ssid, "—"},
     {"Signal", &lbl_wifi_sig, "—"},
     {"IP address", &lbl_wifi_ip, "—"},
-    {"Home Assistant", nullptr, "no link (by design)"},
   };
-  for (int i = 0; i < 5; i++) {
+  for (int i = 0; i < 4; i++) {
     lv_obj_t *r = make_line_row(list, STACK_INFO_H);
     stack_name(r, rs[i].name);
     lv_obj_t *v = stack_value(r, rs[i].init);
@@ -2254,8 +2412,187 @@ static void build_wifi(void) {
    * (owner, 2026-12-09): an SSID can run 32 chars, and this
    * is the sanctioned exception to the wrap rule */
   lv_label_set_long_mode(lbl_wifi_ssid, LV_LABEL_LONG_MODE_CLIP);
-  Lfootnote(list, "No radio in this build — flashing is by USB cable.");
+
+  /* failure line: hidden unless the last attempt failed;
+   * refresh_ui fills and shows it (state FAILED) */
+  wifi_err_lbl = L(list, 0, 0, F_VALUE, C_RED, "");
+  lv_obj_set_width(wifi_err_lbl, 288);
+  lv_obj_set_style_pad_left(wifi_err_lbl, 16, 0);
+  lv_obj_set_style_margin_top(wifi_err_lbl, 10, 0);
+  lv_label_set_long_mode(wifi_err_lbl, LV_LABEL_LONG_MODE_CLIP);
+  lv_obj_set_hidden(wifi_err_lbl, true);
+
+  /* the action row: one row for both jobs — "Scan again" when
+   * unconnected, "Change network" when connected */
+  lv_obj_t *ar = make_row(list, STACK_INFO_H);
+  stack_name(ar, "Networks");
+  wifi_act_val = stack_value(ar, "Scan");
+  row_chev(ar);
+  lv_obj_add_event_cb(ar, wifi_act_cb, LV_EVENT_CLICKED, nullptr);
+
+  /* scan-result rows: a fixed pool, hidden until refresh has
+   * results to show. The SSID line CLIPS (the sanctioned
+   * exception — a 32-char SSID has no second line here); the
+   * meta line carries signal + lock state as plain text. */
+  for (int i = 0; i < WIFI_SCAN_MAX; i++) {
+    lv_obj_t *r = make_row(list, STACK_INFO_H);
+    wifi_row_ssid[i] = stack_name(r, "");
+    lv_label_set_long_mode(wifi_row_ssid[i], LV_LABEL_LONG_MODE_CLIP);
+    wifi_row_meta[i] = stack_value(r, "");
+    wifi_rows[i] = r;
+    lv_obj_set_hidden(r, true);
+    lv_obj_add_event_cb(r, wifi_net_row_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+  }
+  Lfootnote(list,
+      "Credentials are stored only on this panel. The connection serves the weather by ZIP — there is still no Home Assistant link and no OTA.");
   make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
+}
+
+/* ================= keypad screens (Wi-Fi password / ZIP) ====
+ * Two sub-screens built on one pattern: a one-line textarea
+ * and the LVGL keyboard under it, Cancel / confirm pills
+ * between them. Dark styling on the project palette; the
+ * keyboard's key labels ride LVGL's montserrat_20 (the one
+ * font carrying the LV_SYMBOL_* key glyphs — see
+ * style_keyboard). */
+static void style_keypad_ta(lv_obj_t *ta) {
+  lv_obj_set_style_bg_color(ta, lv_color_hex(PANEL_BG), LV_PART_MAIN);
+  lv_obj_set_style_bg_opa(ta, LV_OPA_COVER, LV_PART_MAIN);
+  lv_obj_set_style_border_width(ta, 1, LV_PART_MAIN);
+  lv_obj_set_style_border_color(ta, lv_color_hex(CARD_BD), LV_PART_MAIN);
+  lv_obj_set_style_radius(ta, 10, LV_PART_MAIN);
+  lv_obj_set_style_text_font(ta, F_BODY, LV_PART_MAIN);
+  lv_obj_set_style_text_color(ta, C_TEXT, LV_PART_MAIN);
+  lv_obj_set_style_pad_left(ta, 12, LV_PART_MAIN);
+  lv_obj_set_style_pad_top(ta, 10, LV_PART_MAIN);
+  lv_textarea_set_placeholder_text(ta, "");
+}
+static void style_keyboard(lv_obj_t *kb) {
+  lv_obj_set_style_bg_color(kb, lv_color_hex(0x000000), LV_PART_MAIN);
+  lv_obj_set_style_bg_opa(kb, LV_OPA_COVER, LV_PART_MAIN);
+  lv_obj_set_style_border_width(kb, 0, LV_PART_MAIN);
+  lv_obj_set_style_pad_all(kb, 6, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(kb, lv_color_hex(PANEL_BG), LV_PART_ITEMS);
+  lv_obj_set_style_bg_opa(kb, LV_OPA_COVER, LV_PART_ITEMS);
+  lv_obj_set_style_radius(kb, 8, LV_PART_ITEMS);
+  lv_obj_set_style_border_width(kb, 0, LV_PART_ITEMS);
+  lv_obj_set_style_shadow_width(kb, 0, LV_PART_ITEMS);
+  /* The key labels use LVGL's montserrat_20, not a project
+   * font: the keyboard's special keys are LV_SYMBOL_*
+   * glyphs (backspace, enter, shift, arrows) and Nunito's
+   * generated range does not contain them — they rendered
+   * as tofu boxes in the host render. montserrat_20 is the
+   * LVGL-native font that carries the symbol set; the
+   * letters are close enough in weight to the project
+   * fonts at key size. */
+  lv_obj_set_style_text_font(kb, &lv_font_montserrat_20, LV_PART_ITEMS);
+  lv_obj_set_style_text_color(kb, C_TEXT, LV_PART_ITEMS);
+  lv_obj_set_style_bg_color(kb, lv_color_hex(SEL_LIGHT),
+                            (lv_style_selector_t)LV_PART_ITEMS | (lv_style_selector_t)LV_STATE_PRESSED);
+  lv_obj_set_style_text_color(kb, lv_color_hex(ON_LIGHT),
+                              (lv_style_selector_t)LV_PART_ITEMS | (lv_style_selector_t)LV_STATE_PRESSED);
+}
+static lv_obj_t *keypad_btn(lv_obj_t *scr, int x, const char *txt, lv_event_cb_t cb) {
+  lv_obj_t *b = mk_btn(scr);
+  lv_obj_set_size(b, 136, 42); lv_obj_set_pos(b, x, 182);
+  style_pill(b, C_CYAN_HEX);
+  Lctr(b, &font_18, C_TEXT, txt);
+  lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, nullptr);
+  return b;
+}
+
+/* ---- Wi-Fi password ---- */
+static void pw_cancel_cb(lv_event_t *e) { (void)e; go_back(); }
+static void pw_connect_cb(lv_event_t *e) {
+  (void)e;
+  net_request_connect(wifi_pw_target, lv_textarea_get_text(pw_ta));
+  go_back();   /* back to the Wi-Fi screen, which shows progress */
+}
+static void pw_kb_event(lv_event_t *e) {
+  if (lv_event_get_code(e) == LV_EVENT_READY) pw_connect_cb(e);
+  else if (lv_event_get_code(e) == LV_EVENT_CANCEL) pw_cancel_cb(e);
+}
+void wifi_pw_open(const char *ssid) {
+  snprintf(wifi_pw_target, sizeof(wifi_pw_target), "%s", ssid ? ssid : "");
+  if (pw_ssid_lbl) lv_label_set_text(pw_ssid_lbl, wifi_pw_target);
+  if (pw_ta) lv_textarea_set_text(pw_ta, "");
+}
+static void build_wifipw(void) {
+  lv_obj_t *scr = lv_obj_create(NULL);
+  g_scr[SCR_WIFIPW] = scr;
+  style_screen_grad(scr);
+  make_menu_header(scr, "Wi-Fi password", true);
+  pw_ssid_lbl = LctrW(scr, 16, 84, 288, F_BODY, C_TEXT, "");
+  lv_label_set_long_mode(pw_ssid_lbl, LV_LABEL_LONG_MODE_CLIP);
+  lv_obj_set_style_text_align(pw_ssid_lbl, LV_TEXT_ALIGN_CENTER, 0);
+  pw_ta = lv_textarea_create(scr);
+  lv_obj_set_size(pw_ta, 288, 48); lv_obj_set_pos(pw_ta, 16, 118);
+  lv_textarea_set_one_line(pw_ta, true);
+  lv_textarea_set_password_mode(pw_ta, true);
+  lv_textarea_set_max_length(pw_ta, 63);
+  style_keypad_ta(pw_ta);
+  lv_textarea_set_placeholder_text(pw_ta, "Password");
+  keypad_btn(scr, 16, "Cancel", pw_cancel_cb);
+  keypad_btn(scr, 168, "Connect", pw_connect_cb);
+  lv_obj_t *kb = lv_keyboard_create(scr);
+  pw_kb = kb;
+  lv_obj_set_size(kb, 320, 238);
+  /* The keyboard constructor leaves LV_ALIGN_BOTTOM_MID on
+   * the object, which turns a later set_pos() into an OFFSET
+   * from the bottom edge — the keyboard landed at y=484,
+   * fully off-screen (host-render catch, 2026-12-09). Pin
+   * the align to TOP_LEFT first, then place it. */
+  lv_obj_set_align(kb, LV_ALIGN_TOP_LEFT);
+  lv_obj_set_pos(kb, 0, 242);
+  lv_keyboard_set_textarea(kb, pw_ta);
+  lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_TEXT_LOWER);
+  style_keyboard(kb);
+  lv_obj_add_event_cb(kb, pw_kb_event, LV_EVENT_ALL, nullptr);
+}
+
+/* ---- weather ZIP ---- */
+static void zip_cancel_cb(lv_event_t *e) { (void)e; go_back(); }
+static void zip_save_cb(lv_event_t *e) {
+  (void)e;
+  const char *t = lv_textarea_get_text(zip_ta);
+  if (strlen(t) != 5) return;   /* a US ZIP is 5 digits; stay put */
+  net_set_zip(t);
+  go_back();
+}
+static void zip_kb_event(lv_event_t *e) {
+  if (lv_event_get_code(e) == LV_EVENT_READY) zip_save_cb(e);
+  else if (lv_event_get_code(e) == LV_EVENT_CANCEL) zip_cancel_cb(e);
+}
+static void build_zip(void) {
+  lv_obj_t *scr = lv_obj_create(NULL);
+  g_scr[SCR_ZIP] = scr;
+  style_screen_grad(scr);
+  make_menu_header(scr, "ZIP code", true);
+  LctrW(scr, 16, 84, 288, F_VALUE, C_MUT, "Weather for this ZIP code");
+  zip_ta = lv_textarea_create(scr);
+  lv_obj_set_size(zip_ta, 288, 48); lv_obj_set_pos(zip_ta, 16, 118);
+  lv_textarea_set_one_line(zip_ta, true);
+  lv_textarea_set_max_length(zip_ta, 5);
+  lv_textarea_set_accepted_chars(zip_ta, "0123456789");
+  lv_obj_set_style_text_align(zip_ta, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+  style_keypad_ta(zip_ta);
+  lv_textarea_set_placeholder_text(zip_ta, "ZIP");
+  keypad_btn(scr, 16, "Cancel", zip_cancel_cb);
+  keypad_btn(scr, 168, "Save", zip_save_cb);
+  lv_obj_t *kb = lv_keyboard_create(scr);
+  zip_kb = kb;
+  lv_obj_set_size(kb, 320, 238);
+  /* The keyboard constructor leaves LV_ALIGN_BOTTOM_MID on
+   * the object, which turns a later set_pos() into an OFFSET
+   * from the bottom edge — the keyboard landed at y=484,
+   * fully off-screen (host-render catch, 2026-12-09). Pin
+   * the align to TOP_LEFT first, then place it. */
+  lv_obj_set_align(kb, LV_ALIGN_TOP_LEFT);
+  lv_obj_set_pos(kb, 0, 242);
+  lv_keyboard_set_textarea(kb, zip_ta);
+  lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_NUMBER);
+  style_keyboard(kb);
+  lv_obj_add_event_cb(kb, zip_kb_event, LV_EVENT_ALL, nullptr);
 }
 
 /* ================= SETTINGS ================= */
@@ -2287,7 +2624,14 @@ static void build_settings(void) {
   make_toggle(ts, 240, 5, &tog_snd, TG_SND, "Off");
 
   lv_obj_t *rv = make_row(list, STACK_INFO_H);
-  stack_name(rv, "Doorbell volume");
+  /* "Volume", the master volume (owner, 2026-12-09): a
+   * "Doorbell volume" naming was considered and CANCELLED the
+   * same day — this row is the one volume for all panel
+   * sounds, so it carries the plain name. (The row still
+   * shows the legacy "Doorbell volume" text in builds before
+   * this one; the doorbell screen itself is a separate
+   * preview page and keeps its name.) */
+  stack_name(rv, "Volume");
   set_val_vol = stack_value(rv, "70%");
   row_chev(rv);
   lv_obj_add_event_cb(rv, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_VOLUME);
@@ -2536,11 +2880,6 @@ static void build_pin(void) {
 }
 
 /* ================= VOICE (stub, as the YAML) ================= */
-static void voice_vol_cb(lv_event_t *e) {
-  lv_obj_t *s = lv_event_get_target_obj(e);
-  S.vol_pct = (int)lv_slider_get_value(s);
-  refresh_ui(true);
-}
 static void build_voice(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_VOICE] = scr;
@@ -2556,47 +2895,16 @@ static void build_voice(void) {
   lv_obj_set_scrollable(circ, false);
   Lctr(circ, &font_mic_big, C_CYAN, "\uE31D");
   LctrW(scr, 0, 224, 320, &font_b24, C_TEXT, "Voice assistant");
-  lv_obj_t *n = LctrW(scr, 30, 262, 260, &font_18, C_MUT,
+  Lnote_ctr(scr, 30, 262, 260,
       g_mic_connected
           ? "The SPH0645 microphone is connected."
           : "The SPH0645 microphone and speaker are not connected yet. The screen comes alive at the voice stage.");
-  lv_obj_set_style_text_align(n, LV_TEXT_ALIGN_CENTER, 0);
-  lv_label_set_long_mode(n, LV_LABEL_LONG_WRAP);
 
-  /* Volume Level slider — the owner's ONE-OFF exception
-   * (2026-12-09) to his no-sliders rule (2026-12-07): the
-   * ecobee voice screen carries a slider here and he wants
-   * the same on ours. It drives the SAME S.vol_pct as the
-   * Volume screen's steppers: a drag applies immediately and
-   * persists through the same gated save as every other edit,
-   * and refresh_ui keeps the two controls in sync both ways.
-   * ecobee styling: a thin track with a round knob. No speaker
-   * glyphs at the ends — neither the MSR subset nor font_icon
-   * carries a volume glyph, so the slider stays plain. */
-  LctrW(scr, 0, 336, 320, &font_b24, C_TEXT, "Volume Level");
-  lv_obj_t *sl = lv_slider_create(scr);
-  voice_vol_slider = sl;
-  lv_slider_set_range(sl, 0, 100);
-  lv_slider_set_value(sl, S.vol_pct, LV_ANIM_OFF);
-  lv_obj_set_size(sl, 232, 20);
-  lv_obj_set_pos(sl, 44, 368);
-  lv_obj_set_style_bg_color(sl, lv_color_hex(TOG_OFF), LV_PART_MAIN);
-  lv_obj_set_style_bg_opa(sl, LV_OPA_COVER, LV_PART_MAIN);
-  lv_obj_set_style_radius(sl, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-  lv_obj_set_style_border_width(sl, 0, LV_PART_MAIN);
-  lv_obj_set_style_shadow_width(sl, 0, LV_PART_MAIN);
-  lv_obj_set_style_pad_top(sl, 7, LV_PART_MAIN);
-  lv_obj_set_style_pad_bottom(sl, 7, LV_PART_MAIN);
-  lv_obj_set_style_bg_color(sl, C_CYAN, LV_PART_INDICATOR);
-  lv_obj_set_style_bg_opa(sl, LV_OPA_COVER, LV_PART_INDICATOR);
-  lv_obj_set_style_radius(sl, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
-  lv_obj_set_style_bg_color(sl, lv_color_hex(SEL_LIGHT), LV_PART_KNOB);
-  lv_obj_set_style_bg_opa(sl, LV_OPA_COVER, LV_PART_KNOB);
-  lv_obj_set_style_radius(sl, LV_RADIUS_CIRCLE, LV_PART_KNOB);
-  lv_obj_set_style_border_width(sl, 0, LV_PART_KNOB);
-  lv_obj_set_style_shadow_width(sl, 0, LV_PART_KNOB);
-  lv_obj_set_style_pad_all(sl, 7, LV_PART_KNOB);
-  lv_obj_add_event_cb(sl, voice_vol_cb, LV_EVENT_VALUE_CHANGED, nullptr);
+  /* No volume control here anymore (owner, 2026-12-09): the
+   * slider this screen carried for a few hours (PR #16) moved
+   * to Settings -> Volume when the owner consolidated all
+   * sound into the one master volume there. This screen is
+   * about the microphone and the assistant only. */
 
   make_bottom_bar(scr, 2);
 }
@@ -2649,6 +2957,7 @@ bool build_all_screens(void) {
     {SCR_ABOUT, build_about},       {SCR_STATS, build_stats},
     {SCR_PIN, build_pin},           {SCR_VOICE, build_voice},
     {SCR_DOOR, build_door},
+    {SCR_WIFIPW, build_wifipw},     {SCR_ZIP, build_zip},
   };
   for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
     steps[i].fn();
@@ -2801,6 +3110,23 @@ void refresh_ui(bool force) {
     mix(pin_lock_seconds());   /* countdown ticks the PIN screen every second */
     mix(sht_ok ? 1 : 0); mix(hum_ok ? 1 : 0); mix(tsl_ok ? 1 : 0);
     mix((long)(g_uptime_s / 60));
+    /* Wi-Fi / weather (2026-12-09): net.cpp mutates its
+     * globals asynchronously (a scan lands, a connect
+     * completes, a fetch returns), so they belong in the
+     * signature — otherwise the gate would sit on stale
+     * labels until the 30 s age cap. Strings fold in as a
+     * cheap character hash. */
+    mix(g_wifi_state); mix(g_scan_gen); mix(g_scan_count);
+    mix(g_wifi_rssi);
+    { const char *p; long h = 0;
+      for (p = g_wifi_ssid; *p; p++) h = h * 33 + (unsigned char)*p;
+      mix(h);
+      h = 0; for (p = g_wx_zip; *p; p++) h = h * 33 + (unsigned char)*p;
+      mix(h);
+      h = 0; for (p = g_wx.place; *p; p++) h = h * 33 + (unsigned char)*p;
+      mix(h); }
+    mix(g_wx.has ? 1 : 0); mix((long)lroundf(g_wx.temp_f));
+    mix(g_wx.code); mix(g_wx.hi_f); mix(g_wx.lo_f);
     g_age++;
     if (!force && act == g_page && sig == g_sig && g_age < 30) return;
     g_page = act; g_sig = sig; g_age = 0;
@@ -2864,6 +3190,11 @@ void refresh_ui(bool force) {
     if (hum_ok) snprintf(buf, sizeof(buf), "%.0f%%", hum);
     else snprintf(buf, sizeof(buf), "--%%");
     set_text_if(lbl_hum, buf);
+    /* outdoor temperature under the weather slot (net.cpp's
+     * Open-Meteo data; "--" until the first fetch) */
+    if (g_wx.has) snprintf(buf, sizeof(buf), "%.0f°", (double)g_wx.temp_f);
+    else snprintf(buf, sizeof(buf), "--");
+    set_text_if(lbl_main_wx, buf);
     set_text_if(lbl_main_prof, S.vac_on ? "Vacation" : prof_names[dprof]);
     { /* B4: the main digits and the standby digits are the same
        * string — one persistent buffer, set_text_static, no
@@ -3090,23 +3421,28 @@ void refresh_ui(bool force) {
     set_text_if(lbl_bright_val, buf);
     snprintf(buf, sizeof(buf), "%d%%", S.vol_pct);
     set_text_if(set_val_vol, buf);
-    snprintf(buf, sizeof(buf), "%d", S.vol_pct);
-    set_text_if(lbl_vol_val, buf);
-  }
-  if (act == g_scr[SCR_VOICE]) {
-    /* ---------- VOICE (slider follows S.vol_pct, e.g. after
-     * the Volume screen's steppers moved it) ---------- */
-    if (voice_vol_slider && lv_slider_get_value(voice_vol_slider) != S.vol_pct)
-      lv_slider_set_value(voice_vol_slider, S.vol_pct, LV_ANIM_OFF);
+    /* the Volume screen's slider follows S.vol_pct (it is the
+     * only writer while its screen is up, but a value restored
+     * at boot or changed elsewhere must land on the knob) */
+    if (act == g_scr[SCR_VOLUME] && vol_slider &&
+        lv_slider_get_value(vol_slider) != S.vol_pct)
+      lv_slider_set_value(vol_slider, S.vol_pct, LV_ANIM_OFF);
   }
   if (act == g_scr[SCR_WIFI] || act == g_scr[SCR_ABOUT] || act == g_scr[SCR_MENU]) {
-    /* ---------- WI-FI / ABOUT (no radio in this build) ---------- */
-    set_text_if(lbl_wifi_status, "Not used");
-    set_text_if(lbl_wifi_ssid, "—");
-    set_text_if(menu_val_wifi, "—");
-    set_text_if(lbl_wifi_ip, "—");
-    set_text_if(lbl_wifi_sig, "—");
-    set_text_if(about_ip, "—");
+    /* ---------- WI-FI / ABOUT (live radio state, net.cpp) ---------- */
+    int wst = g_wifi_state;
+    bool conn = (wst == WIFI_UI_CONNECTED || wst == WIFI_UI_CONNECTED_LIST);
+    set_text_if(lbl_wifi_status,
+                wst == WIFI_UI_SCANNING ? "Scanning..." :
+                wst == WIFI_UI_CONNECTING ? "Connecting..." :
+                conn ? "Connected" :
+                wst == WIFI_UI_FAILED ? "Connection failed" : "Not connected");
+    set_text_if(lbl_wifi_ssid, conn ? g_wifi_ssid : "—");
+    if (conn) { snprintf(buf, sizeof(buf), "%d dBm", g_wifi_rssi); set_text_if(lbl_wifi_sig, buf); }
+    else set_text_if(lbl_wifi_sig, "—");
+    set_text_if(lbl_wifi_ip, conn ? g_wifi_ip : "—");
+    set_text_if(menu_val_wifi, conn ? g_wifi_ssid : "Not connected");
+    set_text_if(about_ip, conn ? g_wifi_ip : "—");
     set_text_if(about_ver, "panel-fw 1.0");
     {
       uint32_t s = g_uptime_s;
@@ -3114,6 +3450,53 @@ void refresh_ui(bool force) {
       else if (s >= 3600) snprintf(buf, sizeof(buf), "%lu h %lu min", s / 3600, (s % 3600) / 60);
       else snprintf(buf, sizeof(buf), "%lu min", s / 60);
       set_text_if(about_up, buf);
+    }
+  }
+  if (act == g_scr[SCR_WIFI]) {
+    /* ---------- WI-FI screen dynamics (provisioning) ---------- */
+    int wst = g_wifi_state;
+    bool conn = (wst == WIFI_UI_CONNECTED || wst == WIFI_UI_CONNECTED_LIST);
+    /* entering the screen unconnected starts a scan by
+     * itself; a FAILED state is left alone so its error (and
+     * the user's place) survives until he acts */
+    if (wst == WIFI_UI_IDLE) net_request_scan();
+    bool show_err = (wst == WIFI_UI_FAILED) && g_wifi_err[0] != 0;
+    set_hidden_if(wifi_err_lbl, !show_err);
+    if (show_err) set_text_if(wifi_err_lbl, g_wifi_err);
+    set_text_if(wifi_act_val,
+                wst == WIFI_UI_SCANNING ? "Scanning..." :
+                wst == WIFI_UI_CONNECTING ? "Connecting..." :
+                conn ? "Change network" : "Scan again");
+    /* refill the result rows once per result set */
+    static int wifi_rows_gen = -1;
+    if (wifi_rows_gen != g_scan_gen) {
+      wifi_rows_gen = g_scan_gen;
+      for (int i = 0; i < g_scan_count && i < WIFI_SCAN_MAX; i++) {
+        set_text_if(wifi_row_ssid[i], g_scan[i].ssid);
+        snprintf(buf, sizeof(buf), "%d dBm · %s", g_scan[i].rssi,
+                 g_scan[i].secured ? "secured" : "open");
+        set_text_if(wifi_row_meta[i], buf);
+      }
+    }
+    bool show_list = g_scan_count > 0 && wst != WIFI_UI_CONNECTED;
+    for (int i = 0; i < WIFI_SCAN_MAX; i++)
+      set_hidden_if(wifi_rows[i], !(show_list && i < g_scan_count));
+  }
+  if (act == g_scr[SCR_WEATHER]) {
+    /* ---------- WEATHER (Open-Meteo via net.cpp) ---------- */
+    set_text_if(wx_zip_val, g_wx_zip[0] ? g_wx_zip : "Not set");
+    if (g_wx.has) {
+      snprintf(buf, sizeof(buf), "%.0f°", (double)g_wx.temp_f);
+      set_text_if(wx_temp, buf);
+      set_text_if(wx_cond, wx_condition_text(g_wx.code));
+      set_text_if(wx_place, g_wx.place);
+      snprintf(buf, sizeof(buf), "High %d° · Low %d°", g_wx.hi_f, g_wx.lo_f);
+      set_text_if(wx_hilo, buf);
+    } else {
+      set_text_if(wx_temp, "--");
+      set_text_if(wx_cond, g_wx_zip[0] ? "No data yet" : "Set ZIP code");
+      set_text_if(wx_place, "");
+      set_text_if(wx_hilo, "");
     }
   }
   if (act == g_scr[SCR_STATS]) {

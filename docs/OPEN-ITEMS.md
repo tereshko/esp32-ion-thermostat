@@ -92,10 +92,6 @@ what.
 
 - **Accordion submenus** — selections expand inline under the row
   (the ecobee pattern the owner specified); not yet implemented.
-- **Wi-Fi provisioning from the panel screen** — scan, pick, type the
-  password on the panel keyboard, store in NVS only. The Settings
-  Wi-Fi screen must be real provisioning, not a stub; not yet
-  implemented.
 - **HaloWatch spring animations** — approved as the motion reference
   (picker feel, transitions, list physics, rolling digits); not
   implemented (`research/HALOWATCH-NOTES.md`).
@@ -104,6 +100,23 @@ what.
 - **About version string** — "panel-fw 1.0" on the About screen vs
   "build 1.2" in the boot banner; cosmetic, still open
   (`../TODO-REVIEW-2026-12-07.md` LOW list).
+
+## Panel firmware — implemented in code, bench verification pending
+
+- **Wi-Fi provisioning from the panel screen** — implemented
+  2026-12-09 (`panel-fw/src/net.cpp`): async scan on the Wi-Fi
+  screen, pick a network, password on the panel keyboard,
+  credentials only in NVS (namespace `netcfg`); auto-connect on
+  boot, wrong-password / not-found states, a failed attempt never
+  overwrites the stored working pair. Bench verification pending:
+  connect to a real network, the wrong-password case, and the
+  free-heap watch — the radio stack's RAM appetite against the
+  panel's tight internal heap is the one unmeasured risk.
+- **Weather by ZIP (Open-Meteo)** — implemented with the same
+  build: ZIP in NVS, geocoding + forecast, no API key, refresh
+  every 30 min while connected; the Weather screen and the main
+  screen's weather slot show the result. Bench verification
+  pending together with Wi-Fi.
 
 ## Process state
 

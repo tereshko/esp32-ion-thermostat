@@ -15,6 +15,7 @@
 #include <png.h>
 
 #include "ui.h"
+#include "net.h"
 
 SerialClass Serial;
 EspClass ESP;
@@ -25,6 +26,42 @@ float g_hum = NAN;
 float g_lux = NAN;
 bool g_tsl_ok = false;
 uint32_t g_uptime_s = 7 * 60;
+
+/* ---- net stubs (harness only) ----
+ * The firmware's net.cpp needs a radio; the harness defines
+ * the same globals + commands with canned data so the Wi-Fi
+ * list, password keypad and weather screens can be framed:
+ * four networks (one open, one with a 31-char SSID to prove
+ * the CLIP path) and a full weather reading for ZIP 10301. */
+volatile int g_wifi_state = WIFI_UI_LIST;
+char g_wifi_ssid[33] = "";
+char g_wifi_ip[16] = "";
+int g_wifi_rssi = 0;
+char g_wifi_err[48] = "";
+ScanNet g_scan[WIFI_SCAN_MAX] = {
+    {"HomeNet-5G", -52, true},
+    {"xfinitywifi", -71, false},
+    {"HomeNetworkWithVeryLongName5GHz", -66, true},
+    {"NETGEAR-Guest", -83, true},
+};
+volatile int g_scan_count = 4;
+volatile int g_scan_gen = 1;
+WeatherData g_wx = {true, 54.4f, 61, 44, 2, "Staten Island, New York"};
+char g_wx_zip[6] = "10301";
+void net_request_scan(void) {}
+void net_request_connect(const char *, const char *) {}
+void net_set_zip(const char *) {}
+const char *wx_condition_text(int code) {
+  if (code == 0) return "Clear";
+  if (code == 1 || code == 2) return "Partly cloudy";
+  if (code == 3) return "Cloudy";
+  if (code == 45 || code == 48) return "Fog";
+  if (code >= 51 && code <= 57) return "Drizzle";
+  if ((code >= 61 && code <= 67) || (code >= 80 && code <= 82)) return "Rain";
+  if ((code >= 71 && code <= 77) || code == 85 || code == 86) return "Snow";
+  if (code >= 95) return "Thunderstorm";
+  return "Cloudy";
+}
 
 void pin_code_save(const char *code) {
   if (code) std::strncpy(g_pin_code, code, sizeof(g_pin_code) - 1);
@@ -178,13 +215,24 @@ int main(int argc, char **argv) {
   if (!render_screen(SCR_FAN, out_dir + "/fan.png")) return 18;
   S.fan_mode = 1;
   if (!render_screen(SCR_FAN, out_dir + "/fan_on.png")) return 19;
-  /* Voice screen check (2026-12-09): the volume slider the
-   * owner approved as a one-off exception lives only here, so
-   * the frame set needs the screen to inspect it. */
+  /* Voice screen check (2026-12-09): the frame proves the
+   * volume slider is GONE from this screen — the owner
+   * consolidated volume into Settings -> Volume the same day
+   * the PR #16 slider landed here. The volume.png frame above
+   * carries the slider now. */
   if (!render_screen(SCR_VOICE, out_dir + "/voice.png")) return 21;
   /* Profile editor check (2026-12-09): the Heat/Cool pair
    * block's vertical centering is measured on this frame, so
    * the frame set needs the screen. */
   if (!render_screen(SCR_PROFEDIT, out_dir + "/profedit.png")) return 22;
+  /* Wi-Fi password keypad (2026-12-09): aimed at the first
+   * stub network, so the frame shows the target SSID over the
+   * keyboard. The wifi.png frame above shows the stub scan
+   * list (state LIST, four networks). */
+  wifi_pw_open("HomeNet-5G");
+  if (!render_screen(SCR_WIFIPW, out_dir + "/wifipw.png")) return 23;
+  /* Weather ZIP keypad (2026-12-09): the numeric keyboard
+   * screen behind the Weather screen's ZIP row. */
+  if (!render_screen(SCR_ZIP, out_dir + "/zip.png")) return 24;
   return 0;
 }

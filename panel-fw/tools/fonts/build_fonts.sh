@@ -44,4 +44,5 @@ gen Nunito-700.ttf 16 font_m20
 gen Nunito-700.ttf 20 font_m24
 gen Nunito-700.ttf 28 font_title
 gen Nunito-500.ttf 18 font_value
+gen Nunito-400.ttf 16 font_note
 echo "text fonts regenerated at bpp 8 with gamma 0.85"

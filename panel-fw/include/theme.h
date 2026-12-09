@@ -3,11 +3,22 @@
  * 2026-12-08/09): FROZEN FONT SET, STACKED ROWS, NO TICKER.
  *
  * The font inventory of this UI is FIXED and finite: the role
- * fonts (F_CAPTION / F_VALUE / F_BODY / F_TITLE / F_SET), the
- * display numeral fonts, and the MSR icon set — plus the
- * legacy subsets already in src/fonts that existing screens
- * still reference. That set is CLOSED: no new fonts, no
- * one-off sizes, no per-screen typefaces.
+ * fonts (F_CAPTION / F_NOTE / F_VALUE / F_BODY / F_TITLE /
+ * F_SET), the display numeral fonts, and the MSR icon set —
+ * plus the legacy subsets already in src/fonts that existing
+ * screens still reference. That set is CLOSED: no new fonts,
+ * no one-off sizes, no per-screen typefaces. (F_NOTE was
+ * added to the set by the owner himself, 2026-12-09.)
+ *
+ * Text roles (owner, as amended 2026-12-09):
+ *   caption 18/400   short captions and hints (font_caption)
+ *   note    16/400   wrapped explanatory footnotes and note
+ *                    paragraphs (font_note) — the small print
+ *   value   18/500   row values (font_value)
+ *   body    22/600   row names (font_body)
+ *   title   28/700   screen titles (font_title)
+ *   set     40/700   setpoint digits (font_set)
+ * plus the display numeral fonts and the MSR icon set.
  *
  * Row layout (owner, 2026-12-08/09 — the ecobee pattern):
  * list rows are TWO-LINE STACKED. The name sits on its own
@@ -34,10 +45,24 @@
  * that constant traffic is what made transfer glitches
  * visible (external review 2026-12-08).
  *
- * One more recorded exception: the Voice screen's volume
- * SLIDER (owner, 2026-12-09) is a one-off exception to the
- * no-sliders rule (2026-12-07). Every other adjustment on
- * this panel is steppers.
+ * Sliders (owner, 2026-12-09, as consolidated the same day):
+ * the no-sliders rule (2026-12-07) has exactly ONE slider —
+ * the master Volume slider on the Settings -> Volume screen.
+ * It spent a few hours on the Voice screen first; the owner
+ * then consolidated all volume into Settings -> Volume (one
+ * volume for every sound the panel makes), and the Voice
+ * screen's slider was removed again. Every other adjustment
+ * on this panel is steppers.
+ *
+ * Comfort coupling (owner, 2026-12-09): the DISPLAYED comfort
+ * profile is DERIVED (see derived_profile() in ui.cpp) —
+ * Vacation wins; a non-Auto mode shows Manual; in Auto the
+ * live pair is matched against the stored profile pairs.
+ * Picking a profile loads its pair and forces Auto. Picking
+ * "Manual" in the comfort picker is the one explicit way to
+ * LEAVE a profile without changing temperatures: it sets the
+ * system mode to Off, which makes the derivation show Manual
+ * until the user picks Heat/Cool (or a profile) himself.
  *
  * Everything else about the visuals stays frozen: palette,
  * icons and the non-row layouts do not change.
@@ -131,7 +156,8 @@
 #define STANDBY_BG 0x000000
 
 /* ================= text roles (report 03 section 5) =================
- * F_CAPTION  18/400  footnotes, hints          (font_caption)
+ * F_CAPTION  18/400  short captions, hints     (font_caption)
+ * F_NOTE     16/400  wrapped footnotes / note paragraphs (font_note)
  * F_VALUE    18/500  row values                (font_value)
  * F_BODY     22/600  row names                 (font_body)
  * F_TITLE    28/700  screen titles             (font_title)
@@ -140,6 +166,7 @@
  * Display numerals outside these roles (standby clock, Weather,
  * the single Adjust value) keep their legacy light fonts. */
 #define F_CAPTION (&font_caption)
+#define F_NOTE    (&font_note)
 #define F_VALUE   (&font_value)
 #define F_BODY    (&font_body)
 #define F_TITLE   (&font_title)

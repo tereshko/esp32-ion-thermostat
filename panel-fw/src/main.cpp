@@ -4,8 +4,11 @@
  * No ESPHome.
  * Full port of firmware/panel-ui-s3.yaml (22 screens).
  *
- * No Wi-Fi / HA / OTA (owner's rule): flashing by USB, all state is
- * local (NVS). Sensors are real: SHT40 (0x44) and TSL2591 (0x29)
+ * No HA / OTA: flashing is by USB, all state is local (NVS).
+ * Wi-Fi exists since 2026-12-09 for exactly two jobs, both in
+ * src/net.cpp: provisioning from the panel screen (credentials
+ * only in NVS) and the Open-Meteo weather fetch. Sensors are
+ * real: SHT40 (0x44) and TSL2591 (0x29)
  * on the aux I2C bus (SDA GPIO15, SCL GPIO16). Without a clock
  * source, time-dependent behavior stays inert — same as the ESPHome
  * build behaved while its SNTP clock was invalid.
@@ -82,6 +85,7 @@
 #include <lvgl.h>
 #include <math.h>
 #include "ui.h"
+#include "net.h"
 
 /* ================= display output path selection =================
  * 1 (default): esp_lcd SPI DMA flush at PANEL_LCD_SPI_HZ —
@@ -1387,6 +1391,13 @@ void setup(void) {
   validate_state();
   Serial.printf("[panel-fw][cp] state loaded\n");
 
+  /* Radio (2026-12-09): loads the stored network + ZIP from
+   * its own NVS namespace and starts the auto-connect if a
+   * network is stored. net_loop() polls the machine from
+   * loop(); the UI only reads net.cpp's globals. */
+  net_init();
+  Serial.printf("[panel-fw][cp] net ready\n");
+
 #if PANEL_FLUSH_ESP_LCD_DMA
   bl_ledc_init();                        /* GPIO11 PWM ready, duty 0 until panel init */
   ft6336_init();                         /* touch: raw FT6336 on Wire (SDA 8, SCL 9) */
@@ -1548,6 +1559,11 @@ void loop(void) {
 #endif
 
   sht_cycle(now);
+
+  /* Wi-Fi / weather state machine (net.cpp): async scan and
+   * connect polls plus the 30-minute fetch cadence. Runs
+   * every pass; each pass does at most one short step. */
+  net_loop();
 
   if (now - t_refresh >= 1000) {
     t_refresh = now;

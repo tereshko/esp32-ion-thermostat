@@ -1,0 +1,437 @@
+/* Panel networking implementation — see net.h for the design.
+ *
+ * State machine, polled from loop() via net_loop(). Two jobs:
+ * Wi-Fi provisioning (scan / connect, credentials in NVS only)
+ * and the Open-Meteo weather fetch (ZIP -> geocode -> forecast,
+ * every 30 min while connected).
+ *
+ * NVS: Preferences namespace "netcfg", keys "ssid", "pass",
+ * "zip". The password is written ONLY after a connect with it
+ * has succeeded — a failed attempt never overwrites the stored
+ * working pair — and it is never printed to Serial. */
+#include "net.h"
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <Preferences.h>
+#include <string.h>
+#include <stdlib.h>
+#include <math.h>
+
+volatile int g_wifi_state = WIFI_UI_IDLE;
+char g_wifi_ssid[33] = "";
+char g_wifi_ip[16] = "";
+int  g_wifi_rssi = 0;
+char g_wifi_err[48] = "";
+
+ScanNet g_scan[WIFI_SCAN_MAX];
+volatile int g_scan_count = 0;
+volatile int g_scan_gen = 0;
+
+WeatherData g_wx = {false, 0.0f, 0, 0, 0, ""};
+char g_wx_zip[6] = "";
+
+static void wx_on_connect(void);   /* weather section below */
+
+/* ---------------- stored + attempted credentials ---------------- */
+static char stored_ssid[33] = "";
+static char stored_pass[65] = "";
+static char att_ssid[33] = "";
+static char att_pass[65] = "";
+static bool have_stored = false;
+
+static Preferences netprefs;
+
+static void store_credentials(const char *ssid, const char *pass) {
+  if (netprefs.begin("netcfg", false)) {
+    netprefs.putString("ssid", ssid);
+    netprefs.putString("pass", pass);
+    netprefs.end();
+  }
+  snprintf(stored_ssid, sizeof(stored_ssid), "%s", ssid);
+  snprintf(stored_pass, sizeof(stored_pass), "%s", pass);
+  have_stored = true;
+  Serial.printf("[net] credentials stored for \"%s\"\n", ssid);
+}
+
+/* ---------------- connect bookkeeping ---------------- */
+static uint32_t conn_t0 = 0;          /* attempt start (millis) */
+static bool     conn_active = false;  /* an attempt is in flight */
+static bool     fb_pending = false;   /* silent fallback to the
+                                       * stored pair is scheduled */
+static uint32_t fb_at = 0;
+static bool     fb_active = false;    /* fallback attempt running */
+static uint32_t fb_t0 = 0;
+static uint32_t lost_since = 0;       /* CONNECTED but link down
+                                       * since this millis, 0 = up */
+
+/* Last STA-disconnected reason from the WiFi event handler:
+ * distinguishes a wrong password (auth failure) from a network
+ * that simply is not there. */
+static volatile int last_disc_reason = 0;
+static void on_wifi_event(WiFiEvent_t ev, WiFiEventInfo_t info) {
+  if (ev == ARDUINO_EVENT_WIFI_STA_DISCONNECTED)
+    last_disc_reason = info.wifi_sta_disconnected.reason;
+}
+
+static void begin_attempt(const char *ssid, const char *pass) {
+  snprintf(att_ssid, sizeof(att_ssid), "%s", ssid);
+  snprintf(att_pass, sizeof(att_pass), "%s", pass);
+  last_disc_reason = 0;
+  if (pass && pass[0]) WiFi.begin(ssid, pass);
+  else WiFi.begin(ssid);
+  conn_t0 = millis();
+  conn_active = true;
+}
+
+static void connect_succeeded(void) {
+  conn_active = false;
+  fb_pending = false;
+  fb_active = false;
+  lost_since = 0;
+  g_wifi_err[0] = 0;
+  snprintf(g_wifi_ssid, sizeof(g_wifi_ssid), "%s", att_ssid);
+  g_wifi_state = WIFI_UI_CONNECTED;
+  /* Store on success only (see the file header). The boot /
+   * fallback attempts carry the stored pair itself, so this
+   * writes only when the pair actually changed. */
+  if (!have_stored || strcmp(att_ssid, stored_ssid) != 0 ||
+      strcmp(att_pass, stored_pass) != 0)
+    store_credentials(att_ssid, att_pass);
+  Serial.printf("[net] connected to \"%s\"\n", att_ssid);
+  wx_on_connect();
+}
+
+static void connect_failed(const char *why) {
+  conn_active = false;
+  snprintf(g_wifi_err, sizeof(g_wifi_err), "%s", why);
+  g_wifi_state = WIFI_UI_FAILED;
+  Serial.printf("[net] connect to \"%s\" failed: %s\n", att_ssid, why);
+  /* If the user just mistyped a password for some OTHER
+   * network, the panel lost the working connection too
+   * (WiFi.begin drops it). Silently restore the stored pair
+   * once, after a short pause; the FAILED state (and its
+   * error text) stays on screen meanwhile, and clears only
+   * if the restore actually lands. */
+  if (have_stored && strcmp(att_ssid, stored_ssid) != 0) {
+    fb_pending = true;
+    fb_at = millis() + 3000;
+  }
+}
+
+static const char *failure_text(void) {
+  int st = WiFi.status();
+  if (last_disc_reason == 201 || st == WL_NO_SSID_AVAIL)
+    return "Network not found";
+  if (last_disc_reason == 202 || last_disc_reason == 15 ||
+      last_disc_reason == 2 || st == WL_CONNECT_FAILED)
+    return "Wrong password";
+  return "Connection timed out";
+}
+
+/* ---------------- weather ----------------
+ * Open-Meteo, free and key-less. Two short HTTPS GETs per
+ * cycle: geocoding (ZIP -> coordinates + place name, cached
+ * per ZIP in RAM) and the forecast (current + today's
+ * high/low). A cycle is due on connect, on ZIP change, and
+ * every 30 min while connected; a failed attempt keeps the
+ * last good data and retries on the next cycle. */
+static bool     wx_due = false;
+static uint32_t wx_last_attempt = 0;
+static char     wx_coord_zip[6] = "";
+static double   wx_lat = 0.0, wx_lon = 0.0;
+static int      wx_step = 0;          /* 0 idle, 1 geocode, 2 forecast */
+
+static void wx_on_connect(void) { wx_due = true; }
+
+void net_set_zip(const char *zip) {
+  char z[6];
+  snprintf(z, sizeof(z), "%s", zip ? zip : "");
+  if (strcmp(z, g_wx_zip) == 0) return;
+  snprintf(g_wx_zip, sizeof(g_wx_zip), "%s", z);
+  if (netprefs.begin("netcfg", false)) {
+    netprefs.putString("zip", g_wx_zip);
+    netprefs.end();
+  }
+  Serial.printf("[net] ZIP set to %s\n", g_wx_zip);
+  wx_due = true;   /* refetch; the geocode cache keys on the ZIP */
+}
+
+/* TLS without certificate verification — acceptable HERE and
+ * only here: the weather request carries no credentials and
+ * its response is public data displayed as numbers. Never use
+ * setInsecure() for anything that carries the Wi-Fi password
+ * or any other secret; the password never leaves the panel. */
+static bool http_get(const char *url, String &body) {
+  WiFiClientSecure client;
+  client.setInsecure();   /* weather only — see the note above */
+  HTTPClient http;
+  http.setTimeout(10000);
+  if (!http.begin(client, url)) return false;
+  int code = http.GET();
+  if (code != HTTP_CODE_OK) {
+    Serial.printf("[net] GET failed: HTTP %d\n", code);
+    http.end();
+    return false;
+  }
+  body = http.getString();
+  http.end();
+  return true;
+}
+
+/* Small hand-rolled extractors: the two responses are tiny and
+ * their shape is fixed by the query, so a full JSON parser
+ * would be dead weight. Each finds "key" and parses the value
+ * right after it, optionally starting the search at a section
+ * marker (the forecast body repeats field names across
+ * sections: current first, then daily). */
+static bool json_num(const char *json, const char *from, const char *key, double *out) {
+  const char *base = from ? strstr(json, from) : json;
+  if (!base) return false;
+  char pat[40];
+  snprintf(pat, sizeof(pat), "\"%s\":", key);
+  const char *p = strstr(base, pat);
+  if (!p) return false;
+  *out = strtod(p + strlen(pat), nullptr);
+  return true;
+}
+static bool json_arr_num(const char *json, const char *key, double *out) {
+  char pat[40];
+  snprintf(pat, sizeof(pat), "\"%s\":[", key);
+  const char *p = strstr(json, pat);
+  if (!p) return false;
+  *out = strtod(p + strlen(pat), nullptr);
+  return true;
+}
+static bool json_str(const char *json, const char *key, char *out, size_t outsz) {
+  char pat[40];
+  snprintf(pat, sizeof(pat), "\"%s\":\"", key);
+  const char *p = strstr(json, pat);
+  if (!p) return false;
+  p += strlen(pat);
+  size_t n = 0;
+  while (*p && *p != '"' && n + 1 < outsz) out[n++] = *p++;
+  out[n] = 0;
+  return n > 0;
+}
+
+static void wx_fetch_step(void) {
+  char url[288];
+  if (wx_step == 1) {
+    /* geocoding: postal-code search, first result wins */
+    snprintf(url, sizeof(url),
+             "https://geocoding-api.open-meteo.com/v1/search?name=%s&count=1&language=en&format=json",
+             g_wx_zip);
+    String body;
+    if (!http_get(url, body)) { wx_step = 0; return; }
+    double lat, lon;
+    char name[24], admin1[20];
+    if (!json_num(body.c_str(), "\"results\"", "latitude", &lat) ||
+        !json_num(body.c_str(), "\"results\"", "longitude", &lon) ||
+        !json_str(body.c_str(), "name", name, sizeof(name))) {
+      Serial.printf("[net] geocode: no result for ZIP %s\n", g_wx_zip);
+      wx_step = 0;
+      return;
+    }
+    if (!json_str(body.c_str(), "admin1", admin1, sizeof(admin1)))
+      admin1[0] = 0;
+    wx_lat = lat;
+    wx_lon = lon;
+    snprintf(wx_coord_zip, sizeof(wx_coord_zip), "%s", g_wx_zip);
+    if (admin1[0]) snprintf(g_wx.place, sizeof(g_wx.place), "%s, %s", name, admin1);
+    else snprintf(g_wx.place, sizeof(g_wx.place), "%s", name);
+    wx_step = 2;
+    return;
+  }
+  if (wx_step == 2) {
+    snprintf(url, sizeof(url),
+             "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
+             "&current=temperature_2m,weather_code"
+             "&daily=temperature_2m_max,temperature_2m_min"
+             "&temperature_unit=fahrenheit&timezone=auto&forecast_days=1",
+             wx_lat, wx_lon);
+    String body;
+    if (!http_get(url, body)) { wx_step = 0; return; }
+    double t, hi, lo, code;
+    if (!json_num(body.c_str(), "\"current\":{", "temperature_2m", &t) ||
+        !json_num(body.c_str(), "\"current\":{", "weather_code", &code) ||
+        !json_arr_num(body.c_str(), "temperature_2m_max", &hi) ||
+        !json_arr_num(body.c_str(), "temperature_2m_min", &lo)) {
+      Serial.printf("[net] forecast: unparseable body\n");
+      wx_step = 0;
+      return;
+    }
+    g_wx.temp_f = (float)t;
+    g_wx.hi_f = (int)lround(hi);
+    g_wx.lo_f = (int)lround(lo);
+    g_wx.code = (int)code;
+    g_wx.has = true;
+    wx_step = 0;
+    Serial.printf("[net] weather: %s %.0f F, code %d, hi %d lo %d\n",
+                  g_wx.place, (double)g_wx.temp_f, g_wx.code, g_wx.hi_f, g_wx.lo_f);
+  }
+}
+
+const char *wx_condition_text(int code) {
+  /* WMO weather codes, grouped to the panel's words. */
+  if (code == 0) return "Clear";
+  if (code == 1 || code == 2) return "Partly cloudy";
+  if (code == 3) return "Cloudy";
+  if (code == 45 || code == 48) return "Fog";
+  if (code >= 51 && code <= 57) return "Drizzle";
+  if ((code >= 61 && code <= 67) || (code >= 80 && code <= 82)) return "Rain";
+  if ((code >= 71 && code <= 77) || code == 85 || code == 86) return "Snow";
+  if (code >= 95) return "Thunderstorm";
+  return "Cloudy";
+}
+
+/* ---------------- commands ---------------- */
+static int scan_target = WIFI_UI_LIST;   /* where a finished
+                                          * scan lands */
+
+void net_request_scan(void) {
+  int st = g_wifi_state;
+  if (st == WIFI_UI_SCANNING || st == WIFI_UI_CONNECTING) return;
+  g_wifi_err[0] = 0;
+  scan_target = (WiFi.status() == WL_CONNECTED) ? WIFI_UI_CONNECTED_LIST
+                                                : WIFI_UI_LIST;
+  WiFi.scanDelete();
+  int r = WiFi.scanNetworks(true, false);   /* async, hide hidden */
+  if (r == WIFI_SCAN_RUNNING || r >= 0) {
+    g_wifi_state = WIFI_UI_SCANNING;
+    Serial.printf("[net] scan started\n");
+  } else {
+    Serial.printf("[net] scan failed to start (%d)\n", r);
+  }
+}
+
+void net_request_connect(const char *ssid, const char *pass) {
+  if (!ssid || !ssid[0]) return;
+  fb_pending = false;
+  fb_active = false;
+  g_wifi_err[0] = 0;
+  begin_attempt(ssid, pass ? pass : "");
+  g_wifi_state = WIFI_UI_CONNECTING;
+  Serial.printf("[net] connecting to \"%s\"...\n", ssid);
+}
+
+/* ---------------- lifecycle ---------------- */
+void net_init(void) {
+  if (netprefs.begin("netcfg", true)) {
+    String s = netprefs.getString("ssid", "");
+    String p = netprefs.getString("pass", "");
+    String z = netprefs.getString("zip", "");
+    snprintf(stored_ssid, sizeof(stored_ssid), "%s", s.c_str());
+    snprintf(stored_pass, sizeof(stored_pass), "%s", p.c_str());
+    snprintf(g_wx_zip, sizeof(g_wx_zip), "%.5s", z.c_str());
+    netprefs.end();
+  }
+  have_stored = stored_ssid[0] != 0;
+  WiFi.mode(WIFI_STA);
+  WiFi.persistent(false);   /* credentials are ours (netcfg) */
+  WiFi.onEvent(on_wifi_event);
+  if (have_stored) {
+    Serial.printf("[net] auto-connect to stored \"%s\"\n", stored_ssid);
+    begin_attempt(stored_ssid, stored_pass);
+    g_wifi_state = WIFI_UI_CONNECTING;
+  } else {
+    Serial.printf("[net] no stored network; idle\n");
+  }
+  if (g_wx_zip[0]) Serial.printf("[net] ZIP %s\n", g_wx_zip);
+}
+
+void net_loop(void) {
+  uint32_t now = millis();
+  int st = g_wifi_state;
+
+  /* --- scan completion --- */
+  if (st == WIFI_UI_SCANNING) {
+    int r = WiFi.scanComplete();
+    if (r >= 0) {
+      int n = r < WIFI_SCAN_MAX ? r : WIFI_SCAN_MAX;
+      for (int i = 0; i < n; i++) {
+        snprintf(g_scan[i].ssid, sizeof(g_scan[i].ssid), "%s", WiFi.SSID(i).c_str());
+        g_scan[i].rssi = WiFi.RSSI(i);
+        g_scan[i].secured = WiFi.encryptionType(i) != WIFI_AUTH_OPEN;
+      }
+      g_scan_count = n;
+      g_scan_gen = g_scan_gen + 1;   /* volatile: no ++ */
+      WiFi.scanDelete();
+      g_wifi_state = scan_target;
+      Serial.printf("[net] scan done: %d networks\n", n);
+    } else if (r == WIFI_SCAN_FAILED) {
+      g_scan_count = 0;
+      g_scan_gen = g_scan_gen + 1;   /* volatile: no ++ */
+      g_wifi_state = (scan_target == WIFI_UI_CONNECTED_LIST)
+                         ? WIFI_UI_CONNECTED : WIFI_UI_IDLE;
+      Serial.printf("[net] scan failed\n");
+    }
+    return;   /* one radio job per pass is enough */
+  }
+
+  /* --- connect attempt in flight --- */
+  if (conn_active) {
+    if (WiFi.status() == WL_CONNECTED) { connect_succeeded(); return; }
+    if (now - conn_t0 >= 15000) connect_failed(failure_text());
+    return;
+  }
+
+  /* --- silent fallback to the stored pair --- */
+  if (fb_pending && (int32_t)(now - fb_at) >= 0) {
+    fb_pending = false;
+    last_disc_reason = 0;
+    if (stored_pass[0]) WiFi.begin(stored_ssid, stored_pass);
+    else WiFi.begin(stored_ssid);
+    fb_active = true;
+    fb_t0 = now;
+    Serial.printf("[net] restoring stored \"%s\"\n", stored_ssid);
+    return;
+  }
+  if (fb_active) {
+    if (WiFi.status() == WL_CONNECTED) {
+      snprintf(att_ssid, sizeof(att_ssid), "%s", stored_ssid);
+      connect_succeeded();
+    } else if (now - fb_t0 >= 15000) {
+      fb_active = false;   /* stay FAILED; the error stands */
+      Serial.printf("[net] restore failed; staying unconnected\n");
+    }
+    return;
+  }
+
+  /* --- link supervision + facts while connected --- */
+  if (st == WIFI_UI_CONNECTED || st == WIFI_UI_CONNECTED_LIST) {
+    if (WiFi.status() == WL_CONNECTED) {
+      lost_since = 0;
+      g_wifi_rssi = WiFi.RSSI();
+      char ip[16];
+      snprintf(ip, sizeof(ip), "%s", WiFi.localIP().toString().c_str());
+      if (strcmp(ip, g_wifi_ip) != 0)
+        snprintf(g_wifi_ip, sizeof(g_wifi_ip), "%s", ip);
+    } else {
+      if (!lost_since) lost_since = now;
+      if (now - lost_since >= 5000 && have_stored) {
+        /* the router blinked: one auto-reconnect with the
+         * stored pair; its failure lands in FAILED below via
+         * the normal attempt path */
+        Serial.printf("[net] link lost; reconnecting\n");
+        begin_attempt(stored_ssid, stored_pass);
+        g_wifi_state = WIFI_UI_CONNECTING;
+      }
+      return;
+    }
+  }
+
+  /* --- weather cadence --- */
+  if ((g_wifi_state == WIFI_UI_CONNECTED ||
+       g_wifi_state == WIFI_UI_CONNECTED_LIST) && g_wx_zip[0]) {
+    if (wx_step == 0 &&
+        (wx_due || now - wx_last_attempt >= 30UL * 60UL * 1000UL)) {
+      wx_due = false;
+      wx_last_attempt = now;
+      wx_step = (strcmp(wx_coord_zip, g_wx_zip) == 0) ? 2 : 1;
+    }
+    if (wx_step != 0) wx_fetch_step();
+  }
+}
