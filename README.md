@@ -46,7 +46,11 @@ below.
   Assistant.
 - **Wall panel (`panel-fw/`): in bench testing.** ESP32-S3 + LVGL UI
   running on local state and the panel's own sensors (no bus link yet);
-  display output runs on the esp_lcd SPI DMA path at 80 MHz.
+  display output runs on the esp_lcd SPI DMA path, designed for
+  80 MHz. The tree currently carries a diagnostic configuration
+  (since 2026-12-08, display-corruption investigation): the SPI
+  clock is set to 40 MHz (`PANEL_LCD_SPI_HZ` in
+  `panel-fw/src/main.cpp`) and the build uses -Os instead of -O2.
 - **Not built yet:** the failover/shadow takeover (designed in the wiki)
   and the panel's bus link. Open decisions and review findings are
   tracked in [`TODO-REVIEW-2026-12-05.md`](TODO-REVIEW-2026-12-05.md)
