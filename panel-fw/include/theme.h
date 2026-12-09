@@ -12,9 +12,16 @@
  * Row layout (owner, 2026-12-08/09 — the ecobee pattern):
  * list rows are TWO-LINE STACKED. The name sits on its own
  * line; the value or the control sits under it at full width.
- * Row text roles: F_BODY at 22 px (names), F_VALUE at 20 px
- * (values) — the sizes the owner picked from side-by-side
- * renders (variant A, 2026-12-09).
+ * Row text roles: F_BODY at 22 px (names), F_VALUE at 18 px
+ * (values) — names at the size the owner picked from
+ * side-by-side renders (variant A, 2026-12-09); values
+ * dropped 20 -> 18 the same day, judged on the physical
+ * panel. ONE exception to the stack (owner, 2026-12-09):
+ * TOGGLE rows are SINGLE-LINE — label left, the On/Off pill
+ * at the right on the same line. The two-line stack applies
+ * to info values, menu status lines and stepper labels;
+ * a lone pill under a label read as wasted height on the
+ * bench.
  *
  * NO SCROLLING TEXT ANYWHERE (owner, 2026-12-09): no label in
  * this UI runs a ticker. Text fits by construction — stacked
@@ -125,7 +132,7 @@
 
 /* ================= text roles (report 03 section 5) =================
  * F_CAPTION  18/400  footnotes, hints          (font_caption)
- * F_VALUE    20/500  row values                (font_value)
+ * F_VALUE    18/500  row values                (font_value)
  * F_BODY     22/600  row names                 (font_body)
  * F_TITLE    28/700  screen titles             (font_title)
  * F_SET      40/700  setpoint digits (Adjust dual pair) (font_set)
