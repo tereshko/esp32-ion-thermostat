@@ -112,6 +112,28 @@ what.
   connect to a real network, the wrong-password case, and the
   free-heap watch — the radio stack's RAM appetite against the
   panel's tight internal heap is the one unmeasured risk.
+  **Reset on entering the Wi-Fi screen (bench, PR #20):** black
+  screen → reboot → main screen. A read-only audit
+  (`WIFI-CRASH-AUDIT-2026-12-09.md` in the working notes) ranked
+  the cause as the weather task running a TLS fetch concurrently
+  with the entry-triggered scan; brownout remains the alternative
+  only a Serial banner can confirm (boot banner `reset reason`:
+  4 = panic, 9 = brownout). **Fix (2026-12-09):** a strict radio
+  discipline in `net.cpp` per the owner's rule — no network
+  operations beyond getting connected while the status is not
+  Connected; a weather cycle is issued only from the
+  connected-idle state (link up, no scan/connect/restore in
+  flight, nothing queued), the 30-minute cadence counts only
+  connected time, and a scan/connect requested during a fetch
+  queues behind it while the fetch yields at its own checkpoints
+  (before the cycle, between its two GETs) — the two radio jobs
+  never overlap. The fetch task's stack went 8 KB → 16 KB and
+  its stack high-water mark is printed in the `[net] weather:`
+  line. Bench verification pending: the reset must not recur
+  (enter Wi-Fi right after a boot-connect, repeatedly, and sit
+  on the screen through a weather cycle); if a reset somehow
+  persists, the boot banner's reset-reason line is the evidence
+  (9 = brownout = bench power, not code).
 - **Weather by ZIP (Open-Meteo)** — implemented with the same
   build: ZIP in NVS, geocoding + forecast, no API key, refresh
   every 30 min while connected; the Weather screen and the main

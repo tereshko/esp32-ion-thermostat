@@ -8,7 +8,19 @@
  * NVS: Preferences namespace "netcfg", keys "ssid", "pass",
  * "zip". The password is written ONLY after a connect with it
  * has succeeded — a failed attempt never overwrites the stored
- * working pair — and it is never printed to Serial. */
+ * working pair — and it is never printed to Serial.
+ *
+ * RADIO DISCIPLINE (owner rule, 2026-12-09): while the Wi-Fi
+ * status is not Connected the firmware performs NO network
+ * operations beyond getting connected — weather exists only on
+ * top of an established connection. Scan, connect and restore
+ * are the priority jobs; a weather fetch never overlaps them.
+ * If a fetch is in flight when a scan/connect is requested,
+ * the request is queued and the fetch is asked to yield at its
+ * own checkpoints (before the cycle and between its two GETs);
+ * the queued job starts the moment the cycle ends. One owner:
+ * this file's loop-task state machine — the fetch task only
+ * executes a fully-issued cycle and publishes its result. */
 #include "net.h"
 
 #include <Arduino.h>
@@ -158,7 +170,20 @@ static const char *failure_text(void) {
  * can stall or reset the UI. If the task cannot be created
  * (heap), the fallback runs the cycle inline with the HTTP
  * timeout cut to 4 s: bounded under the watchdog — at worst
- * a shorter freeze, never a reset. */
+ * a shorter freeze, never a reset.
+ *
+ * PR #20's task still crashed the panel on the bench (black
+ * screen -> reboot -> main screen): the fetch ran a TLS
+ * handshake CONCURRENTLY with the scan that entering the
+ * Wi-Fi screen triggers — nothing gated the two radio jobs
+ * (audit: WIFI-CRASH-AUDIT-2026-12-09.md, candidate 1). The
+ * radio discipline in the file header now serialises them:
+ * a fetch is issued only from the connected-idle state, and
+ * a queued scan/connect makes the task yield at its own
+ * checkpoints. The task also got a 16 KB stack (TLS call
+ * chains are deep) and reports its stack high-water mark in
+ * the "[net] weather:" line, so the bench measures the
+ * margin instead of guessing it. */
 static bool     wx_due = false;
 static uint32_t wx_last_attempt = 0;
 
@@ -183,6 +208,14 @@ static TaskHandle_t  wx_task = nullptr;
 static bool          wx_task_failed = false;
 static WxCache       wx_fb_cache = {"", 0.0, 0.0, ""};  /* fallback cache */
 
+/* Radio discipline: loop -> task "a scan/connect wants the
+ * radio — yield at your next checkpoint". Set only together
+ * with a queued pending job (see the commands section), and
+ * cleared when the next cycle is issued. The task checks it
+ * before starting a cycle and between the cycle's two GETs;
+ * a TLS session is never torn down from the side. */
+static volatile bool wx_yield = false;
+
 static void wx_task_fn(void *arg) {
   (void)arg;
   static WxCache cache = {"", 0.0, 0.0, ""};
@@ -191,6 +224,15 @@ static void wx_task_fn(void *arg) {
     char zip[6];
     snprintf(zip, sizeof(zip), "%s", wx_req_zip);
     wx_req = false;
+    if (wx_yield) {
+      /* Checkpoint 1 (before the cycle): a priority radio
+       * job is queued behind this fetch — skip the cycle
+       * entirely and hand the radio over at once. */
+      Serial.printf("[net] weather cycle skipped: radio wanted\n");
+      wx_done_ok = false;
+      wx_done = true;
+      continue;
+    }
     WeatherData out;
     memset(&out, 0, sizeof(out));
     bool ok = wx_fetch_cycle(zip, &cache, &out, 10000);
@@ -300,6 +342,16 @@ static bool wx_fetch_cycle(const char *zip, WxCache *cache,
     if (admin1[0]) snprintf(cache->place, sizeof(cache->place), "%s, %s", name, admin1);
     else snprintf(cache->place, sizeof(cache->place), "%s", name);
   }
+  /* Checkpoint 2 (between the two GETs): a queued scan or
+   * connect takes the radio now. The geocode result stays in
+   * the cache, so the next cycle goes straight to the
+   * forecast. (On the inline-fallback path this flag cannot
+   * be set mid-pass — the requests ride the same task — so
+   * the check is a no-op there.) */
+  if (wx_yield) {
+    Serial.printf("[net] weather cycle yielded the radio\n");
+    return false;
+  }
   snprintf(out->place, sizeof(out->place), "%s", cache->place);
   snprintf(url, sizeof(url),
            "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
@@ -322,8 +374,22 @@ static bool wx_fetch_cycle(const char *zip, WxCache *cache,
   out->lo_f = (int)lround(lo);
   out->code = (int)code;
   out->has = true;
-  Serial.printf("[net] weather: %s %.0f F, code %d, hi %d lo %d\n",
-                out->place, (double)out->temp_f, out->code, out->hi_f, out->lo_f);
+  /* The fetch task reports its stack high-water mark (the
+   * least free stack seen since the task started, in the
+   * units uxTaskGetStackHighWaterMark returns) so the bench
+   * measures the TLS margin. The inline fallback runs in the
+   * loop task — not the fetch task — and omits it. */
+  unsigned hwm = 0;
+  if (wx_task && xTaskGetCurrentTaskHandle() == wx_task)
+    hwm = (unsigned)uxTaskGetStackHighWaterMark(nullptr);
+  if (hwm)
+    Serial.printf("[net] weather: %s %.0f F, code %d, hi %d lo %d, stack hwm %u\n",
+                  out->place, (double)out->temp_f, out->code, out->hi_f,
+                  out->lo_f, hwm);
+  else
+    Serial.printf("[net] weather: %s %.0f F, code %d, hi %d lo %d\n",
+                  out->place, (double)out->temp_f, out->code, out->hi_f,
+                  out->lo_f);
   return true;
 }
 
@@ -344,20 +410,34 @@ const char *wx_condition_text(int code) {
 static int scan_target = WIFI_UI_LIST;   /* where a finished
                                           * scan lands */
 
+/* Radio discipline, request side: a scan/connect requested
+ * while a weather fetch holds the radio is QUEUED here (the
+ * latest request wins) and the fetch is asked to yield via
+ * wx_yield; net_loop launches the queued job the moment the
+ * cycle ends. The UI state moves to SCANNING / CONNECTING at
+ * request time — from the user's side the job is in flight,
+ * it just starts a few seconds late in that rare overlap. */
+enum PendingJob { PJ_NONE, PJ_SCAN, PJ_CONNECT };
+static PendingJob pending_job = PJ_NONE;
+static char pend_ssid[33] = "";
+static char pend_pass[65] = "";
+static bool scan_launched = false;   /* scanNetworks() has
+                                      * actually been called
+                                      * for the current
+                                      * SCANNING state */
+
 void net_request_scan(void) {
   int st = g_wifi_state;
   if (st == WIFI_UI_SCANNING || st == WIFI_UI_CONNECTING) return;
   g_wifi_err[0] = 0;
   scan_target = (WiFi.status() == WL_CONNECTED) ? WIFI_UI_CONNECTED_LIST
                                                 : WIFI_UI_LIST;
-  WiFi.scanDelete();
-  int r = WiFi.scanNetworks(true, false);   /* async, hide hidden */
-  if (r == WIFI_SCAN_RUNNING || r >= 0) {
-    g_wifi_state = WIFI_UI_SCANNING;
-    Serial.printf("[net] scan started\n");
-  } else {
-    Serial.printf("[net] scan failed to start (%d)\n", r);
-  }
+  scan_launched = false;
+  pending_job = PJ_SCAN;
+  if (wx_inflight) wx_yield = true;
+  g_wifi_state = WIFI_UI_SCANNING;
+  Serial.printf("[net] scan requested%s\n",
+                wx_inflight ? " (queued behind the weather fetch)" : "");
 }
 
 void net_request_connect(const char *ssid, const char *pass) {
@@ -365,6 +445,17 @@ void net_request_connect(const char *ssid, const char *pass) {
   fb_pending = false;
   fb_active = false;
   g_wifi_err[0] = 0;
+  if (wx_inflight) {
+    snprintf(pend_ssid, sizeof(pend_ssid), "%s", ssid);
+    snprintf(pend_pass, sizeof(pend_pass), "%s", pass ? pass : "");
+    pending_job = PJ_CONNECT;
+    wx_yield = true;
+    g_wifi_state = WIFI_UI_CONNECTING;
+    Serial.printf("[net] connect to \"%s\" queued behind the weather fetch\n",
+                  ssid);
+    return;
+  }
+  pending_job = PJ_NONE;   /* a live connect supersedes a queued scan */
   begin_attempt(ssid, pass ? pass : "");
   g_wifi_state = WIFI_UI_CONNECTING;
   Serial.printf("[net] connecting to \"%s\"...\n", ssid);
@@ -399,8 +490,42 @@ void net_loop(void) {
   uint32_t now = millis();
   int st = g_wifi_state;
 
-  /* --- scan completion --- */
+  /* --- collect a finished weather cycle FIRST: several
+   * blocks below return early, and a queued radio job waits
+   * on wx_inflight clearing, which happens only here --- */
+  if (wx_done) {
+    wx_done = false;
+    wx_inflight = false;
+    if (wx_done_ok) g_wx = wx_done_data;
+  }
+
+  /* --- launch a connect queued behind the fetch --- */
+  if (pending_job == PJ_CONNECT && !wx_inflight) {
+    pending_job = PJ_NONE;
+    begin_attempt(pend_ssid, pend_pass);
+    Serial.printf("[net] connecting to \"%s\"...\n", pend_ssid);
+    st = g_wifi_state;
+  }
+
+  /* --- scan: launch (once the radio is free) + completion --- */
   if (st == WIFI_UI_SCANNING) {
+    if (!scan_launched) {
+      if (wx_inflight) return;   /* the fetch still holds the radio */
+      if (pending_job == PJ_SCAN) pending_job = PJ_NONE;
+      WiFi.scanDelete();
+      int r = WiFi.scanNetworks(true, false);   /* async, hide hidden */
+      if (r == WIFI_SCAN_RUNNING || r >= 0) {
+        scan_launched = true;
+        Serial.printf("[net] scan started\n");
+      } else {
+        Serial.printf("[net] scan failed to start (%d)\n", r);
+        g_scan_count = 0;
+        g_scan_gen = g_scan_gen + 1;
+        g_wifi_state = (scan_target == WIFI_UI_CONNECTED_LIST)
+                           ? WIFI_UI_CONNECTED : WIFI_UI_IDLE;
+      }
+      return;
+    }
     int r = WiFi.scanComplete();
     if (r >= 0) {
       int n = r < WIFI_SCAN_MAX ? r : WIFI_SCAN_MAX;
@@ -433,6 +558,7 @@ void net_loop(void) {
 
   /* --- silent fallback to the stored pair --- */
   if (fb_pending && (int32_t)(now - fb_at) >= 0) {
+    if (wx_inflight) return;   /* radio discipline: wait for the fetch */
     fb_pending = false;
     last_disc_reason = 0;
     if (stored_pass[0]) WiFi.begin(stored_ssid, stored_pass);
@@ -467,9 +593,19 @@ void net_loop(void) {
       if (now - lost_since >= 5000 && have_stored) {
         /* the router blinked: one auto-reconnect with the
          * stored pair; its failure lands in FAILED below via
-         * the normal attempt path */
+         * the normal attempt path. Radio discipline: if a
+         * weather fetch holds the radio (the link dropped
+         * under it), the reconnect queues behind it like any
+         * other connect. */
         Serial.printf("[net] link lost; reconnecting\n");
-        begin_attempt(stored_ssid, stored_pass);
+        if (wx_inflight) {
+          snprintf(pend_ssid, sizeof(pend_ssid), "%s", stored_ssid);
+          snprintf(pend_pass, sizeof(pend_pass), "%s", stored_pass);
+          pending_job = PJ_CONNECT;
+          wx_yield = true;
+        } else {
+          begin_attempt(stored_ssid, stored_pass);
+        }
         g_wifi_state = WIFI_UI_CONNECTING;
       }
       return;
@@ -477,25 +613,31 @@ void net_loop(void) {
   }
 
   /* --- weather cadence (the fetch itself runs in its own
-   * task — see the weather section header; this side only
-   * collects finished cycles and issues new ones) --- */
-  if (wx_done) {
-    wx_done = false;
-    wx_inflight = false;
-    if (wx_done_ok) g_wx = wx_done_data;
-  }
+   * task — see the weather section header; finished cycles
+   * are collected at the top of this function, this side
+   * only issues new ones). RADIO DISCIPLINE (owner rule,
+   * 2026-12-09): a cycle is issued ONLY from the
+   * connected-idle state — link up, no scan / connect /
+   * restore in flight, no radio job queued, no cycle already
+   * out. The 30-minute cadence is evaluated only here, i.e.
+   * it counts connected time; while disconnected nothing
+   * issues, nothing fires. --- */
   if ((g_wifi_state == WIFI_UI_CONNECTED ||
-       g_wifi_state == WIFI_UI_CONNECTED_LIST) && g_wx_zip[0] &&
-      !wx_inflight &&
+       g_wifi_state == WIFI_UI_CONNECTED_LIST) &&
+      WiFi.status() == WL_CONNECTED &&
+      !conn_active && !fb_active && !fb_pending &&
+      pending_job == PJ_NONE && !wx_inflight &&
+      g_wx_zip[0] &&
       (wx_due || now - wx_last_attempt >= 30UL * 60UL * 1000UL)) {
     wx_due = false;
+    wx_yield = false;
     wx_last_attempt = now;
     snprintf(wx_req_zip, sizeof(wx_req_zip), "%s", g_wx_zip);
     wx_inflight = true;
     if (!wx_task && !wx_task_failed) {
       /* created lazily on the first cycle, so the stack is
        * only spent once weather is actually in use */
-      if (xTaskCreatePinnedToCore(wx_task_fn, "wxfetch", 8192, nullptr,
+      if (xTaskCreatePinnedToCore(wx_task_fn, "wxfetch", 16384, nullptr,
                                   1, &wx_task, 0) != pdPASS) {
         wx_task = nullptr;
         wx_task_failed = true;
