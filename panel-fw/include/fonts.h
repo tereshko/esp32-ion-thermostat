@@ -87,7 +87,14 @@ extern const lv_font_t font_msr;
 
 /* Text role scale (Build 2, 2026-12-07): list/menu typography
  * no longer rides the size-named legacy fonts.
- *   font_caption  Nunito 400, 18 px — list footnotes (Lfootnote/Lwrap)
+ *   font_caption  Nunito 400, 18 px — legacy role font; the
+ *                 wrapped notes it used to carry moved to
+ *                 font_note (owner, 2026-12-09)
+ *   font_note     Nunito 400, 16 px — the F_NOTE role: wrapped
+ *                 explanatory footnotes / note paragraphs
+ *                 (Lwrap/Lfootnote and the centered notes),
+ *                 added by the owner 2026-12-09 so the small
+ *                 print reads as small print
  *   font_value    Nunito 500, 18 px — list-row values (the value
  *                 line of the stacked rows) and the menu rows'
  *                 current-value sub-lines
@@ -110,6 +117,7 @@ extern const lv_font_t font_msr;
  * one-off labels outside the row/title/footnote helpers stay
  * on the legacy fonts by design. */
 extern const lv_font_t font_caption;
+extern const lv_font_t font_note;
 extern const lv_font_t font_value;
 extern const lv_font_t font_body;
 extern const lv_font_t font_title;

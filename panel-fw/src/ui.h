@@ -50,10 +50,13 @@ extern float g_hum;     /* SHT40 humidity %; NAN = no signal */
 extern float g_lux;     /* TSL2591 lux; NAN = sensor absent */
 extern bool  g_tsl_ok;
 extern uint32_t g_uptime_s;
-/* This build has no Wi-Fi and no SNTP (owner's rule), so there is no
- * wall clock: time-dependent YAML behavior (standby clock, schedule
+/* Wi-Fi exists in this build since 2026-12-09 (provisioning +
+ * weather, src/net.cpp), but no SNTP clock is taken from it:
+ * time-dependent YAML behavior (standby clock, schedule
  * "today", time-profile switching, night dimming) stays inert,
- * exactly as the ESPHome build behaved while its clock was invalid. */
+ * exactly as the ESPHome build behaved while its clock was
+ * invalid. Weather needs no wall clock — Open-Meteo answers in
+ * the ZIP's own timezone. */
 static const bool kTimeValid = false;
 
 /* ---------------- screens ---------------- */
@@ -62,7 +65,11 @@ enum ScrIdx {
   SCR_SCHEDULE, SCR_PROFEDIT, SCR_COMFORT, SCR_SENSORS,
   SCR_VACATION, SCR_REMINDERS, SCR_WEATHER, SCR_BRIGHTNESS, SCR_VOLUME,
   SCR_WIFI, SCR_SETTINGS, SCR_ABOUT, SCR_STATS, SCR_PIN,
-  SCR_VOICE, SCR_DOOR, SCR_COUNT
+  SCR_VOICE, SCR_DOOR,
+  /* Wi-Fi provisioning (2026-12-09): the password keypad and
+   * the weather ZIP keypad. Sub-screens like the PIN screen:
+   * back-chevron header, no bottom bar. */
+  SCR_WIFIPW, SCR_ZIP, SCR_COUNT
 };
 extern lv_obj_t *g_scr[SCR_COUNT];
 
@@ -72,6 +79,10 @@ void nav_pump(void);              /* loop(): arm a queued screen change for the 
 void refresh_ui(bool force);      /* port of the YAML refresh_ui script */
 int  eff_heat(void);              /* vacation-aware effective pair */
 int  eff_cool(void);
+/* Open the Wi-Fi password keypad aimed at a network (the Wi-Fi
+ * list's row tap does this for secured networks; the host
+ * harness uses it to frame the keypad screen). */
+void wifi_pw_open(const char *ssid);
 
 /* ---------------- perf instrumentation ----------------
  * [perf] Serial timing (perf pass 2026-12-06): transfer time inside
