@@ -234,5 +234,14 @@ int main(int argc, char **argv) {
   /* Weather ZIP keypad (2026-12-09): the numeric keyboard
    * screen behind the Weather screen's ZIP row. */
   if (!render_screen(SCR_ZIP, out_dir + "/zip.png")) return 24;
+  /* Header-alignment audit (2026-12-09): the remaining
+   * screens with headers, so every screen's title/control
+   * ink can be measured — Schedule rides the shared menu
+   * header, PIN has its own header (title centered in the
+   * zone left of Cancel, the documented exception), Door has
+   * no header at all. */
+  if (!render_screen(SCR_SCHEDULE, out_dir + "/schedule.png")) return 25;
+  if (!render_screen(SCR_PIN, out_dir + "/pin.png")) return 26;
+  if (!render_screen(SCR_DOOR, out_dir + "/door.png")) return 27;
   return 0;
 }

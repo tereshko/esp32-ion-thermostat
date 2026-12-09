@@ -12,6 +12,8 @@
 #include "net.h"
 
 #include <Arduino.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
@@ -137,12 +139,66 @@ static const char *failure_text(void) {
  * per ZIP in RAM) and the forecast (current + today's
  * high/low). A cycle is due on connect, on ZIP change, and
  * every 30 min while connected; a failed attempt keeps the
- * last good data and retries on the next cycle. */
+ * last good data and retries on the next cycle.
+ *
+ * The GETs are BLOCKING (TLS handshake + body read, up to
+ * the HTTP timeout), so they must never run inside
+ * net_loop(): net_loop rides the Arduino loop task, the same
+ * task that runs lv_timer_handler. PR #19 ran the cycle
+ * inline, due the moment a connect succeeded — seconds after
+ * the user landed back on the Wi-Fi screen from the password
+ * screen. For the length of the fetch the UI froze (taps in
+ * the freeze were delivered late, wherever the finger had
+ * moved to), and a slow response could overrun the loop
+ * task's watchdog and reset the panel to the main screen —
+ * the bench's "the Wi-Fi screen throws me out after ~2 s"
+ * (2026-12-09). The cycle now runs in a small task of its
+ * own on core 0; net_loop only raises the request and
+ * collects the published result, so no radio state change
+ * can stall or reset the UI. If the task cannot be created
+ * (heap), the fallback runs the cycle inline with the HTTP
+ * timeout cut to 4 s: bounded under the watchdog — at worst
+ * a shorter freeze, never a reset. */
 static bool     wx_due = false;
 static uint32_t wx_last_attempt = 0;
-static char     wx_coord_zip[6] = "";
-static double   wx_lat = 0.0, wx_lon = 0.0;
-static int      wx_step = 0;          /* 0 idle, 1 geocode, 2 forecast */
+
+/* One fetch cycle (geocode if the ZIP is new to the cache,
+ * then the forecast), shared by the task and the fallback.
+ * The geocode cache travels with the caller, so the two
+ * paths never share state. Fills *out (place included) and
+ * returns true only when the forecast parsed. */
+struct WxCache { char zip[6]; double lat, lon; char place[48]; };
+static bool wx_fetch_cycle(const char *zip, WxCache *cache,
+                           WeatherData *out, int timeout_ms);
+
+/* Fetch-task handoff: single producer / single consumer,
+ * plain flags in the style of this file's other globals. */
+static volatile bool wx_req = false;      /* loop -> task: run a cycle */
+static char          wx_req_zip[6] = "";  /* ZIP snapshot for the cycle */
+static volatile bool wx_done = false;     /* task -> loop: cycle over */
+static volatile bool wx_done_ok = false;  /* the cycle produced data */
+static WeatherData   wx_done_data;        /* valid when wx_done_ok */
+static bool          wx_inflight = false; /* a cycle is out (loop side) */
+static TaskHandle_t  wx_task = nullptr;
+static bool          wx_task_failed = false;
+static WxCache       wx_fb_cache = {"", 0.0, 0.0, ""};  /* fallback cache */
+
+static void wx_task_fn(void *arg) {
+  (void)arg;
+  static WxCache cache = {"", 0.0, 0.0, ""};
+  for (;;) {
+    if (!wx_req) { vTaskDelay(pdMS_TO_TICKS(50)); continue; }
+    char zip[6];
+    snprintf(zip, sizeof(zip), "%s", wx_req_zip);
+    wx_req = false;
+    WeatherData out;
+    memset(&out, 0, sizeof(out));
+    bool ok = wx_fetch_cycle(zip, &cache, &out, 10000);
+    if (ok) wx_done_data = out;
+    wx_done_ok = ok;
+    wx_done = true;   /* the flag goes last: the data is final */
+  }
+}
 
 static void wx_on_connect(void) { wx_due = true; }
 
@@ -164,11 +220,12 @@ void net_set_zip(const char *zip) {
  * its response is public data displayed as numbers. Never use
  * setInsecure() for anything that carries the Wi-Fi password
  * or any other secret; the password never leaves the panel. */
-static bool http_get(const char *url, String &body) {
+static bool http_get(const char *url, String &body, int timeout_ms) {
   WiFiClientSecure client;
   client.setInsecure();   /* weather only — see the note above */
+  client.setTimeout(timeout_ms / 1000 + 1);
   HTTPClient http;
-  http.setTimeout(10000);
+  http.setTimeout(timeout_ms);
   if (!http.begin(client, url)) return false;
   int code = http.GET();
   if (code != HTTP_CODE_OK) {
@@ -217,61 +274,57 @@ static bool json_str(const char *json, const char *key, char *out, size_t outsz)
   return n > 0;
 }
 
-static void wx_fetch_step(void) {
+static bool wx_fetch_cycle(const char *zip, WxCache *cache,
+                           WeatherData *out, int timeout_ms) {
   char url[288];
-  if (wx_step == 1) {
+  if (strcmp(cache->zip, zip) != 0) {
     /* geocoding: postal-code search, first result wins */
     snprintf(url, sizeof(url),
              "https://geocoding-api.open-meteo.com/v1/search?name=%s&count=1&language=en&format=json",
-             g_wx_zip);
+             zip);
     String body;
-    if (!http_get(url, body)) { wx_step = 0; return; }
+    if (!http_get(url, body, timeout_ms)) return false;
     double lat, lon;
     char name[24], admin1[20];
     if (!json_num(body.c_str(), "\"results\"", "latitude", &lat) ||
         !json_num(body.c_str(), "\"results\"", "longitude", &lon) ||
         !json_str(body.c_str(), "name", name, sizeof(name))) {
-      Serial.printf("[net] geocode: no result for ZIP %s\n", g_wx_zip);
-      wx_step = 0;
-      return;
+      Serial.printf("[net] geocode: no result for ZIP %s\n", zip);
+      return false;
     }
     if (!json_str(body.c_str(), "admin1", admin1, sizeof(admin1)))
       admin1[0] = 0;
-    wx_lat = lat;
-    wx_lon = lon;
-    snprintf(wx_coord_zip, sizeof(wx_coord_zip), "%s", g_wx_zip);
-    if (admin1[0]) snprintf(g_wx.place, sizeof(g_wx.place), "%s, %s", name, admin1);
-    else snprintf(g_wx.place, sizeof(g_wx.place), "%s", name);
-    wx_step = 2;
-    return;
+    cache->lat = lat;
+    cache->lon = lon;
+    snprintf(cache->zip, sizeof(cache->zip), "%s", zip);
+    if (admin1[0]) snprintf(cache->place, sizeof(cache->place), "%s, %s", name, admin1);
+    else snprintf(cache->place, sizeof(cache->place), "%s", name);
   }
-  if (wx_step == 2) {
-    snprintf(url, sizeof(url),
-             "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
-             "&current=temperature_2m,weather_code"
-             "&daily=temperature_2m_max,temperature_2m_min"
-             "&temperature_unit=fahrenheit&timezone=auto&forecast_days=1",
-             wx_lat, wx_lon);
-    String body;
-    if (!http_get(url, body)) { wx_step = 0; return; }
-    double t, hi, lo, code;
-    if (!json_num(body.c_str(), "\"current\":{", "temperature_2m", &t) ||
-        !json_num(body.c_str(), "\"current\":{", "weather_code", &code) ||
-        !json_arr_num(body.c_str(), "temperature_2m_max", &hi) ||
-        !json_arr_num(body.c_str(), "temperature_2m_min", &lo)) {
-      Serial.printf("[net] forecast: unparseable body\n");
-      wx_step = 0;
-      return;
-    }
-    g_wx.temp_f = (float)t;
-    g_wx.hi_f = (int)lround(hi);
-    g_wx.lo_f = (int)lround(lo);
-    g_wx.code = (int)code;
-    g_wx.has = true;
-    wx_step = 0;
-    Serial.printf("[net] weather: %s %.0f F, code %d, hi %d lo %d\n",
-                  g_wx.place, (double)g_wx.temp_f, g_wx.code, g_wx.hi_f, g_wx.lo_f);
+  snprintf(out->place, sizeof(out->place), "%s", cache->place);
+  snprintf(url, sizeof(url),
+           "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
+           "&current=temperature_2m,weather_code"
+           "&daily=temperature_2m_max,temperature_2m_min"
+           "&temperature_unit=fahrenheit&timezone=auto&forecast_days=1",
+           cache->lat, cache->lon);
+  String body;
+  if (!http_get(url, body, timeout_ms)) return false;
+  double t, hi, lo, code;
+  if (!json_num(body.c_str(), "\"current\":{", "temperature_2m", &t) ||
+      !json_num(body.c_str(), "\"current\":{", "weather_code", &code) ||
+      !json_arr_num(body.c_str(), "temperature_2m_max", &hi) ||
+      !json_arr_num(body.c_str(), "temperature_2m_min", &lo)) {
+    Serial.printf("[net] forecast: unparseable body\n");
+    return false;
   }
+  out->temp_f = (float)t;
+  out->hi_f = (int)lround(hi);
+  out->lo_f = (int)lround(lo);
+  out->code = (int)code;
+  out->has = true;
+  Serial.printf("[net] weather: %s %.0f F, code %d, hi %d lo %d\n",
+                out->place, (double)out->temp_f, out->code, out->hi_f, out->lo_f);
+  return true;
 }
 
 const char *wx_condition_text(int code) {
@@ -423,15 +476,41 @@ void net_loop(void) {
     }
   }
 
-  /* --- weather cadence --- */
+  /* --- weather cadence (the fetch itself runs in its own
+   * task — see the weather section header; this side only
+   * collects finished cycles and issues new ones) --- */
+  if (wx_done) {
+    wx_done = false;
+    wx_inflight = false;
+    if (wx_done_ok) g_wx = wx_done_data;
+  }
   if ((g_wifi_state == WIFI_UI_CONNECTED ||
-       g_wifi_state == WIFI_UI_CONNECTED_LIST) && g_wx_zip[0]) {
-    if (wx_step == 0 &&
-        (wx_due || now - wx_last_attempt >= 30UL * 60UL * 1000UL)) {
-      wx_due = false;
-      wx_last_attempt = now;
-      wx_step = (strcmp(wx_coord_zip, g_wx_zip) == 0) ? 2 : 1;
+       g_wifi_state == WIFI_UI_CONNECTED_LIST) && g_wx_zip[0] &&
+      !wx_inflight &&
+      (wx_due || now - wx_last_attempt >= 30UL * 60UL * 1000UL)) {
+    wx_due = false;
+    wx_last_attempt = now;
+    snprintf(wx_req_zip, sizeof(wx_req_zip), "%s", g_wx_zip);
+    wx_inflight = true;
+    if (!wx_task && !wx_task_failed) {
+      /* created lazily on the first cycle, so the stack is
+       * only spent once weather is actually in use */
+      if (xTaskCreatePinnedToCore(wx_task_fn, "wxfetch", 8192, nullptr,
+                                  1, &wx_task, 0) != pdPASS) {
+        wx_task = nullptr;
+        wx_task_failed = true;
+        Serial.printf("[net] weather task creation failed; inline fallback\n");
+      }
     }
-    if (wx_step != 0) wx_fetch_step();
+    if (wx_task) {
+      wx_req = true;
+    } else {
+      /* inline fallback: the cycle runs here, bounded by the
+       * 4 s HTTP timeout (see the weather section header) */
+      WeatherData out;
+      memset(&out, 0, sizeof(out));
+      if (wx_fetch_cycle(wx_req_zip, &wx_fb_cache, &out, 4000)) g_wx = out;
+      wx_inflight = false;
+    }
   }
 }
