@@ -10,6 +10,9 @@ closes the pending-token case), touch "no count check" (zero-count rejection exi
 - A1 Node network security: api without encryption, ota without password, open fallback AP +
   captive_portal; ports 23/2373 unauthenticated (23 is read-only console, 2373 drops input —
   live vector is OTA/AP/API). = TODO-REVIEW-2026-12-05 #12. OWNER DECISION PENDING.
+  2026-12-08: repeated as R2/P0 in the external graphics review; the owner's explicit word:
+  "Don't touch the keys for now — put it in the todo": NOT to be implemented until he says so;
+  the fix-everything order of 2026-12-08 does not cover it.
 - A2 external_components nebulous/esphome-uart-link without ref: (thermostat.yaml:191-195).
   Pin a tag/SHA.
 - A3 panel-fw secrets.h NOT in .gitignore (root .gitignore has **/secrets.yaml only, no

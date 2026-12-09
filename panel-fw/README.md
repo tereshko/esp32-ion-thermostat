@@ -64,9 +64,16 @@ one unit from the LCDWiki MSP3526 init. Set the flag to `0` to
 roll back to the LovyanGFX list0 tuning (gamma set B, VCOM
 0.90 V) for a bench A/B; the boot banner prints which block is
 live. The UI palette in `include/theme.h` is snapped to the
-RGB565 grid, and the large numeral fonts are bpp 8 (text fonts
-stay bpp 4 — the pinned LVGL 9.6.0 has no subpixel font path;
-see `include/lv_conf.h`).
+RGB565 grid, and the fonts are bpp 8 — the display numerals from
+the start, the twelve text fonts since PR #10, regenerated with
+gamma pre-correction (alpha^0.85) in the same pass. Subpixel
+rendering is not available: the pinned LVGL 9.6.0 has no working
+subpixel font path (verified empirically; see
+`docs/PANEL-HARDWARE-AND-DESIGN.md` §6 and `include/lv_conf.h`).
+
+Panel hardware as built, the design system and the SPI corruption
+investigation: `docs/PANEL-HARDWARE-AND-DESIGN.md`. Build/PR
+history: `docs/HISTORY.md`. Open items: `docs/OPEN-ITEMS.md`.
 
 ## Build
 
@@ -90,6 +97,26 @@ N16R8 (16 MB) — trust the bootloader, not the marking.
 
 By design this build has **no Wi-Fi, no OTA and no Home Assistant
 link**: flashing is by USB and all state lives on the panel (NVS).
+
+Bench notes: the console runs at **921600 baud with a 2 KB TX
+buffer** (the `[perf]`/`[hb]` logs are unreadable at default
+settings). The touch reader is a raw FT6336 reader on a 10 ms
+indev period with a 3-state read: a press is only trusted after a
+clean read, and **more than 5 consecutive read errors force a
+release** — a stuck I2C read must never leave a phantom finger on
+the screen.
+
+## Host-render harness — the visual-verification gate
+
+`tools/host-render/` renders the panel's screens on the host
+(LVGL's PC simulator path) and dumps PNG frames
+(`tools/host-render/run.sh`). This is not a convenience: **every
+build handed to the bench is verified by eye on these frames
+first.** Two shipped builds passed every numeric check and were
+visibly wrong on the real panel (the header microphone, centred by
+arithmetic twice, off-centre both times) — paper metrics are not
+verification. If a change alters any screen, render the frames and
+look at them before the build leaves.
 
 ## PIN
 

@@ -174,6 +174,12 @@ cycle. The production rules the node firmware enforces:
   dialect has no write ACK, so a mismatch is logged, not hidden.
 - All writes go through a single write-core, and only while the bus is
   demonstrably healthy (a real thermostat reply seen within 60 s).
+- Around the writes: a slow poll walks the secondary tables **one
+  table per 31 s tick** (never a burst), all node-initiated traffic
+  pauses for **180 s after any 0x1F discovery frame** (the
+  thermostat's commissioning sequence is timing-sensitive — the
+  holdoff rationale is in the component source), and the node's
+  clock is SNTP-disciplined so capture timestamps stay honest.
 
 **A hard-won lesson.** The stock upstream climate component exposes
 six-plus live write paths into the dead SAM mirror, spawns entities the
@@ -185,6 +191,30 @@ minute; the console is exposure, not a suspect — PHASE5 §1.4 keeps
 the accounting). The firmware in this repository therefore
 has **no climate component at all** — only the guarded write-core
 above, driving plain number entities.
+
+**Mode control — table 4605 (added 2026-12-01).** Setpoints were
+only half the contract; the system mode itself is writable. The mode
+byte is row byte 8 of table 4605 (0 auto / 1 heat / 2 cool / 3 off /
+4 fan-only), written by the same write-core as a full 35-byte
+read-modify-write from `0x92` and exposed in HA as
+`select.korridor_diy_thermostat_hvac_mode`. All four values were
+verified live against the wall on 2026-12-01 (fan-only not tested).
+The write semantics are unusual — the thermostat's store writes
+*every* member of the table on every write and zeroes whatever a
+short frame does not cover — and are written up in full in
+`WRITE-4605-SEMANTICS.md`. Two cautions that belong with it:
+
+- The stock InfinitESP *emulator* encodes the mode with values 3 and
+  4 swapped relative to this table. The core table in `../TESTING.md`
+  is the resolution of record; the discrepancy is tracked in
+  `../TODO-REVIEW-2026-12-05.md` item 17.
+- The node's slow poll also reads table 4608 (the thermostat's Wi-Fi
+  table) and injects the cached credentials into its emulated
+  devices. That was a diagnostic aid, it moves the thermostat's
+  Wi-Fi password through the node for no remaining benefit, and its
+  removal is queued (`../TODO-REVIEW-2026-12-05.md` item 1;
+  `OPEN-ITEMS.md`). No credential value is recorded anywhere in this
+  repository.
 
 ## 7. The control law (what the thermostat computes)
 
@@ -338,6 +368,14 @@ node build; `firmware/home-assistant.yaml` is its HA package.
 File-level facts (core blocks, helper entity ids, scripts and
 automations, sensor platforms): `docs/ENTITY-INDEX.md`. The build
 history starts at `docs/firmware-history/PHASE1-2.md`.
+
+*Update (2026-12-09):* the unified build described above is the one
+in service since 2026-11-30 (with the HA package **not** installed —
+profiles and the heartbeat/dead-man are configured off, decisions
+D10/D11 in `docs/STATUS-AND-PLAN.md`; setpoints are driven manually
+and by the nursery steering law, D12). The repository also carries a
+second firmware, the wall panel (`panel-fw/`), which does not touch
+the bus yet: `docs/PANEL-HARDWARE-AND-DESIGN.md`.
 
 ## 12. What is still unknown (data, not code)
 

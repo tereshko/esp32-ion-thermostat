@@ -210,3 +210,21 @@ C/D 24 VAC → 1 A slow-blow fuse → bridge rectifier (KBP210 class)
 - Everything downstream waits on this decision: reconnecting the
   node, the clean-bus check, and flashing the current unified
   firmware.
+
+### 2.7 Resolution (2026-11-30)
+
+The decision was taken and executed: **Option A, the Mornsun chain,
+was fitted** (1 A slow-blow fuse → KBP210 bridge → 470 µF/63 V →
+URB4805, input 18–75 V, output 5 V/2 A, 1500 VDC isolation). The
+node was reconnected following the §2.5 order, passed the clean-bus
+check, and has run on bus power since 2026-11-30 with the unified
+firmware in service. §2.6 above is kept as the record of the
+decision state on 2026-11-26.
+
+Sourcing note for any future PCBA run: Mornsun has been under US
+sanctions since May 2024 and LCSC does not list the part. A board
+spin that needs the URB4805 footprint must either hand-fit genuine
+modules from another channel or qualify a pin-compatible isolated
+alternative (25.4 × 25.4 mm UR(B)4805YMD footprint) first — do not
+substitute a non-isolated part; §2's rule is the whole point of the
+chain.

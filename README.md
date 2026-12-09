@@ -89,13 +89,19 @@ or AI — can go from zero to full context without asking anything:
 7. **[`docs/research/`](docs/research/)** — external sources: the
    SAM01-01XA ASCII spec analysis, infinitive register layouts, the
    gofinity boot-capture cross-check, Clarinox stack notes, sweeps,
-   the open upstream thread (nebulous/infinitesp#61), and the
+   the open upstream thread (nebulous/infinitesp#61), the
    26-function thermostat-algorithms research phase 6 was built
-   from.
+   from, the ecobee design-token research, the ST7796 readability
+   report, and the HaloWatch motion notes.
 8. **[`docs/firmware-history/`](docs/firmware-history/)** — the
    build-by-build write-ups of the node firmware (what each iteration
    changed and why), the mode-experiment plan and the bench-test
    notes. The code itself is unified — see `firmware/`.
+9. **[`docs/WRITE-4605-SEMANTICS.md`](docs/WRITE-4605-SEMANTICS.md)**
+   — what a write to the system-mode table 4605 actually does in the
+   thermostat's firmware: the full 22-member field map, the
+   zero-fill semantics for short frames, and why the mode write is
+   only ever a full read-modify-write.
 
 **Project state, hardware, panel**
 
@@ -111,7 +117,18 @@ or AI — can go from zero to full context without asking anything:
   the isolation rule learned from the 2026-11-24 incident.
 - **[`docs/PANEL.md`](docs/PANEL.md)** — the wall-panel build (ESP32-S3
   + display): hardware, UI specification, owner decisions. (Currently
-  in Russian.)
+  in Russian; it is the 2026-11-17 design spec — the as-built record
+  is the next entry.)
+- **[`docs/PANEL-HARDWARE-AND-DESIGN.md`](docs/PANEL-HARDWARE-AND-DESIGN.md)**
+  — the panel as it actually is: the bench board and its real flash,
+  the as-built pin map, parts measurements, PCB v1 defects and v2
+  state, the readability research, the UI decisions, and the
+  SPI/display-corruption investigation.
+- **[`docs/HISTORY.md`](docs/HISTORY.md)** — milestones and PR #2–#17,
+  one line each, with the bench verdicts.
+- **[`docs/OPEN-ITEMS.md`](docs/OPEN-ITEMS.md)** — every open item in
+  one index, grouped by what blocks it (owner decision, bench time,
+  queued work).
 - **[`docs/ENTITY-INDEX.md`](docs/ENTITY-INDEX.md)** — the file-level
   index: core config, entity ids, helper/automation logic, what the
   node serves as a SAM, the console surface.
@@ -126,6 +143,30 @@ or AI — can go from zero to full context without asking anything:
   values; sensor MAC addresses in the configs are placeholders.
 - `tools/capture.py` — the bus capture client used to record the JSONL
   traces the analysis is derived from.
+
+## Working rules
+
+- **Branch → PR → merge. Never push to `main` directly** — the
+  owner wants to see what work is happening, and the PR is where it
+  shows. Commits are authored by the repository owner only.
+- **Tests are the spec** (`TESTING.md`): the host suite pins the bus
+  protocol core and the control laws to golden vectors from real
+  captures. Tests may be **added**, never modified or deleted
+  without the owner's explicit approval — a failing test means the
+  code is wrong. Run the suite before every firmware commit and
+  report the result.
+- **Toolchain parity:** node firmware builds with **ESPHome
+  2026.10.0**; panel firmware with the pinned PlatformIO/LVGL set
+  in `panel-fw/platformio.ini`. A build produced by a different
+  toolchain is not the build that was verified.
+- **Panel build hand-over:** a panel build ships as a zip of
+  exactly 30 entries — `panel-fw/platformio.ini`, `panel-fw/src/`,
+  `panel-fw/include/` under the `panel-fw/` prefix, no build
+  artifacts, no `secrets.h`. Before a zip is handed over, it is
+  **unpacked into a clean directory and built from the unpack**;
+  a tree that only builds in place proves nothing. The frames from
+  that build are then eye-verified (see `panel-fw/README.md`,
+  host-render harness).
 
 ## Hardware (current node)
 
