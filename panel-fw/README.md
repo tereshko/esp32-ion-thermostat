@@ -33,7 +33,7 @@ Pin map and wiring notes: see [`../docs/PANEL.md`](../docs/PANEL.md).
 - PlatformIO, Arduino framework for ESP32-S3
 - ESP-IDF `esp_lcd` (default display output) + LovyanGFX (fallback
   display path, touch driver)
-- LVGL 9.6 (UI), CLIB malloc, portrait 320x480
+- LVGL 9.6 (UI), custom PSRAM-first allocator, portrait 320x480
 - Nunito fonts (baked with lv_font_conv, `--no-compress`), Material
   Icons glyphs for icons
 

@@ -54,17 +54,25 @@
  * pixels). Both reverted; do not retry without a frame-diff
  * gate. */
 
-/* Memory: BOOT-LOOP FIX 2026-12-04. The fitted build died in a
- * backlight boot loop on the real panel: with the builtin TLSF
- * pool capped at LV_MEM_SIZE, creating all 23 screens with their
- * hundreds of styled objects could exhaust the pool mid-build;
- * lv_obj_create then returns NULL and the next style call on it
- * panics -> reboot -> same place. Route LVGL allocations to the
- * C library malloc instead (ESP32-S3 Arduino malloc is backed by
- * internal DRAM + 8 MB PSRAM), so there is no fixed pool wall.
- * With LV_USE_STDLIB_MALLOC == LV_STDLIB_CLIB the builtin pool
- * size (LV_MEM_SIZE) is not used, so it is not defined here. */
-#define LV_USE_STDLIB_MALLOC LV_STDLIB_CLIB
+/* Memory: BOOT-LOOP FIX 2026-12-04, PSRAM FIX 2026-12-10.
+ * The fitted build died in a backlight boot loop on the real
+ * panel: with the builtin TLSF pool capped at LV_MEM_SIZE,
+ * creating all screens with their hundreds of styled objects
+ * could exhaust the pool mid-build; lv_obj_create then returns
+ * NULL and the next style call on it panics -> reboot -> same
+ * place. The first fix routed LVGL to C library malloc, but on
+ * this ESP32-S3 Arduino build that still consumed internal DRAM:
+ * the 2026-12-10 bench log showed screen construction taking
+ * internal heap from 210,972 bytes to 1,488 bytes, leaving only
+ * 6,504 bytes at UI-ready while ~8.27 MB of PSRAM sat free; a
+ * Wi-Fi scan then panicked (LoadStoreAlignment). LVGL therefore
+ * uses the custom core allocator in src/main.cpp, which allocates
+ * from PSRAM first and falls back to internal RAM only if PSRAM
+ * allocation fails. The display draw buffers are allocated
+ * separately by main.cpp and remain internal DMA RAM. With
+ * LV_USE_STDLIB_MALLOC == LV_STDLIB_CUSTOM the builtin pool size
+ * (LV_MEM_SIZE) is not used, so it is not defined here. */
+#define LV_USE_STDLIB_MALLOC LV_STDLIB_CUSTOM
 #define LV_USE_STDLIB_STRING LV_STDLIB_CLIB
 #define LV_USE_STDLIB_SPRINTF LV_STDLIB_CLIB
 

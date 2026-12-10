@@ -159,8 +159,14 @@ or AI — can go from zero to full context without asking anything:
   2026.10.0**; panel firmware with the pinned PlatformIO/LVGL set
   in `panel-fw/platformio.ini`. A build produced by a different
   toolchain is not the build that was verified.
+- **Panel firmware version = PR number:** `PANEL_FW_BUILD` in
+  `panel-fw/include/version.h` is the single source of truth for
+  the boot banner and About screen. Every panel-fw PR bumps it to
+  that PR's own number in the same commit; docs-only PRs do not
+  touch it. (The bench panel ran PR #21 as build 21; the heap fix
+  ships as build 24.)
 - **Panel build hand-over:** a panel build ships as a zip of
-  exactly 30 entries — `panel-fw/platformio.ini`, `panel-fw/src/`,
+  exactly 34 entries — `panel-fw/platformio.ini`, `panel-fw/src/`,
   `panel-fw/include/` under the `panel-fw/` prefix, no build
   artifacts, no `secrets.h`. Before a zip is handed over, it is
   **unpacked into a clean directory and built from the unpack**;

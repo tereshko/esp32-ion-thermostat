@@ -86,6 +86,73 @@
 #include <math.h>
 #include "ui.h"
 #include "net.h"
+#include "version.h"
+
+/* ================= LVGL allocator: PSRAM first =================
+ * LVGL is configured with LV_STDLIB_CUSTOM (include/lv_conf.h), so
+ * the application supplies LVGL's core allocation functions. All
+ * LVGL objects/styles/labels belong in the board's 8 MB PSRAM;
+ * internal DRAM is the scarce resource needed by the Wi-Fi/TLS
+ * stacks and DMA. This is deliberately not a general malloc
+ * replacement: only LVGL calls these functions. The two display
+ * draw buffers are allocated explicitly in setup() with
+ * MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL and never pass through
+ * this allocator. Internal RAM is only a fallback if a PSRAM
+ * allocation/reallocation fails. */
+extern "C" {
+
+void lv_mem_init(void) {
+  /* ESP-IDF heap regions are initialized before setup(). */
+}
+
+void lv_mem_deinit(void) {
+  /* Nothing to release; LVGL objects live for the panel's lifetime. */
+}
+
+lv_mem_pool_t lv_mem_add_pool(void *mem, size_t bytes) {
+  (void)mem;
+  (void)bytes;
+  return nullptr; /* Custom pools are not supported. */
+}
+
+void lv_mem_remove_pool(lv_mem_pool_t pool) {
+  (void)pool;
+}
+
+void *lv_malloc_core(size_t size) {
+  void *p = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!p) {
+    p = heap_caps_malloc(size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  }
+  return p;
+}
+
+void *lv_realloc_core(void *p, size_t new_size) {
+  if (!p) return lv_malloc_core(new_size);
+  if (new_size == 0) {
+    heap_caps_free(p);
+    return nullptr;
+  }
+  void *q = heap_caps_realloc(p, new_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!q) {
+    q = heap_caps_realloc(p, new_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  }
+  return q;
+}
+
+void lv_free_core(void *p) {
+  heap_caps_free(p);
+}
+
+void lv_mem_monitor_core(lv_mem_monitor_t *mon_p) {
+  (void)mon_p; /* Not supported, matching LVGL's CLIB backend. */
+}
+
+lv_result_t lv_mem_test_core(void) {
+  return LV_RESULT_OK;
+}
+
+} /* extern "C" */
 
 /* ================= display output path selection =================
  * 1 (default): esp_lcd SPI DMA flush at PANEL_LCD_SPI_HZ —
@@ -1371,7 +1438,8 @@ void setup(void) {
    * watchdog vs brownout), then a [cp] line after every init
    * stage (plus one per screen inside build_all_screens), so a
    * crash or hang localizes from a single monitor log. */
-  Serial.printf("[panel-fw] boot — full UI build 1.2 (LVGL9, display: %s, SPI %u MHz, init: %s, no ESPHome), build %s %s\n",
+  Serial.printf("[panel-fw] boot — panel-fw build %d (LVGL9, display: %s, SPI %u MHz, init: %s, no ESPHome), built %s %s\n",
+                PANEL_FW_BUILD,
                 PANEL_FLUSH_ESP_LCD_DMA ? "esp_lcd DMA" : "LovyanGFX sync",
                 (unsigned)(PANEL_LCD_SPI_HZ / 1000000u),
 #if PANEL_FLUSH_ESP_LCD_DMA
@@ -1511,7 +1579,9 @@ void setup(void) {
   refresh_ui(true);
   Serial.printf("[panel-fw][cp] first refresh done\n");
   backlight_tick();
-  Serial.printf("[panel-fw] UI ready, free heap %u\n", (unsigned)ESP.getFreeHeap());
+  Serial.printf("[panel-fw] UI ready, free heap %u, free psram %u\n",
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
 }
 
 void loop(void) {
