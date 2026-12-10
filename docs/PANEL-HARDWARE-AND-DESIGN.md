@@ -244,6 +244,20 @@ that comment.
   connected). State machine in `panel-fw/src/net.cpp`, polled
   from the main loop; still no Home Assistant link and no OTA.
   Bench verification pending (see `OPEN-ITEMS.md`).
+- **Heap budget: LVGL lives in PSRAM (2026-12-10).** The bench
+  crash log proved the old LVGL CLIB allocator was consuming
+  internal DRAM for the whole UI: screen construction took free
+  internal heap from 210,972 bytes to 1,488 bytes, UI-ready free
+  heap was 6,504 bytes, and a Wi-Fi scan then panicked with
+  `LoadStoreAlignment`, while ~8.27 MB of PSRAM was free. LVGL now
+  uses a custom PSRAM-first core allocator
+  (`LV_STDLIB_CUSTOM`; `heap_caps_*` with `MALLOC_CAP_SPIRAM`,
+  internal RAM only if a PSRAM allocation fails). The two display
+  draw buffers are the deliberate exception: setup allocates them
+  explicitly with `MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL`, outside
+  the LVGL allocator. Expected budget after the UI build is on the
+  order of 200 KB of free internal heap for Wi-Fi/TLS/DMA work,
+  with LVGL objects/styles/labels in PSRAM and fonts in flash.
 
 ## 9. The SPI / display-corruption investigation
 

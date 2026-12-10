@@ -9,6 +9,7 @@
 #include "fonts.h"
 #include "theme.h"
 #include "net.h"
+#include "version.h"
 #include <math.h>
 #include <string.h>
 #include <stdio.h>
@@ -2731,7 +2732,7 @@ static void build_about(void) {
   struct R { const char *name; lv_obj_t **val; const char *init; };
   R rs[9] = {
     {"Panel", nullptr, "LovyanGFX · panel 1.0"},
-    {"Panel firmware", &about_ver, "panel-fw 1.0"},
+    {"Panel firmware", &about_ver, PANEL_FW_VERSION_TEXT},
     {"Ion thermostat", nullptr, "SYST0101CW · v4.79"},
     {"Furnace", nullptr, "Heil G80 · bus 0x44"},
     {"Outdoor unit", nullptr, "Heil HVA9 · bus 0x53"},
@@ -3504,7 +3505,7 @@ void refresh_ui(bool force) {
     set_text_if(lbl_wifi_ip, conn ? g_wifi_ip : "—");
     set_text_if(menu_val_wifi, conn ? g_wifi_ssid : "Not connected");
     set_text_if(about_ip, conn ? g_wifi_ip : "—");
-    set_text_if(about_ver, "panel-fw 1.0");
+    set_text_if(about_ver, PANEL_FW_VERSION_TEXT);
     {
       uint32_t s = g_uptime_s;
       if (s >= 86400) snprintf(buf, sizeof(buf), "%lu d %lu h", s / 86400, (s % 86400) / 3600);

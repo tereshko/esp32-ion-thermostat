@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -19,6 +20,29 @@
 
 SerialClass Serial;
 EspClass ESP;
+
+/* LVGL is configured for a custom allocator. On the panel the
+ * implementation in src/main.cpp allocates LVGL objects from
+ * PSRAM; the host has no separate PSRAM heap, so the same core
+ * symbols use the host C allocator here. */
+extern "C" {
+void lv_mem_init(void) {}
+void lv_mem_deinit(void) {}
+lv_mem_pool_t lv_mem_add_pool(void *, size_t) { return nullptr; }
+void lv_mem_remove_pool(lv_mem_pool_t) {}
+void *lv_malloc_core(size_t size) { return std::malloc(size); }
+void *lv_realloc_core(void *p, size_t new_size) {
+  if (!p) return std::malloc(new_size);
+  if (new_size == 0) {
+    std::free(p);
+    return nullptr;
+  }
+  return std::realloc(p, new_size);
+}
+void lv_free_core(void *p) { std::free(p); }
+void lv_mem_monitor_core(lv_mem_monitor_t *) {}
+lv_result_t lv_mem_test_core(void) { return LV_RESULT_OK; }
+}
 
 char g_pin_code[5] = "1234";
 float g_temp_c = NAN;

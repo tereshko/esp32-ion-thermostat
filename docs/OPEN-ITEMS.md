@@ -97,9 +97,6 @@ what.
   implemented (`research/HALOWATCH-NOTES.md`).
 - **B1 — screen fade transitions** — needs a navigation rework;
   deferred, not forgotten.
-- **About version string** — "panel-fw 1.0" on the About screen vs
-  "build 1.2" in the boot banner; cosmetic, still open
-  (`../TODO-REVIEW-2026-12-07.md` LOW list).
 
 ## Panel firmware — implemented in code, bench verification pending
 
@@ -110,8 +107,8 @@ what.
   boot, wrong-password / not-found states, a failed attempt never
   overwrites the stored working pair. Bench verification pending:
   connect to a real network, the wrong-password case, and the
-  free-heap watch — the radio stack's RAM appetite against the
-  panel's tight internal heap is the one unmeasured risk.
+  free-heap watch — the internal-heap risk was measured on
+  2026-12-10 and addressed by the PSRAM allocator fix below.
   **Reset on entering the Wi-Fi screen (bench, PR #20):** black
   screen → reboot → main screen. A read-only audit
   (`WIFI-CRASH-AUDIT-2026-12-09.md` in the working notes) ranked
@@ -129,11 +126,27 @@ what.
   (before the cycle, between its two GETs) — the two radio jobs
   never overlap. The fetch task's stack went 8 KB → 16 KB and
   its stack high-water mark is printed in the `[net] weather:`
-  line. Bench verification pending: the reset must not recur
-  (enter Wi-Fi right after a boot-connect, repeatedly, and sit
-  on the screen through a weather cycle); if a reset somehow
-  persists, the boot banner's reset-reason line is the evidence
-  (9 = brownout = bench power, not code).
+  line. **Bench evidence (2026-12-10, PR #21):** the reset still
+  recurred on entering Networks, including with a 65 W supply and
+  immediately after reboot (power and weather concurrency ruled
+  out). The captured Serial log shows `[net] scan started`, then
+  `Guru Meditation Error: Core 1 panic'ed (LoadStoreAlignment)`,
+  reboot, and `reset reason: 4 (panic)`. The same log exposes the
+  mechanism: building the screens consumed internal heap from
+  210,972 bytes to 1,488 bytes after the Wi-Fi screen; several
+  later screens then built with the heap flat at 1,488 bytes
+  (allocations failing), UI-ready free heap was 6,504 bytes, and
+  the Wi-Fi screen heartbeat showed ~6,632 bytes, while PSRAM had
+  8,274,840 bytes free. LVGL's CLIB allocator was putting the UI
+  in internal RAM and starving the radio scan. **Heap fix
+  (2026-12-10):** LVGL now uses `LV_STDLIB_CUSTOM` with a
+  PSRAM-first core allocator in `panel-fw/src/main.cpp`
+  (`heap_caps_*` with `MALLOC_CAP_SPIRAM`, internal RAM only as
+  allocation fallback); the display draw buffers remain explicitly
+  allocated internal DMA RAM. Bench verification pending: the boot
+  heap trace must no longer flatline, internal free heap after UI
+  build should be on the order of 200 KB, entering Networks must
+  not reset, and connect + weather must complete.
 - **Weather by ZIP (Open-Meteo)** — implemented with the same
   build: ZIP in NVS, geocoding + forecast, no API key, refresh
   every 30 min while connected; the Weather screen and the main
