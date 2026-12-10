@@ -64,7 +64,7 @@ gofinity — Bryant Evolution protocol implementation and boot capture.
 ESPHome — the firmware framework all configurations target.
   Source: https://esphome.io
 
-Nunito — the panel UI font (panel-fw, panel-calib-fw), baked into the
+Nunito — the panel UI font (panel-fw), baked into the
 firmware as lv_font_conv subsets.
   License: SIL Open Font License 1.1
   Source: https://fonts.google.com/specimen/Nunito

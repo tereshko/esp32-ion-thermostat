@@ -115,9 +115,6 @@ physical access to the panel.
 
 ## Related
 
-- [`../panel-calib-fw/`](../panel-calib-fw/) — ST7796 gamma/inversion
-  calibration firmware used to pick the panel register settings by
-  eye on the real hardware.
 - [`../docs/PANEL.md`](../docs/PANEL.md) — panel hardware notes.
 - Root [`../README.md`](../README.md) — the thermostat system this
   panel belongs to.
