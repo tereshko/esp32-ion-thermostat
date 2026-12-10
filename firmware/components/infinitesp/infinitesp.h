@@ -875,8 +875,16 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // fan-circulation lambda behind a default-off enable switch,
   // because byte 30 has never been write-tested live.
   // ============================================================
-  bool write_activity_heat(uint8_t activity, uint8_t fahrenheit);
-  bool write_activity_cool(uint8_t activity, uint8_t fahrenheit);
+  // deadband_exempt: skip ONLY the cool >= heat + 3 guard. The
+  // pair gap is an Auto-mode concept (owner, 2026-12-10); the
+  // nursery switch-off reset in Heat/Cool mode writes the one
+  // active setpoint and leaves the inert byte wherever it sits,
+  // which the deadband guard would otherwise refuse exactly
+  // when the inert byte sits inside the gap. Every other guard
+  // (SAM, range, row cache, bus health, rate limit) still
+  // applies. Only that reset passes true.
+  bool write_activity_heat(uint8_t activity, uint8_t fahrenheit, bool deadband_exempt = false);
+  bool write_activity_cool(uint8_t activity, uint8_t fahrenheit, bool deadband_exempt = false);
   bool write_activity_pair(uint8_t activity, uint8_t heat_f, uint8_t cool_f);
   bool write_activity_fan(uint8_t activity, uint8_t fan_mode);
   // Read-back getters for any activity (row bytes from the poll
@@ -898,6 +906,9 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   }
   std::pair<int, int> steer_pair(int state, float target_f) const {
     return infinitesp_core::steer_pair(state, target_f);
+  }
+  infinitesp_core::SteerOffReset steer_off_reset(int mode, float target_f) const {
+    return infinitesp_core::steer_off_reset(mode, target_f);
   }
   // ============================================================
   // FAN CIRCULATION OWNERSHIP — thin wrapper over the pure core
@@ -1330,7 +1341,8 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // full-row func-0x0C RMW frame + write-through cache + rate-limit
   // stamp + arm the post-write verification (next real 400A reply
   // is compared against the queued row in handle_reply_()).
-  bool write_comfort_bytes_(uint8_t activity, int heat_f, int cool_f, int fan_mode);
+  bool write_comfort_bytes_(uint8_t activity, int heat_f, int cool_f, int fan_mode,
+                            bool deadband_exempt = false);
   static constexpr uint32_t COMFORT_WRITE_MIN_INTERVAL_MS = 10000;   // global, all 400A writes
   static constexpr uint32_t BUS_HEALTH_MAX_REPLY_AGE_MS = 60000;     // thermostat must have answered a poll this recently
   static constexpr uint32_t EQUIP_STATE_MAX_AGE_MS = 120000;         // staleness ceiling for the passive equipment getters

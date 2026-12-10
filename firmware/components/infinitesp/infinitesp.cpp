@@ -2816,7 +2816,8 @@ void InfinitESPComponent::defer_manual_row_write_(uint16_t reg, const std::vecto
 //      write ACK, so the next poll is the only confirmation there
 //      is).
 // ============================================================
-bool InfinitESPComponent::write_comfort_bytes_(uint8_t activity, int heat_f, int cool_f, int fan_mode) {
+bool InfinitESPComponent::write_comfort_bytes_(uint8_t activity, int heat_f, int cool_f, int fan_mode,
+                                                bool deadband_exempt) {
   static const char *const ACTIVITY_NAMES[COMFORT_ACTIVITY_COUNT] = {"home", "away", "sleep", "wake", "manual"};
   if (!sam_enabled()) {
     ESP_LOGW("InfinitESP", "400A write refused: SAM emulation disabled");
@@ -2866,7 +2867,11 @@ bool InfinitESPComponent::write_comfort_bytes_(uint8_t activity, int heat_f, int
   // Deadband guards the pair THIS write creates. A fan-only write must
   // not be refused because of a pair the wall already holds (the wall
   // may legitimately serve cool < heat + 3 in a row we did not write).
-  if (pair_changed && !infinitesp_core::comfort_pair_ok(new_row[base + 0], new_row[base + 1])) {
+  // deadband_exempt (nursery switch-off reset in Heat/Cool mode only):
+  // the gap is an Auto-mode concept, so the one active setpoint is
+  // written and the inert byte stays wherever it sits.
+  if (pair_changed && !deadband_exempt &&
+      !infinitesp_core::comfort_pair_ok(new_row[base + 0], new_row[base + 1])) {
     ESP_LOGW("InfinitESP",
              "400A write refused: %s pair heat %u / cool %u would break deadband (need cool >= heat + 3)",
              ACTIVITY_NAMES[activity], new_row[base + 0], new_row[base + 1]);
@@ -3077,12 +3082,14 @@ int InfinitESPComponent::get_manual_fan() const {
 // PHASE 5 public surface (see the header comment at the
 // declarations). All writes funnel into write_comfort_bytes_().
 // ============================================================
-bool InfinitESPComponent::write_activity_heat(uint8_t activity, uint8_t fahrenheit) {
-  return write_comfort_bytes_(activity, (int) fahrenheit, -1, -1);
+bool InfinitESPComponent::write_activity_heat(uint8_t activity, uint8_t fahrenheit,
+                                               bool deadband_exempt) {
+  return write_comfort_bytes_(activity, (int) fahrenheit, -1, -1, deadband_exempt);
 }
 
-bool InfinitESPComponent::write_activity_cool(uint8_t activity, uint8_t fahrenheit) {
-  return write_comfort_bytes_(activity, -1, (int) fahrenheit, -1);
+bool InfinitESPComponent::write_activity_cool(uint8_t activity, uint8_t fahrenheit,
+                                               bool deadband_exempt) {
+  return write_comfort_bytes_(activity, -1, (int) fahrenheit, -1, deadband_exempt);
 }
 
 bool InfinitESPComponent::write_activity_pair(uint8_t activity, uint8_t heat_f, uint8_t cool_f) {

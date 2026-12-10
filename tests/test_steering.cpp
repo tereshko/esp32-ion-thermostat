@@ -153,3 +153,41 @@ TEST(steer_pair_always_respects_deadband) {
     }
   }
 }
+
+TEST(steer_off_reset_is_mode_aware) {
+  // Owner's rule (2026-12-10): the pair gap is an Auto-mode
+  // concept. Heat writes heat only, Cool writes cool only,
+  // Auto/Off/Fan Only write the pair target / target + 3, and
+  // an unknown mode (-1, incl. the caller's stale-mode mapping)
+  // falls back to the same pair.
+  SteerOffReset r = steer_off_reset(kModeHeat, 72.0f);
+  CHECK(r.write_heat);
+  CHECK_EQ(r.heat_f, 72);
+  CHECK(!r.write_cool);
+  r = steer_off_reset(kModeCool, 72.0f);
+  CHECK(!r.write_heat);
+  CHECK(r.write_cool);
+  CHECK_EQ(r.cool_f, 72);
+  const int pair_modes[] = {kModeAuto, kModeOff, kModeFanOnly, -1};
+  for (int m : pair_modes) {
+    r = steer_off_reset(m, 72.0f);
+    CHECK(r.write_heat);
+    CHECK_EQ(r.heat_f, 72);
+    CHECK(r.write_cool);
+    CHECK_EQ(r.cool_f, 75);
+  }
+}
+
+TEST(steer_off_reset_pair_always_respects_deadband) {
+  const float targets[] = {50.0f, 60.0f, 68.0f, 72.0f, 80.0f, 90.0f, 98.0f, 99.0f};
+  for (float t : targets) {
+    SteerOffReset r = steer_off_reset(kModeAuto, t);
+    CHECK(comfort_pair_ok(r.heat_f, r.cool_f));
+    CHECK(r.heat_f >= 50);
+    CHECK(r.cool_f <= 99);
+    CHECK_EQ(r.cool_f, r.heat_f + 3);
+    // Single-side writes land exactly on the target.
+    CHECK_EQ(steer_off_reset(kModeHeat, t).heat_f, (int) t);
+    CHECK_EQ(steer_off_reset(kModeCool, t).cool_f, (int) t);
+  }
+}
