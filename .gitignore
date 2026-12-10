@@ -5,7 +5,7 @@
 # ESPHome build state
 .esphome/
 
-# PlatformIO build state (panel-fw, panel-calib-fw)
+# PlatformIO build state (panel-fw)
 .pio/
 **/__pycache__/
 
