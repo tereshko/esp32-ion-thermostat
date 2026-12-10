@@ -658,8 +658,10 @@ select:
 
 # ============================================================
 # FEATURE SWITCHES — optimistic template switches. Flipping one
-# only changes local state that the interval lambdas below read;
-# the switches themselves never touch the bus. All are
+# changes local state that the interval lambdas below read; with
+# one exception the switches themselves never touch the bus:
+# turning Nursery Temperature Control OFF writes the switch-off
+# reset pair (see its turn_off_action). All are
 # RESTORE_DEFAULT_OFF: after any reboot every feature stays off
 # until the author turns it on.
 # "Fan Control Enable" is the first-test gate for the
@@ -676,8 +678,50 @@ switch:
     turn_on_action:
       - lambda: id(steering_switch).publish_state(true);
     turn_off_action:
-      - lambda: id(steering_switch).publish_state(false);
-
+      - lambda: |-
+          id(steering_switch).publish_state(false);
+          // Switch-off reset (owner, 2026-12-10): the manual
+          // setpoint(s) reset from the nursery target so no stale
+          // value survives switch-off (target 72 with heat
+          // standing at 74 heated the house to 74; the mirror
+          // image over-cools in summer). The pair gap is an
+          // Auto-mode concept, so the reset is mode-aware
+          // (steer_off_reset in the pure core), using the polled
+          // 4605 mode: Heat writes heat only, Cool writes cool
+          // only, Auto/Off/Fan Only write heat = target and
+          // cool = target + 3. An unknown mode, or a mode cache
+          // older than 120 s (the 4605 poll runs every ~45 s),
+          // falls back to that same pair. ONE write through the
+          // same guarded write-core the law uses; the single-side
+          // Heat/Cool writes pass deadband_exempt because the
+          // inert byte may legitimately sit inside the gap.
+          // If a hub guard refuses (unhealthy bus, stale row
+          // cache, rate limit), the pair stays as-is and the hub
+          // logs the reason — the same one-shot behavior as the
+          // HA setpoint numbers. No retry: after switch-off the
+          // manual numbers are the owner's again.
+          int mode = id(infinitesp_hub).get_system_mode();
+          if (id(infinitesp_hub).get_sysctrl_cache_age_ms() > 120000)
+            mode = -1;  // stale mode: pair fallback
+          auto rst = id(infinitesp_hub).steer_off_reset(mode, id(room_target).state);
+          bool ok;
+          if (rst.write_heat && rst.write_cool)
+            ok = id(infinitesp_hub).write_activity_pair(4, (uint8_t) rst.heat_f,
+                                                        (uint8_t) rst.cool_f);
+          else if (rst.write_heat)
+            ok = id(infinitesp_hub).write_activity_heat(4, (uint8_t) rst.heat_f, true);
+          else
+            ok = id(infinitesp_hub).write_activity_cool(4, (uint8_t) rst.cool_f, true);
+          if (ok) {
+            ESP_LOGI("steering",
+                     "nursery control off (mode %d): manual reset heat %s%d cool %s%d",
+                     mode, rst.write_heat ? "" : "(kept) ", rst.heat_f,
+                     rst.write_cool ? "" : "(kept) ", rst.cool_f);
+          } else {
+            ESP_LOGW("steering",
+                     "nursery control off (mode %d): reset write refused by a hub guard",
+                     mode);
+          }
   - platform: template
     name: "Fan Circulation"
     id: fan_circ_switch
@@ -794,8 +838,11 @@ interval:
 # Stale or missing sensor (> 900 s) = no writes; the pair
 # then stays wherever it was and the wall runs on its own
 # sensor — bounded by the parked/call values above.
-# Switch OFF = state forgotten, no writes; the pair stays
-# as last written until a person changes it.
+# Switch OFF = state forgotten here; the switch's own
+# turn_off_action writes the mode-aware reset once (Heat:
+# heat = target; Cool: cool = target; otherwise the pair
+# target / target + 3 — owner, 2026-12-10), and after that
+# the pair is the owner's until a person changes it.
 # (Replaced the phase-5 feedback/episode law the same day:
 # the owner asked for one target and a plain on/off law
 # with his own thresholds — see D12.)

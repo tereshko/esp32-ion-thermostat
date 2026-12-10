@@ -358,6 +358,47 @@ inline std::pair<int, int> steer_pair(int state, float target_f) {
   return {ph, pc};
 }
 
+// What the nursery switch-off reset writes (owner, 2026-12-10).
+// The heat/cool pair with its 3 F gap is an AUTO-mode concept:
+// in Heat mode only heat matters and cool may sit anywhere
+// (even equal to heat); in Cool mode only cool matters. So the
+// reset is mode-aware, using the polled 4605 system mode:
+//   Heat: heat := target, cool untouched
+//   Cool: cool := target, heat untouched
+//   Auto / Off / Fan Only / unknown: heat := target,
+//     cool := target + 3 (no active side to privilege, so the
+//     pair lands with its gap; unknown/stale mode falls back
+//     to the same pair — the caller maps stale to -1)
+// Before this, switch-off wrote nothing and the house heated to
+// whatever heat byte tracking had last left standing (target 72,
+// heat at 74 -> house heated to 74; the mirror image over-cools
+// in summer). A false write_* flag means "do not touch that
+// byte"; the value beside it is then meaningless (-1).
+struct SteerOffReset {
+  bool write_heat;
+  int heat_f;
+  bool write_cool;
+  int cool_f;
+};
+
+inline SteerOffReset steer_off_reset(int mode, float target_f) {
+  int t = (int) lroundf(target_f);
+  if (t < 50)
+    t = 50;
+  if (t > 99)
+    t = 99;
+  if (mode == kModeHeat)
+    return {true, t, false, -1};
+  if (mode == kModeCool)
+    return {false, -1, true, t};
+  int pc = t + 3;
+  if (pc > 99) {
+    pc = 99;
+    t = pc - 3;
+  }
+  return {true, t, true, pc};
+}
+
 // ------------------------------------------------------------
 // Fan circulation ownership (the write side of the fan-circ
 // automation in thermostat.yaml). Circulation puts fan LOW on

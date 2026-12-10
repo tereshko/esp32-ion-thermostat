@@ -402,7 +402,27 @@ so a just-stopped call cannot re-adopt itself. The
 Anticipation % setting is retired with the old law (hidden
 behind the flag). Manual setpoint numbers are unchanged and
 remain the control whenever the nursery switch is off.
-*(2026-12-01.)*
+*(2026-12-01.)* Switch-off addendum (owner, 2026-12-10):
+turning the nursery switch OFF resets the manual setpoint(s)
+from the nursery target, mode-aware — the heat/cool pair gap
+is an Auto-mode concept, so Heat mode writes heat = target
+only (cool untouched, wherever it sits), Cool mode writes
+cool = target only, and Auto/Off/Fan Only (or an unknown or
+>120 s stale polled mode) write the pair heat = target,
+cool = target + 3. Before this, switch-off wrote nothing and
+the house heated to whatever heat byte tracking had last left
+standing (target 72, heat at 74 → house heated to 74; the
+mirror image over-cools in summer). The reset is one write
+through the same guarded write-core the law uses; the
+single-side Heat/Cool writes are exempt from the write-core's
+deadband guard only (the inert byte may legitimately sit
+inside the gap — every other guard still applies). It is
+one-shot like the HA setpoint numbers: if a hub guard refuses
+(unhealthy bus, stale row cache, rate limit), the pair stays
+and the refusal is logged; there is no retry, because after
+switch-off the manual numbers are the owner's again. The
+decision is `infinitesp_core::steer_off_reset`, pinned by
+`tests/test_steering.cpp`.
 
 ---
 
