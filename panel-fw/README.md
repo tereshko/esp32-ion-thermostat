@@ -18,8 +18,8 @@ written directly on LovyanGFX + LVGL.
 - ESP32-S3 **N16R8** dev board (16 MB quad flash — verified by
   esptool, see the flash-size note below — with 8 MB octal PSRAM)
 - ST7796 320x480 SPI display module (MSP3526 class), portrait,
-  80 MHz SPI by design (currently set to 40 MHz — diagnostic, see
-  the stack note below)
+  SPI by design up to 80 MHz on the final PCB (currently 26.7 MHz
+  on the Dupont bench wiring — see the stack note below)
 - FT6336 capacitive touch (I2C; raw reader on the default display
   path, LovyanGFX Touch_FT5x06 on the fallback path)
 - SHT40 temperature/humidity sensor (I2C 0x44) and TSL2591 light
@@ -40,21 +40,26 @@ The firmware builds from the checked-in bitmap fonts in [`src/fonts/`](src/fonts
 The Nunito and Material TTFs in [`tools/fonts/`](tools/fonts/) are retained
 for font regeneration only.
 
-Display output defaults to the **esp_lcd SPI DMA** path with an
-**asynchronous flush** (`PANEL_FLUSH_ASYNC 1` in `src/main.cpp`):
-two 20-line draw buffers let LVGL render the next strip while
-the previous one is still clocking out; setting the flag to `0`
-restores the serialized flush. Neither path returns a DMA-owned buffer
+Display output defaults to the **esp_lcd SPI DMA** path with the
+**serialized flush** (`PANEL_FLUSH_ASYNC 0` in `src/main.cpp`,
+since build 28): one 40-line draw buffer, and `disp_flush` waits
+for its own DMA completion before returning the buffer to LVGL.
+Setting the flag to `1` restores the asynchronous flush (two
+20-line buffers, render/wire overlap; audited race-free
+2026-12-11). Neither path returns a DMA-owned buffer
 to LVGL without completion. A lost completion or ambiguous color
 submission logs the failure and restarts the panel; failure to set
 the address window before any color submission drops only that strip.
 The SPI clock is
-`PANEL_LCD_SPI_HZ` in `src/main.cpp`: the design value is
-**80 MHz** (owner's decision 2026-12-07, shipped since Build 1a),
-but the tree currently carries **40 MHz** as a diagnostic step in
-the display-corruption investigation (since 2026-12-08); the build
-likewise uses -Os instead of the usual -O2 while the investigation
-runs. Mind the ESP32-S3
+`PANEL_LCD_SPI_HZ` in `src/main.cpp`: **26.7 MHz** since build 28
+(2026-12-11). 80 MHz glitched on the Dupont bench wiring and the
+diagnostic 40 MHz still showed a garbled band in the owner's
+photo; the flush path was audited end to end and exonerated
+(no buffer-reuse race in either mode), so the corruption is
+electrical. Build 28 also repaints the whole active screen every
+30 s while idle, so a corrupted band heals itself; `[hb]` prints
+`lcd bands / winfail / heal` counters. Raising the clock waits
+for the final PCB. The build uses -Os. Mind the ESP32-S3
 SPI divider ladder when touching it: the direct 80 MHz path is
 taken only for requests strictly above 60 MHz, so the earlier
 "60 MHz" default silently ran at 40 MHz — the achievable steps

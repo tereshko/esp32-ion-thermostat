@@ -16,10 +16,20 @@
  * Display glue: the default output path is esp_lcd (ESP-IDF) SPI
  * with a DMA queue — panel-dma-fw backend C, ported here after
  * the owner's live bench run 2026-12-07 (full redraw 128 ms ->
- * 60 ms against the old sync path). The clock ships at a real
- * 80 MHz (PANEL_LCD_SPI_HZ below, owner's decision 2026-12-07);
- * the earlier "60 MHz" setting in fact ran at 40 MHz — see the
- * define's comment for the divider ladder. Build 1a (bisect,
+ * 60 ms against the old sync path). The clock shipped at a real
+ * 80 MHz, then diagnostically at 40 MHz (PR #14); the owner's
+ * 2026-12-11 photo showed a garbled band at 40 MHz too. The
+ * flush path was audited end to end for that build: no
+ * buffer-reuse race exists in either flush mode (LVGL waits
+ * before every subsequent flush; tx_param is synchronous
+ * polling and drains the queue; exactly one completion
+ * callback per band) — the corruption is electrical, on the
+ * Dupont bench wiring into a controller specified near
+ * 15 MHz. Build 28 therefore ships 26.7 MHz, the SERIALIZED
+ * flush, and a 30 s self-healing full redraw while idle, so a
+ * corrupted band cannot persist; [hb] carries the counters
+ * that prove or refute this on the bench. See
+ * docs/PANEL-HARDWARE-AND-DESIGN.md. Build 1a (bisect,
  * 2026-12-07): ladder step 1 (full GPIO drive strength, CS
  * pre-transaction delay) is REVERTED after Build 1 booted
  * healthy but showed a uniformly dark panel — the physical
@@ -169,15 +179,19 @@ lv_result_t lv_mem_test_core(void) {
 #define PANEL_FLUSH_ESP_LCD_DMA 1
 #endif
 
-/* Async flush experiment (Build 2, 2026-12-07); only meaningful
- * with PANEL_FLUSH_ESP_LCD_DMA 1. 1: two 20-line draw buffers,
- * disp_flush_async queues each band and returns without waiting
- * (rendering of the next band overlaps the DMA), and
- * disp_flush_wait blocks on the completion semaphore when LVGL
- * reclaims the busy buffer. 0: the serialized flush, unchanged.
- * See the file header for why this is not the banned design. */
+/* Flush mode; only meaningful with PANEL_FLUSH_ESP_LCD_DMA 1.
+ * 0 (default since build 28): the serialized flush — one
+ * 40-line buffer, disp_flush waits for its own DMA completion
+ * before returning the buffer to LVGL. Menu/standby screens
+ * do not need render/wire overlap, and serialization removes
+ * every pipelining variable from the artifact hunt.
+ * 1: the Build 2 async experiment — two 20-line buffers,
+ * disp_flush_async queues each band and returns without
+ * waiting, disp_flush_wait blocks on the completion semaphore
+ * when LVGL reclaims the busy buffer. Audited race-free
+ * 2026-12-11 (see file header); kept behind the define. */
 #ifndef PANEL_FLUSH_ASYNC
-#define PANEL_FLUSH_ASYNC 1
+#define PANEL_FLUSH_ASYNC 0
 #endif
 
 /* Panel tuning selection for the manual ST7796 init in
@@ -203,14 +217,18 @@ lv_result_t lv_mem_test_core(void) {
  * achievable ladder near the top is 80 / 40 / 26.7 MHz — a
  * request of exactly 60000000 silently ran at 40 MHz (the
  * earlier "60 MHz" default; verified against the ESP-IDF
- * divider code 2026-12-07). 80000000 is the owner's decision
- * (2026-12-07): real 80 MHz. Ladder step 1 (GPIO_DRIVE_CAP_3
- * on SCK/MOSI/CS + cs_ena_pretrans) was tried in Build 1 and
- * reverted in Build 1a — dark panel on the bench; see the file
- * header. The bench verdict on plain 80 MHz over the Dupont
- * wiring is pending; 40 MHz is the proven-clean fallback and
- * is one edit of this define away. */
-#define PANEL_LCD_SPI_HZ 40000000u
+ * divider code 2026-12-07). History: 80 MHz (owner decision
+ * 2026-12-07) glitched on the Dupont bench wiring; 40 MHz
+ * (diagnostic, PR #14) still showed a garbled band in the
+ * owner's 2026-12-11 photo. Build 28 ships 26.7 MHz — the
+ * next ladder step, inside the GPIO-matrix comfort zone and
+ * closer to the ST7796's ~15 MHz write spec; a full frame is
+ * ~92 ms of wire time. Ladder step 1 (GPIO_DRIVE_CAP_3 on
+ * SCK/MOSI/CS + cs_ena_pretrans) was tried in Build 1 and
+ * reverted in Build 1a — dark panel on the bench; those knobs
+ * stay off. Raising the clock again waits for the final PCB
+ * (short traces, native FSPI pins). */
+#define PANEL_LCD_SPI_HZ 26666666u
 
 #if PANEL_FLUSH_ESP_LCD_DMA
 #include "driver/gpio.h"
@@ -335,6 +353,14 @@ static const uint32_t BUF_LINES = 20;   /* per buffer; two buffers */
 #else
 static const uint32_t BUF_LINES = 40;   /* single buffer */
 #endif
+
+/* Artifact diagnostics (build 28): cumulative counters printed
+ * in [hb]. bands = color transfers submitted; winfail =
+ * window-setup failures (the one designed band drop — if this
+ * ever moves, the drop path is live and the log line names the
+ * error); heal = idle self-healing full redraws issued. A
+ * garbled band with winfail == 0 is the physical layer. */
+static uint32_t g_lcd_bands = 0, g_lcd_winfail = 0, g_lcd_heals = 0;
 
 #if PANEL_FLUSH_ESP_LCD_DMA
 /* ================= esp_lcd SPI + DMA queue (panel-dma-fw backend C) ================= */
@@ -642,6 +668,7 @@ static bool lcd_queue_band(lv_display_t *display, const lv_area_t *area, uint8_t
   esp_err_t err = esp_lcd_panel_io_tx_param(g_io, 0x2A, caset, 4);
   if (err == ESP_OK) err = esp_lcd_panel_io_tx_param(g_io, 0x2B, raset, 4);
   if (err != ESP_OK) {
+    g_lcd_winfail++;
     static uint32_t last_err_log_ms = millis() - 1000;
     uint32_t now_ms = millis();
     if (now_ms - last_err_log_ms >= 1000) {
@@ -660,6 +687,7 @@ static bool lcd_queue_band(lv_display_t *display, const lv_area_t *area, uint8_t
   (void)display;
   err = esp_lcd_panel_io_tx_color(g_io, 0x2C, data, pixels * 2);
   if (err != ESP_OK) lcd_restart("color submission failed", err);
+  g_lcd_bands++;
   return true;
 }
 
@@ -669,13 +697,25 @@ static void lcd_wait_for_dma(void) {
 }
 
 #if PANEL_FLUSH_ASYNC
-static bool lcd_dma_pending = false;
+/* Pending-transfer COUNT, not a bool (build 28 hardening): the
+ * old bool was overwritten by each flush's result, which was
+ * safe only because LVGL's wait-before-flush guarantee meant
+ * the previous transfer was always consumed first. The count
+ * plus the defensive drain below keep the semaphore accounting
+ * correct even if that guarantee is ever broken by a future
+ * LVGL or call-site change — a stale completion token can
+ * never be mistaken for the next transfer's. */
+static int lcd_dma_pending = 0;
 
 static void disp_flush_async(lv_display_t *display, const lv_area_t *area, uint8_t *data) {
 #if PERF_LOG
   uint32_t t0 = micros();
 #endif
-  lcd_dma_pending = lcd_queue_band(display, area, data);
+  if (lcd_dma_pending > 0) {   /* should not happen; drain, never overwrite */
+    lcd_wait_for_dma();
+    lcd_dma_pending = 0;
+  }
+  lcd_dma_pending = lcd_queue_band(display, area, data) ? 1 : 0;
 #if PERF_LOG
   g_perf_xfer_total_us += micros() - t0;
 #endif
@@ -684,9 +724,9 @@ static void disp_flush_async(lv_display_t *display, const lv_area_t *area, uint8
 /* LVGL returns the buffer to its renderer when this callback returns. */
 static void disp_flush_wait(lv_display_t *display) {
   (void)display;
-  if (lcd_dma_pending) {
+  if (lcd_dma_pending > 0) {
     lcd_wait_for_dma();
-    lcd_dma_pending = false;
+    lcd_dma_pending = 0;
   }
 }
 
@@ -983,6 +1023,7 @@ static PersistField<int> int_settings[] = {
   {"night", &PanelState::night_mode}, {"snd", &PanelState::snd_touch},
   {"pin", &PanelState::pin_enabled}, {"vol", &PanelState::vol_pct},
   {"tauto", &PanelState::time_auto}, {"t12h", &PanelState::time_12h},
+  {"units", &PanelState::units_c},
   {"wdnh", &PanelState::wd_noheat}, {"wdlg", &PanelState::wd_long},
   {"alow", &PanelState::alert_low}, {"ahum", &PanelState::alert_hum},
 };
@@ -1034,6 +1075,7 @@ static void load_state(void) {
   nvs_clamp("ref_source", S.ref_source, 0, 3, 3);        /* -> Average (factory default) */
   nvs_clamp("time_auto", S.time_auto, 0, 1, 1);          /* -> Auto (internet) */
   nvs_clamp("time_12h", S.time_12h, 0, 1, 1);            /* -> 12-hour */
+  nvs_clamp("units_c", S.units_c, 0, 1, 0);              /* -> Fahrenheit */
   {
     static const int circ_opts[7] = {0, 5, 10, 15, 20, 25, 30};
     bool circ_ok = false;
@@ -1297,10 +1339,11 @@ void setup(void) {
    * watchdog vs brownout), then a [cp] line after every init
    * stage (plus one per screen inside build_all_screens), so a
    * crash or hang localizes from a single monitor log. */
-  Serial.printf("[panel-fw] boot — panel-fw build %d (LVGL9, display: %s, SPI %u MHz, init: %s, no ESPHome), built %s %s\n",
+  Serial.printf("[panel-fw] boot — panel-fw build %d (LVGL9, display: %s, SPI %u.%u MHz, init: %s, no ESPHome), built %s %s\n",
                 PANEL_FW_BUILD,
                 PANEL_FLUSH_ESP_LCD_DMA ? "esp_lcd DMA" : "LovyanGFX sync",
-                (unsigned)(PANEL_LCD_SPI_HZ / 1000000u),
+                (unsigned)(((PANEL_LCD_SPI_HZ + 50000u) / 100000u) / 10u),
+                (unsigned)(((PANEL_LCD_SPI_HZ + 50000u) / 100000u) % 10u),
 #if PANEL_FLUSH_ESP_LCD_DMA
                 PANEL_INIT_VENDOR ? "QDtech vendor" : "LovyanGFX list0",
 #else
@@ -1367,8 +1410,11 @@ void setup(void) {
 #if PANEL_FLUSH_ESP_LCD_DMA
   esp_panel_init(PANEL_LCD_SPI_HZ);      /* needs g_disp: the done callback's user_ctx */
   Serial.printf("[panel-fw][cp] display init done\n");
-  Serial.printf("[panel-fw] panel %ux%u rotation 0 (esp_lcd DMA, SPI %u MHz)\n",
-                (unsigned)SCR_W, (unsigned)SCR_H, (unsigned)(PANEL_LCD_SPI_HZ / 1000000u));
+  Serial.printf("[panel-fw] panel %ux%u rotation 0 (esp_lcd DMA %s flush, SPI %u.%u MHz)\n",
+                (unsigned)SCR_W, (unsigned)SCR_H,
+                PANEL_FLUSH_ASYNC ? "async" : "serialized",
+                (unsigned)(((PANEL_LCD_SPI_HZ + 50000u) / 100000u) / 10u),
+                (unsigned)(((PANEL_LCD_SPI_HZ + 50000u) / 100000u) % 10u));
 #endif
   /* Partial draw buffers in internal (DMA-capable) RAM.
    * They MUST land in internal SRAM (never PSRAM): the SPI DMA
@@ -1527,6 +1573,22 @@ void loop(void) {
       save_state_if_changed();
     }
   }
+  /* Self-healing redraw (build 28): the ST7796 link has no
+   * framing or checksums, so one electrically corrupted band
+   * would otherwise sit on a static screen forever. While the
+   * panel is idle, repaint the whole active screen every
+   * 30 s — identical pixels, ~92 ms of wire time at 26.7 MHz,
+   * invisible in practice — so any garbled band heals itself
+   * within half a minute. Never while the user is touching. */
+  {
+    static uint32_t t_heal = 0;
+    if (now - t_heal >= 30000 && g_disp &&
+        lv_display_get_inactive_time(g_disp) > 5000) {
+      t_heal = now;
+      lv_obj_invalidate(lv_screen_active());
+      g_lcd_heals++;
+    }
+  }
   if (now - t_backlight >= 2000) {
     t_backlight = now;
     backlight_tick();
@@ -1547,7 +1609,8 @@ void loop(void) {
     constexpr uint32_t dma = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA;
     constexpr uint32_t psram = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
     Serial.printf("[panel-fw][hb] int %u/%u, dma %u/%u, psram %u/%u free/largest, "
-                  "up %u s, screen %d, sht40 %s, loop stack min free %u\n",
+                  "up %u s, screen %d, sht40 %s, loop stack min free %u, "
+                  "lcd bands %u winfail %u heal %u\n",
                   (unsigned)heap_caps_get_free_size(internal),
                   (unsigned)heap_caps_get_largest_free_block(internal),
                   (unsigned)heap_caps_get_free_size(dma),
@@ -1555,7 +1618,9 @@ void loop(void) {
                   (unsigned)heap_caps_get_free_size(psram),
                   (unsigned)heap_caps_get_largest_free_block(psram),
                   (unsigned)g_uptime_s, act_idx, sht_stat_str(g_sht_stat),
-                  (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+                  (unsigned)uxTaskGetStackHighWaterMark(nullptr),
+                  (unsigned)g_lcd_bands, (unsigned)g_lcd_winfail,
+                  (unsigned)g_lcd_heals);
   }
 
   /* idle 60 s -> standby (YAML lvgl on_idle) */
