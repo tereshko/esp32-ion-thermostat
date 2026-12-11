@@ -1,0 +1,76 @@
+name: release
+
+# Every merge to main publishes the panel build as a GitHub
+# Release tagged build-<N>, where N is PANEL_FW_BUILD (by the
+# versioning rule in panel-fw/include/version.h, the number of
+# the PR that produced the firmware). Idempotent: if the
+# release for the current build number already exists — a
+# docs-only or node-only merge that did not bump the panel
+# build — the workflow exits successfully without duplicating
+# or failing. Attached: firmware.bin, the merged single-file
+# flash image, and panel-fw.zip (source bundle).
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read build number and check for existing release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          build=$(grep -oP '#define PANEL_FW_BUILD \K[0-9]+' panel-fw/include/version.h)
+          test -n "$build"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          if gh release view "build-$build" > /dev/null 2>&1; then
+            echo "Release build-$build already exists; nothing to publish."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build and package panel firmware
+        if: steps.check.outputs.exists == 'false'
+        uses: ./.github/actions/build-panel-fw
+      - name: Create GitHub Release
+        if: steps.check.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD: ${{ steps.check.outputs.build }}
+        run: |
+          cat > release-notes.md <<EOF
+          Panel firmware **build $BUILD** (merge commit ${{ github.sha }}).
+
+          ## Flashing
+
+          Merged single-file image (bootloader + partition table +
+          boot_app0 + app), one command, no PlatformIO needed:
+
+          \`\`\`
+          esptool --chip esp32s3 --port <PORT> write-flash 0x0 panel-fw-build-$BUILD-merged.bin
+          \`\`\`
+
+          Or from source: unzip \`panel-fw.zip\`, then in the
+          \`panel-fw\` folder run \`pio run -e panel-fw -t upload\`.
+
+          \`panel-fw-build-$BUILD-firmware.bin\` is the app image
+          alone (flashes at 0x10000; the merged image is the one
+          to use for a blank or repartitioned board).
+          EOF
+          gh release create "build-$BUILD" \
+            --title "panel-fw build $BUILD" \
+            --notes-file release-notes.md \
+            "dist/panel-fw-build-$BUILD-firmware.bin" \
+            "dist/panel-fw-build-$BUILD-merged.bin" \
+            dist/panel-fw.zip

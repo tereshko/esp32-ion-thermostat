@@ -1,0 +1,82 @@
+name: Build and package panel-fw
+description: >-
+  Builds both panel-fw envs and stages the deliverables in dist/:
+  firmware.bin (default + release envs), a merged single-file flash
+  image, and panel-fw.zip (the source bundle). Shared by
+  panel-fw.yml (CI artifacts) and release.yml (GitHub Release) so
+  the two can never package different things.
+
+outputs:
+  build-number:
+    description: PANEL_FW_BUILD from panel-fw/include/version.h
+    value: ${{ steps.version.outputs.build }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - name: Cache PlatformIO and panel libdeps
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.platformio
+          panel-fw/.pio/libdeps
+        key: panel-fw-pio-${{ hashFiles('panel-fw/platformio.ini') }}
+        restore-keys: |
+          panel-fw-pio-
+    - name: Install PlatformIO
+      shell: bash
+      run: pip install platformio
+    - name: Read build number
+      id: version
+      shell: bash
+      run: |
+        build=$(grep -oP '#define PANEL_FW_BUILD \K[0-9]+' panel-fw/include/version.h)
+        test -n "$build"
+        echo "build=$build" >> "$GITHUB_OUTPUT"
+        echo "PANEL_FW_BUILD=$build"
+    - name: Build panel firmware (default + release envs)
+      shell: bash
+      working-directory: panel-fw
+      run: pio run
+    - name: Package deliverables into dist/
+      shell: bash
+      env:
+        BUILD: ${{ steps.version.outputs.build }}
+      run: |
+        set -euo pipefail
+        mkdir -p dist
+        build_dir=panel-fw/.pio/build/panel-fw
+        cp "$build_dir/firmware.bin" "dist/panel-fw-build-$BUILD-firmware.bin"
+        cp panel-fw/.pio/build/panel-fw-release/firmware.bin \
+           "dist/panel-fw-build-$BUILD-release-firmware.bin"
+        # Merged single-file image, flashable at 0x0 in one esptool
+        # command. Offsets are the ones PlatformIO itself writes on
+        # upload (verified against the bench upload log): bootloader
+        # 0x0, partition table 0x8000, boot_app0 0xe000, app 0x10000.
+        # esptool comes from the PlatformIO package the build just
+        # used, so the merge tool matches the upload tool. Flash
+        # mode/freq/size default to "keep": the bootloader header
+        # already encodes qio/80 MHz/16 MB from platformio.ini.
+        esptool=$(find "$HOME/.platformio/packages/tool-esptool" \
+                    -maxdepth 1 -name 'esptool*' -type f | head -n 1)
+        test -n "$esptool"
+        boot_app0="$HOME/.platformio/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin"
+        test -f "$boot_app0"
+        "$esptool" --chip esp32s3 merge-bin \
+          -o "dist/panel-fw-build-$BUILD-merged.bin" \
+          0x0     "$build_dir/bootloader.bin" \
+          0x8000  "$build_dir/partitions.bin" \
+          0xe000  "$boot_app0" \
+          0x10000 "$build_dir/firmware.bin"
+        # Source bundle, same composition as the hand-delivered zip:
+        # platformio.ini + src/ + include/ + the ROM-symbol guard the
+        # ini references, under a panel-fw/ prefix.
+        zip -r dist/panel-fw.zip \
+          panel-fw/platformio.ini \
+          panel-fw/src \
+          panel-fw/include \
+          panel-fw/tools/check_rom_symbols.py
+        ls -la dist/
