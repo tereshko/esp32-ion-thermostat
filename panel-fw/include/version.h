@@ -6,7 +6,7 @@
  * firmware. Every panel-fw PR bumps this constant to its own PR
  * number in the same commit; docs-only PRs do not touch it. The
  * boot banner and About screen both read this one constant. */
-#define PANEL_FW_BUILD 25
+#define PANEL_FW_BUILD 26
 
 #define PANEL_FW_STRINGIFY_INNER(x) #x
 #define PANEL_FW_STRINGIFY(x) PANEL_FW_STRINGIFY_INNER(x)

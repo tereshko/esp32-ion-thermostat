@@ -982,6 +982,7 @@ static PersistField<int> int_settings[] = {
   {"ref", &PanelState::ref_source}, {"bauto", &PanelState::bright_auto},
   {"night", &PanelState::night_mode}, {"snd", &PanelState::snd_touch},
   {"pin", &PanelState::pin_enabled}, {"vol", &PanelState::vol_pct},
+  {"tauto", &PanelState::time_auto}, {"t12h", &PanelState::time_12h},
   {"wdnh", &PanelState::wd_noheat}, {"wdlg", &PanelState::wd_long},
   {"alow", &PanelState::alert_low}, {"ahum", &PanelState::alert_hum},
 };
@@ -1031,6 +1032,8 @@ static void load_state(void) {
   nvs_clamp("ui_mode", S.ui_mode, 0, 3, 0);              /* -> Off */
   nvs_clamp("fan_mode", S.fan_mode, 0, 3, 0);            /* -> Auto */
   nvs_clamp("ref_source", S.ref_source, 0, 3, 3);        /* -> Average (factory default) */
+  nvs_clamp("time_auto", S.time_auto, 0, 1, 1);          /* -> Auto (internet) */
+  nvs_clamp("time_12h", S.time_12h, 0, 1, 1);            /* -> 12-hour */
   {
     static const int circ_opts[7] = {0, 5, 10, 15, 20, 25, 30};
     bool circ_ok = false;
@@ -1320,6 +1323,7 @@ void setup(void) {
    * network is stored. net_loop() polls the machine from
    * loop(); the UI only reads net.cpp's globals. */
   net_init();
+  clock_set_source_auto(S.time_auto != 0);
   Serial.printf("[panel-fw][cp] net ready\n");
 
 #if PANEL_FLUSH_ESP_LCD_DMA

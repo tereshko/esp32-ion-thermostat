@@ -38,6 +38,7 @@
 #define PANEL_NET_H
 
 #include <stdint.h>
+#include <time.h>
 #include <stdbool.h>
 
 /* ---------------- Wi-Fi UI state ---------------- */
@@ -101,6 +102,25 @@ void net_set_zip(const char *zip);  /* persists + refetches */
 
 /* WMO weather code -> the panel's condition words. */
 const char *wx_condition_text(int code);
+
+/* ---------------- clock (2026-12-11) ----------------
+ * Wall time for the standby screen. AUTO: SNTP
+ * (pool.ntp.org) runs only while Wi-Fi is Connected and no
+ * scan/connect is in flight (the radio discipline above);
+ * the timezone comes from the ZIP code — the Open-Meteo
+ * geocode answer carries the IANA zone, stored in NVS
+ * ("tz" / "tzoff" in netcfg) next to the ZIP itself, so the
+ * one shared ZIP drives weather and timezone alike. Before
+ * a ZIP is set (no zone known) the clock stays invalid.
+ * MANUAL: the Time screen sets the wall time directly;
+ * it does not shift for DST and is lost on power loss.
+ * g_clock_valid is the UI's only gate: false shows "--:--". */
+extern bool g_clock_valid;
+extern char g_clock_tz[48];   /* IANA zone in use, "" = none yet */
+time_t clock_now(void);  /* time(nullptr); a seam so the host
+                          * harness can frame a fixed wall time */
+void clock_set_source_auto(bool auto_mode);
+void clock_apply_manual(int hour24, int minute);
 
 /* ---------------- firmware-side lifecycle (main.cpp) ----- */
 void net_init(void);   /* load NVS creds/ZIP; auto-connect */

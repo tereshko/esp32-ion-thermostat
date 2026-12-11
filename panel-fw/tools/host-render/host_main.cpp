@@ -12,6 +12,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <ctime>
+#include <sys/time.h>
 
 #include <png.h>
 
@@ -74,6 +76,12 @@ bool g_scan_failed = false;
 uint32_t g_scan_gen = 1;
 WeatherData g_wx = {true, 54.4f, 61, 44, 2, "Staten Island, New York"};
 char g_wx_zip[6] = "10301";
+bool g_clock_valid = false;
+static time_t g_fake_now = 0;
+time_t clock_now(void) { return g_fake_now; }
+char g_clock_tz[48] = "America/New_York";
+void clock_set_source_auto(bool) {}
+void clock_apply_manual(int, int) {}
 void net_request_scan(void) {}
 void net_request_connect(const char *, const char *) {}
 void net_set_zip(const char *) {}
@@ -277,5 +285,40 @@ int main(int argc, char **argv) {
   g_wifi_rssi = connected.rssi;
   if (!render_screen(SCR_WIFI, out_dir + "/wifi_connected.png")) return 29;
   if (!render_screen(SCR_WIFINETS, out_dir + "/wifinets.png")) return 28;
+  /* Clock frames (2026-12-11): standby invalid, then a fixed
+   * 19:05 wall time in 12-hour (AM/PM group) and 24-hour, and
+   * the Time settings screen in Auto and Manual. TZ is pinned
+   * to UTC and the epoch composed with mktime so the frames
+   * do not depend on the host's zone or clock. */
+  setenv("TZ", "UTC0", 1);
+  tzset();
+  g_clock_valid = false;
+  S.time_12h = 1;
+  if (!render_screen(SCR_STANDBY, out_dir + "/standby_invalid.png")) return 30;
+  {
+    struct tm lt {};
+    lt.tm_year = 126; lt.tm_mon = 11; lt.tm_mday = 11;
+    lt.tm_hour = 19; lt.tm_min = 5; lt.tm_isdst = -1;
+    g_fake_now = mktime(&lt);
+  }
+  g_clock_valid = true;
+  if (!render_screen(SCR_STANDBY, out_dir + "/standby_12h.png")) return 31;
+  S.time_12h = 0;
+  if (!render_screen(SCR_STANDBY, out_dir + "/standby_24h.png")) return 32;
+  S.time_12h = 1;
+  S.time_auto = 1;
+  if (!render_screen(SCR_TIME, out_dir + "/time_auto.png")) return 33;
+  S.time_auto = 0;
+  {
+    /* scroll the list to the manual editor rows for the frame */
+    lv_screen_load(g_scr[SCR_TIME]);
+    refresh_ui(true);
+    uint32_t n = lv_obj_get_child_count(g_scr[SCR_TIME]);
+    for (uint32_t i = 0; i < n; i++) {
+      lv_obj_t *c = lv_obj_get_child(g_scr[SCR_TIME], i);
+      if (lv_obj_is_scrollable(c)) lv_obj_scroll_to_y(c, 400, LV_ANIM_OFF);
+    }
+  }
+  if (!render_screen(SCR_TIME, out_dir + "/time_manual.png")) return 34;
   return 0;
 }
