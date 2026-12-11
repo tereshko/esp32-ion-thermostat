@@ -11,11 +11,14 @@ namespace panel_wx {
 struct Place {
   double lat, lon;
   char name[48];
+  char tz[48];  /* IANA timezone of the ZIP, "" when absent */
 };
 
 struct Forecast {
   double temp_f, hi_f, lo_f;
   int code;
+  long utc_offset;      /* utc_offset_seconds, valid when has_utc_offset */
+  bool has_utc_offset;
 };
 
 using Json = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>;
@@ -65,6 +68,7 @@ inline bool geocode(const char *body, size_t length, Place &out) {
   const cJSON *result = first(field(doc.get(), "results"));
   const cJSON *name = field(result, "name");
   const cJSON *region = field(result, "admin1");
+  const cJSON *tz = field(result, "timezone");
   Place place{};
   if (!number(field(result, "latitude"), place.lat) || std::fabs(place.lat) > 90.0 ||
       !number(field(result, "longitude"), place.lon) || std::fabs(place.lon) > 180.0 ||
@@ -84,6 +88,13 @@ inline bool geocode(const char *body, size_t length, Place &out) {
     size_t width = lead < 0x80 ? 1 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
     if (width > end - start) place.name[start] = '\0';
   }
+  /* The clock's timezone rides the same geocode answer
+   * (owner, 2026-12-11: time zone data comes from the ZIP).
+   * Optional: a missing/odd value leaves tz empty and the
+   * clock stays unset rather than guessing a zone. */
+  if (cJSON_IsString(tz) && tz->valuestring[0] &&
+      std::strlen(tz->valuestring) < sizeof(place.tz))
+    std::snprintf(place.tz, sizeof(place.tz), "%s", tz->valuestring);
   out = place;
   return true;
 }
@@ -102,6 +113,14 @@ inline bool forecast(const char *body, size_t length, Forecast &out) {
       !number(field(current, "weather_code"), code) || code < 0 || code > 99 || code != std::floor(code))
     return false;
   data.code = static_cast<int>(code);
+  /* utc_offset_seconds: the fixed-offset fallback for a
+   * timezone the panel's IANA table does not know. */
+  double off;
+  if (number(field(doc.get(), "utc_offset_seconds"), off) &&
+      off >= -14 * 3600 && off <= 14 * 3600 && off == std::floor(off)) {
+    data.utc_offset = (long)off;
+    data.has_utc_offset = true;
+  }
   out = data;
   return true;
 }

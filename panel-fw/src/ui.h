@@ -26,6 +26,8 @@ struct PanelState {
   int bright_auto;
   float bright_cur;   /* runtime: currently applied backlight 0..1 */
   int night_mode, snd_touch, pin_enabled, vol_pct;
+  int time_auto;      /* 1 = Auto (SNTP + ZIP timezone), 0 = Manual */
+  int time_12h;       /* 1 = 12-hour clock with AM/PM, 0 = 24-hour */
   float filter_hours;
   int wd_noheat, wd_long, alert_low, alert_hum;
   float sht40_cal_offset;
@@ -61,7 +63,12 @@ enum ScrIdx {
    * back-chevron header, no bottom bar. SCR_WIFINETS
    * (2026-12-10) is the scan list, split off the Wi-Fi status
    * screen. */
-  SCR_WIFIPW, SCR_ZIP, SCR_WIFINETS, SCR_COUNT
+  SCR_WIFIPW, SCR_ZIP, SCR_WIFINETS,
+  /* Time settings (2026-12-11): source Auto/Manual, 12/24-hour,
+   * manual editor, shared ZIP row. Appended last so existing
+   * screen indices (and the [hb] log's screen numbers) do not
+   * move. */
+  SCR_TIME, SCR_COUNT
 };
 extern lv_obj_t *g_scr[SCR_COUNT];
 

@@ -20,6 +20,7 @@ mkdir -p build
   test_cache.cpp \
   test_circulation.cpp \
   test_panel_wifi.cpp \
+  test_panel_clock.cpp \
   -o build/run_tests
 
 ./build/run_tests

@@ -165,6 +165,22 @@ what.
   (bus-write contract N1/N2, panel W/D items) — see the review
   doc; `tests/known_bugs/` holds XFAIL tests for the unfixed
   findings.
+- **Standby clock + Time settings (build 26, 2026-12-11)** — the
+  lock screen shows a real clock. Auto (default): SNTP
+  (pool.ntp.org, hourly) runs only while Connected with no
+  scan/connect/fetch in flight; the timezone comes from the
+  ZIP code (Open-Meteo geocode IANA zone, persisted beside the
+  ZIP; the one shared ZIP drives weather and timezone, editable
+  from Weather or Settings -> Time). No ZIP -> no zone -> the
+  clock stays "--:--". Unknown IANA zones fall back to the
+  forecast's fixed UTC offset (no DST shift — off by an hour
+  after a transition until the zone joins the table in
+  `panel-fw/src/clock_fmt.h`). Manual: set by hand in
+  Settings -> Time; no DST shift, lost on power loss.
+  12-hour (default, AM/PM on the lock screen) or 24-hour.
+  This gives the panel wall time; the schedule/profile
+  switching engine that would consume it is still NOT
+  implemented (profiles remain display-only).
 - **Weather by ZIP (Open-Meteo)** — implemented with the same
   build: ZIP in NVS, geocoding + forecast, no API key, refresh
   every 30 min while connected; the Weather screen and the main

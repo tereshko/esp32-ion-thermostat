@@ -9,6 +9,8 @@
 #include "fonts.h"
 #include "theme.h"
 #include "net.h"
+#include "clock_fmt.h"
+#include <time.h>
 #include "version.h"
 #include <math.h>
 #include <string.h>
@@ -24,6 +26,7 @@ PanelState S = {
   3,                        /* ref_source */
   0.85f, 1, 0.0f,           /* bright_man, bright_auto, bright_cur */
   1, 0, 0, 70,              /* night_mode, snd_touch, pin_enabled, vol_pct */
+  1, 1,                     /* time_auto (Auto), time_12h (12-hour) */
   0.0f,                     /* filter_hours */
   15, 45, 55, 60,           /* wd_noheat, wd_long, alert_low, alert_hum */
   0.0f,                     /* sht40_cal_offset */
@@ -36,7 +39,7 @@ static const char *kScrName[SCR_COUNT] = {
   "main", "standby", "adjust", "menu", "system", "fan", "schedule",
   "profedit", "comfort", "sensors", "vacation", "reminders", "weather",
   "brightness", "volume", "wifi", "settings", "about", "stats", "pin",
-  "voice", "door", "wifipw", "zip", "wifinets"
+  "voice", "door", "wifipw", "zip", "wifinets", "time"
 };
 
 int eff_heat(void) { return S.vac_on ? S.vac_h : S.heat_sp; }
@@ -1167,7 +1170,8 @@ enum StepAct {
   A_PEH_M, A_PEH_P, A_PEC_M, A_PEC_P,
   A_VD_M, A_VD_P, A_VH_M, A_VH_P, A_VC_M, A_VC_P,
   A_WN_M, A_WN_P, A_WL_M, A_WL_P, A_AL_M, A_AL_P, A_AH_M, A_AH_P,
-  A_BR_M, A_BR_P
+  A_BR_M, A_BR_P,
+  A_TMH_M, A_TMH_P, A_TMM_M, A_TMM_P
 };
 /* The >= 3 F heat/cool gap binds ONLY in Auto (owner rule,
  * 2026-12-07). The single-mode steppers below edit their setpoint
@@ -1203,6 +1207,21 @@ static void reconcile_auto_pairs(void) {
  * branches of the adjust actions and the profile editor
  * edit their own pairs and are outside the derivation, as
  * before. */
+
+/* Manual clock editor step: read the live wall time, step one
+ * field (wrapping, no carry), apply at once. An invalid clock
+ * starts from 12:00 — the same base switching to Manual uses. */
+static void manual_clock_step(bool hour, int delta) {
+  int h = 12, m = 0;
+  if (g_clock_valid) {
+    time_t t = clock_now();
+    struct tm lt;
+    if (localtime_r(&t, &lt)) { h = lt.tm_hour; m = lt.tm_min; }
+  }
+  if (hour) h = panel_clock::step_hour24(h, delta);
+  else m = panel_clock::step_minute(m, delta);
+  clock_apply_manual(h, m);
+}
 
 static void step_cb(lv_event_t *e) {
   int a = (int)(intptr_t)lv_event_get_user_data(e);
@@ -1301,6 +1320,11 @@ static void step_cb(lv_event_t *e) {
       int pct = (int)(S.bright_man * 100.0f + 0.5f);
       if (pct < 100) { pct = (pct + 5 > 100) ? 100 : pct + 5; S.bright_man = pct / 100.0f; S.bright_auto = 0; }
     } break;
+    /* manual clock editor */
+    case A_TMH_M: manual_clock_step(true, -1); break;
+    case A_TMH_P: manual_clock_step(true, 1); break;
+    case A_TMM_M: manual_clock_step(false, -1); break;
+    case A_TMM_P: manual_clock_step(false, 1); break;
   }
   refresh_ui(true);
 }
@@ -1353,7 +1377,7 @@ static Picker pk_main_mode, pk_sys_mode, pk_sys_com, pk_fan_circ;
 static lv_obj_t *sp_pill, *sp_icon, *sp_val;
 static lv_obj_t *sys_mode_val, *sys_com_val, *sys_status;
 static lv_obj_t *fan_seg_btn[2], *fan_seg_lbl[2], *fan_note, *fan_circ_val;
-static lv_obj_t *sb_mode, *sb_big, *sb_time, *sb_date;
+static lv_obj_t *sb_mode, *sb_big, *sb_time, *sb_ampm, *sb_date;
 static lv_obj_t *adj_single, *adj_dual, *adj_val, *adj_h_val, *adj_c_val, *adj_note;
 static lv_obj_t *adj_m_btn, *adj_p_btn;
 static lv_obj_t *sch_night, *sch_day, *sch_eve, *sch_d[7];
@@ -1363,7 +1387,9 @@ static lv_obj_t *vol_slider;
 static lv_obj_t *sen_v_wall, *sen_v_avg, *sen_chks[4];
 static lv_obj_t *lbl_vac_days, *lbl_vac_h, *lbl_vac_c;
 static lv_obj_t *lbl_filter_val, *bar_filter, *lbl_wd_noheat, *lbl_wd_long, *lbl_alert_low, *lbl_alert_hum;
-static lv_obj_t *lbl_lux_val, *set_val_bright, *set_val_vol, *lbl_bright_val;
+static lv_obj_t *lbl_lux_val, *set_val_bright, *set_val_vol, *lbl_bright_val, *set_val_time;
+static lv_obj_t *tm_cur_val, *tm_zip_val, *tm_hour_val, *tm_min_val, *tm_ampm_val;
+static lv_obj_t *tm_src_chk[2], *tm_fmt_chk[2], *tm_edit_rows[3];
 static lv_obj_t *lux_row = nullptr;
 static lv_obj_t *menu_val_comfort, *menu_val_system;
 static lv_obj_t *lbl_wifi_status, *lbl_wifi_ssid, *lbl_wifi_sig, *lbl_wifi_ip, *menu_val_wifi;
@@ -1640,6 +1666,11 @@ static void build_standby(void) {
   sb_mode = L(scr, 16, 24, &font_m20, C_MUT, "Heating");
   sb_big = LctrW(scr, 0, 150, 320, &font_120, C_TEXT, "--");
   sb_time = LctrW(scr, 0, 300, 320, &font_44, C_MUT, "--:--");
+  /* AM/PM for the 12-hour clock: smaller, beside the digits,
+   * positioned by refresh_ui so the pair centers as a group.
+   * Hidden in 24-hour mode and while the clock is invalid. */
+  sb_ampm = L(scr, 0, 300, &font_m20, C_MUT, "");
+  lv_obj_set_hidden(sb_ampm, true);
   sb_date = LctrW(scr, 0, 356, 320, &font_20, C_DIM, "");
 }
 
@@ -2885,6 +2916,12 @@ static void build_settings(void) {
   stack_name(un, "Units");
   stack_value(un, "°F");
 
+  lv_obj_t *rt = make_row(list, STACK_INFO_H);
+  stack_name(rt, "Time");
+  set_val_time = stack_value(rt, "Auto · 12-hour");
+  row_chev(rt);
+  lv_obj_add_event_cb(rt, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_TIME);
+
   lv_obj_t *rw = make_row(list, STACK_INFO_H);
   stack_name(rw, "Wi-Fi");
   menu_val_wifi = stack_value(rw, "—");
@@ -2899,6 +2936,115 @@ static void build_settings(void) {
   Lfootnote(list,
       "With PIN on, after a minute idle the panel asks for the code before the main screen. Touch sounds come alive with the speaker.");
   make_bottom_bar(scr, 3);
+}
+
+
+/* ================= TIME (2026-12-11) =================
+ * Clock settings behind Settings -> Time. Source: Auto
+ * (SNTP, timezone from the ZIP code) or Manual (set by
+ * hand). Format: 12-hour with AM/PM, or 24-hour. The ZIP
+ * row opens the SAME editor the Weather screen uses and
+ * writes the SAME NVS key — one shared ZIP drives weather
+ * and timezone (owner amendment, 2026-12-11); changing it
+ * here re-runs the geocode cycle, which lands the new
+ * timezone. The manual editor rows show only in Manual;
+ * every step applies immediately. */
+static void time_src_cb(lv_event_t *e) {
+  S.time_auto = (int)(intptr_t)lv_event_get_user_data(e);
+  clock_set_source_auto(S.time_auto != 0);
+  /* Switching to Manual with no valid clock starts the
+   * editor from 12:00 instead of a dead "--:--". */
+  if (!S.time_auto && !g_clock_valid) clock_apply_manual(12, 0);
+  refresh_ui(true);
+}
+static void time_fmt_cb(lv_event_t *e) {
+  S.time_12h = (int)(intptr_t)lv_event_get_user_data(e);
+  refresh_ui(true);
+}
+static void time_ampm_cb(lv_event_t *e) {
+  (void)e;
+  int h = 12, m = 0;
+  if (g_clock_valid) {
+    time_t t = clock_now();
+    struct tm lt;
+    if (localtime_r(&t, &lt)) { h = lt.tm_hour; m = lt.tm_min; }
+  }
+  clock_apply_manual(panel_clock::step_hour24(h, 12), m);
+  refresh_ui(true);
+}
+static void build_time(void) {
+  lv_obj_t *scr = lv_obj_create(NULL);
+  g_scr[SCR_TIME] = scr;
+  style_screen_grad(scr);
+  make_menu_header(scr, "Time", true);
+  lv_obj_t *list = make_list(scr);
+
+  /* single-line rows for Current time and the format pair keep
+   * every choice above the bottom bar without scrolling; the
+   * source/ZIP rows stay stacked (their value lines carry the
+   * "time zone from ZIP code" statement). */
+  lv_obj_t *cur = make_line_row(list, 54);
+  name_cap(Llm(cur, 16, &font_body, C_TEXT, "Current time"), 216);
+  tm_cur_val = Lrm(cur, -16, &font_body, C_CYAN, "--:--");
+
+  struct Opt { const char *name; const char *val; int v; lv_event_cb_t cb; lv_obj_t **chk; };
+  Opt src[2] = {
+    {"Auto (internet)", "Time zone from ZIP code", 1, time_src_cb, &tm_src_chk[0]},
+    {"Manual", "Set by hand", 0, time_src_cb, &tm_src_chk[1]},
+  };
+  for (int i = 0; i < 2; i++) {
+    lv_obj_t *r = make_row(list, STACK_INFO_H);
+    stack_name(r, src[i].name);
+    stack_value(r, src[i].val);
+    *src[i].chk = row_chk(r, -12, i != 0);
+    lv_obj_add_event_cb(r, src[i].cb, LV_EVENT_CLICKED, (void *)(intptr_t)src[i].v);
+  }
+
+  /* The one shared ZIP (weather + timezone): same editor
+   * screen and same NVS key as the Weather screen's row. */
+  lv_obj_t *zr = make_row(list, STACK_INFO_H);
+  stack_name(zr, "ZIP code");
+  tm_zip_val = stack_value(zr, "Not set");
+  row_chev(zr);
+  lv_obj_add_event_cb(zr, wx_zip_row_cb, LV_EVENT_CLICKED, nullptr);
+
+  Opt fmt[2] = {
+    {"12-hour", "7:05 PM", 1, time_fmt_cb, &tm_fmt_chk[0]},
+    {"24-hour", "19:05", 0, time_fmt_cb, &tm_fmt_chk[1]},
+  };
+  for (int i = 0; i < 2; i++) {
+    lv_obj_t *r = make_row(list, 54);
+    name_cap(Llm(r, 16, &font_body, C_TEXT, fmt[i].name), 160);
+    Lrm(r, -48, F_VALUE, C_MUT, fmt[i].val);
+    *fmt[i].chk = row_chk(r, -12, i != 0);
+    lv_obj_add_event_cb(r, fmt[i].cb, LV_EVENT_CLICKED, (void *)(intptr_t)fmt[i].v);
+  }
+
+  /* manual editor: Hour / Minute steppers (Vacation row
+   * geometry) plus an AM/PM row in 12-hour mode */
+  struct Ed { const char *name; lv_obj_t **val; const char *init; int am, ap; };
+  Ed eds[2] = {
+    {"Hour", &tm_hour_val, "12", A_TMH_M, A_TMH_P},
+    {"Minute", &tm_min_val, "00", A_TMM_M, A_TMM_P},
+  };
+  for (int i = 0; i < 2; i++) {
+    lv_obj_t *r = make_line_row(list, 84);
+    tm_edit_rows[i] = r;
+    stack_name(r, eds[i].name);
+    stepper_btns(r, 65, STACK_CTRL_Y, 40, &font_24, eds[i].am, eds[i].ap, 150);
+    *eds[i].val = step_val(r, 105,
+        STACK_CTRL_Y + (40 - lv_font_get_line_height(&font_24)) / 2,
+        110, &font_24, eds[i].init);
+  }
+  lv_obj_t *ar = make_row(list, 54);
+  tm_edit_rows[2] = ar;
+  name_cap(Llm(ar, 16, &font_body, C_TEXT, "AM / PM"), 216);
+  tm_ampm_val = Lrm(ar, -16, &font_body, C_CYAN, "PM");
+  lv_obj_add_event_cb(ar, time_ampm_cb, LV_EVENT_CLICKED, nullptr);
+
+  Lfootnote(list,
+      "Auto sets the clock from the internet; the time zone comes from the ZIP code above, the same ZIP the weather uses. Manual time does not shift for daylight saving and is lost when power is cut.");
+  make_bottom_bar(scr, 3); /* General section: Settings child */
 }
 
 /* ================= ABOUT ================= */
@@ -3198,7 +3344,7 @@ bool build_all_screens(void) {
     {SCR_PIN, build_pin},           {SCR_VOICE, build_voice},
     {SCR_DOOR, build_door},
     {SCR_WIFIPW, build_wifipw},     {SCR_ZIP, build_zip},
-    {SCR_WIFINETS, build_wifinets},
+    {SCR_WIFINETS, build_wifinets}, {SCR_TIME, build_time},
   };
   for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
     steps[i].fn();
@@ -3309,6 +3455,20 @@ void refresh_ui(bool force) {
   static const char *prof_names[7] = {"Home", "Away", "Sleep", "Manual", "Day", "Evening", "Night"};
   lv_obj_t *act = lv_screen_active();
 
+  /* Wall clock (2026-12-11): valid only when net.cpp says so
+   * (SNTP synced + ZIP timezone known, or set by hand). The
+   * minute term in the signature below is what moves the
+   * standby clock once a minute on the 1 Hz refresh; the
+   * guarded label writes keep every other pass redraw-free. */
+  bool clk_ok = g_clock_valid;
+  int clk_h = 0, clk_m = 0;
+  if (clk_ok) {
+    time_t t = clock_now();
+    struct tm lt;
+    if (localtime_r(&t, &lt)) { clk_h = lt.tm_hour; clk_m = lt.tm_min; }
+    else clk_ok = false;
+  }
+
   {
     static lv_obj_t *g_page = nullptr;
     static unsigned long g_sig = 0;
@@ -3345,6 +3505,8 @@ void refresh_ui(bool force) {
     mix(pin_lock_seconds());   /* countdown ticks the PIN screen every second */
     mix(sht_ok ? 1 : 0); mix(hum_ok ? 1 : 0); mix(tsl_ok ? 1 : 0);
     mix((long)(g_uptime_s / 60));
+    mix(clk_ok ? 1 : 0); mix(clk_h * 60 + clk_m);
+    mix(S.time_auto); mix(S.time_12h);
     /* Wi-Fi / weather (2026-12-09): net.cpp mutates its
      * globals asynchronously (a scan lands, a connect
      * completes, a fetch returns), so they belong in the
@@ -3372,6 +3534,7 @@ void refresh_ui(bool force) {
         mix(g_scan_gen);
         mix(g_scan_failed);
       }
+      if (act == g_scr[SCR_TIME]) mix_str(g_wx_zip);
       mix_str(g_wx_zip); mix_str(g_wx.place); }
     mix(g_wx.has ? 1 : 0); mix((long)lroundf(g_wx.temp_f));
     mix(g_wx.code); mix(g_wx.hi_f); mix(g_wx.lo_f);
@@ -3506,10 +3669,41 @@ void refresh_ui(bool force) {
     }
   }
   if (act == g_scr[SCR_STANDBY]) {
-    /* ---------- STANDBY (clock lines stay placeholders: no clock in this build) ---------- */
+    /* ---------- STANDBY (real clock since 2026-12-11) ---------- */
     if (sht_ok) snprintf(buf, sizeof(buf), "%s · %.0f", mode_sb[m], rtf);
     else snprintf(buf, sizeof(buf), "%s", mode_sb[m]);
     set_text_if(sb_mode, buf);
+    panel_clock::ClockText ct;
+    bool have = clk_ok && panel_clock::format(clk_h, clk_m, S.time_12h != 0, ct);
+    static char last_hm[6] = "";
+    static char last_ampm[3] = "";
+    const char *hm = have ? ct.hm : "--:--";
+    const char *ampm = have ? ct.ampm : "";
+    if (strcmp(hm, last_hm) != 0 || strcmp(ampm, last_ampm) != 0) {
+      snprintf(last_hm, sizeof(last_hm), "%s", hm);
+      snprintf(last_ampm, sizeof(last_ampm), "%s", ampm);
+      set_text_if(sb_time, hm);
+      set_text_if(sb_ampm, ampm);
+      if (ampm[0]) {
+        /* 12-hour: digits + AM/PM center as one group, the
+         * AM/PM baseline riding the digits' baseline. */
+        lv_point_t dsz, asz;
+        lv_text_get_size(&dsz, hm, &font_44, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        lv_text_get_size(&asz, ampm, &font_m20, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        const int gap = 8;
+        int x = (320 - (dsz.x + gap + asz.x)) / 2;
+        lv_obj_set_width(sb_time, dsz.x);
+        lv_obj_set_pos(sb_time, x, 300);
+        lv_obj_set_pos(sb_ampm, x + dsz.x + gap,
+                       300 + lv_font_get_line_height(&font_44) -
+                           lv_font_get_line_height(&font_m20) - 2);
+        set_hidden_if(sb_ampm, false);
+      } else {
+        lv_obj_set_width(sb_time, 320);
+        lv_obj_set_pos(sb_time, 0, 300);
+        set_hidden_if(sb_ampm, true);
+      }
+    }
   }
   if (act == g_scr[SCR_ADJUST]) {
     /* ---------- ADJUST ---------- */
@@ -3777,6 +3971,43 @@ void refresh_ui(bool force) {
     snprintf(buf, sizeof(buf), "%d min", S.stat_cool_min); set_text_if(st_cool, buf);
     snprintf(buf, sizeof(buf), "%d min", S.stat_fan_min); set_text_if(st_fan, buf);
     snprintf(buf, sizeof(buf), "%d", S.stat_cycles); set_text_if(st_cyc, buf);
+  }
+  if (act == g_scr[SCR_SETTINGS] || act == g_scr[SCR_TIME]) {
+    /* ---------- TIME (Settings row value + Time screen) ---------- */
+    snprintf(buf, sizeof(buf), "%s · %s",
+             S.time_auto ? "Auto" : "Manual",
+             S.time_12h ? "12-hour" : "24-hour");
+    set_text_if(set_val_time, buf);
+  }
+  if (act == g_scr[SCR_TIME]) {
+    panel_clock::ClockText ct;
+    if (clk_ok && panel_clock::format(clk_h, clk_m, S.time_12h != 0, ct)) {
+      if (ct.ampm[0]) snprintf(buf, sizeof(buf), "%s %s", ct.hm, ct.ampm);
+      else snprintf(buf, sizeof(buf), "%s", ct.hm);
+    } else {
+      snprintf(buf, sizeof(buf), "--:--");
+    }
+    set_text_if(tm_cur_val, buf);
+    set_hidden_if(tm_src_chk[0], !S.time_auto);
+    set_hidden_if(tm_src_chk[1], S.time_auto != 0);
+    set_hidden_if(tm_fmt_chk[0], !S.time_12h);
+    set_hidden_if(tm_fmt_chk[1], S.time_12h != 0);
+    set_text_if(tm_zip_val, g_wx_zip[0] ? g_wx_zip : "Not set");
+    bool manual = S.time_auto == 0;
+    set_hidden_if(tm_edit_rows[0], !manual);
+    set_hidden_if(tm_edit_rows[1], !manual);
+    set_hidden_if(tm_edit_rows[2], !manual || !S.time_12h);
+    if (manual) {
+      bool pm = false;
+      int hd = S.time_12h ? panel_clock::hour12_from_24(clk_h, pm) : clk_h;
+      if (S.time_12h) snprintf(buf, sizeof(buf), "%d", hd);
+      else snprintf(buf, sizeof(buf), "%02d", hd);
+      set_text_if(tm_hour_val, buf);
+      snprintf(buf, sizeof(buf), "%02d", clk_m);
+      set_text_if(tm_min_val, buf);
+      panel_clock::hour12_from_24(clk_h, pm);
+      set_text_if(tm_ampm_val, pm ? "PM" : "AM");
+    }
   }
   if (act == g_scr[SCR_SCHEDULE] || act == g_scr[SCR_VACATION] || act == g_scr[SCR_SETTINGS] || act == g_scr[SCR_BRIGHTNESS]) {
     /* ---------- TOGGLES (sync checked state + caption) ---------- */
