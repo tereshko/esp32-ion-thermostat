@@ -18,8 +18,6 @@ struct PanelState {
   int heat_sp, cool_sp;                       /* live pair */
   int home_h, home_c, away_h, away_c, sleep_h, sleep_c;
   int day_h, day_c, eve_h, eve_c, night_h, night_c;
-  int last_period;    /* runtime: -1 none, else 4 Day 5 Evening 6 Night */
-  int active_profile; /* persisted: 0 Home 1 Away 2 Sleep 3 Manual 4 Day 5 Evening 6 Night */
   int profiles_on;
   int prof_edit;      /* runtime: 0 Day 1 Evening 2 Night */
   int vac_on, vac_days, vac_h, vac_c;
@@ -50,14 +48,6 @@ extern float g_hum;     /* SHT40 humidity %; NAN = no signal */
 extern float g_lux;     /* TSL2591 lux; NAN = sensor absent */
 extern bool  g_tsl_ok;
 extern uint32_t g_uptime_s;
-/* Wi-Fi exists in this build since 2026-12-09 (provisioning +
- * weather, src/net.cpp), but no SNTP clock is taken from it:
- * time-dependent YAML behavior (standby clock, schedule
- * "today", time-profile switching, night dimming) stays inert,
- * exactly as the ESPHome build behaved while its clock was
- * invalid. Weather needs no wall clock — Open-Meteo answers in
- * the ZIP's own timezone. */
-static const bool kTimeValid = false;
 
 /* ---------------- screens ---------------- */
 enum ScrIdx {
@@ -68,8 +58,10 @@ enum ScrIdx {
   SCR_VOICE, SCR_DOOR,
   /* Wi-Fi provisioning (2026-12-09): the password keypad and
    * the weather ZIP keypad. Sub-screens like the PIN screen:
-   * back-chevron header, no bottom bar. */
-  SCR_WIFIPW, SCR_ZIP, SCR_COUNT
+   * back-chevron header, no bottom bar. SCR_WIFINETS
+   * (2026-12-10) is the scan list, split off the Wi-Fi status
+   * screen. */
+  SCR_WIFIPW, SCR_ZIP, SCR_WIFINETS, SCR_COUNT
 };
 extern lv_obj_t *g_scr[SCR_COUNT];
 

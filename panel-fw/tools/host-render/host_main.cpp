@@ -57,19 +57,21 @@ uint32_t g_uptime_s = 7 * 60;
  * list, password keypad and weather screens can be framed:
  * four networks (one open, one with a 31-char SSID to prove
  * the CLIP path) and a full weather reading for ZIP 10301. */
-volatile int g_wifi_state = WIFI_UI_LIST;
+int g_wifi_state = WIFI_UI_LIST;
+bool g_wifi_connected = false;
 char g_wifi_ssid[33] = "";
 char g_wifi_ip[16] = "";
 int g_wifi_rssi = 0;
 char g_wifi_err[48] = "";
-ScanNet g_scan[WIFI_SCAN_MAX] = {
+ScanNet g_wifi_scan_list[WIFI_SCAN_MAX] = {
     {"HomeNet-5G", -52, true},
     {"xfinitywifi", -71, false},
     {"HomeNetworkWithVeryLongName5GHz", -66, true},
     {"NETGEAR-Guest", -83, true},
 };
-volatile int g_scan_count = 4;
-volatile int g_scan_gen = 1;
+int g_scan_count = 4;
+bool g_scan_failed = false;
+uint32_t g_scan_gen = 1;
 WeatherData g_wx = {true, 54.4f, 61, 44, 2, "Staten Island, New York"};
 char g_wx_zip[6] = "10301";
 void net_request_scan(void) {}
@@ -251,8 +253,7 @@ int main(int argc, char **argv) {
   if (!render_screen(SCR_PROFEDIT, out_dir + "/profedit.png")) return 22;
   /* Wi-Fi password keypad (2026-12-09): aimed at the first
    * stub network, so the frame shows the target SSID over the
-   * keyboard. The wifi.png frame above shows the stub scan
-   * list (state LIST, four networks). */
+   * keyboard. The stub scan list is on wifinets.png. */
   wifi_pw_open("HomeNet-5G");
   if (!render_screen(SCR_WIFIPW, out_dir + "/wifipw.png")) return 23;
   /* Weather ZIP keypad (2026-12-09): the numeric keyboard
@@ -267,5 +268,14 @@ int main(int argc, char **argv) {
   if (!render_screen(SCR_SCHEDULE, out_dir + "/schedule.png")) return 25;
   if (!render_screen(SCR_PIN, out_dir + "/pin.png")) return 26;
   if (!render_screen(SCR_DOOR, out_dir + "/door.png")) return 27;
+  /* Show the same signal on both screens for comparison. */
+  const ScanNet &connected = g_wifi_scan_list[0];
+  g_wifi_state = WIFI_UI_CONNECTED_LIST;
+  g_wifi_connected = true;
+  std::snprintf(g_wifi_ssid, sizeof(g_wifi_ssid), "%s", connected.ssid);
+  std::snprintf(g_wifi_ip, sizeof(g_wifi_ip), "192.0.2.10");
+  g_wifi_rssi = connected.rssi;
+  if (!render_screen(SCR_WIFI, out_dir + "/wifi_connected.png")) return 29;
+  if (!render_screen(SCR_WIFINETS, out_dir + "/wifinets.png")) return 28;
   return 0;
 }
