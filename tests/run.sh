@@ -21,6 +21,7 @@ mkdir -p build
   test_circulation.cpp \
   test_panel_wifi.cpp \
   test_panel_clock.cpp \
+  test_panel_units.cpp \
   -o build/run_tests
 
 ./build/run_tests

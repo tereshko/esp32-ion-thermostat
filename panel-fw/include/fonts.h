@@ -104,7 +104,8 @@ extern const lv_font_t font_msr;
  *                 helpers, plus the PIN screen's own title)
  *   font_set      Nunito 700, 40 px — the F_SET role (UI report
  *                 03 section 5): the Adjust dual setpoint digits.
- *                 Same digit-only range as font_44, which stays
+ *                 Digit-only range plus '.' (build 28, Celsius
+ *                 half-degree setpoints); font_44 stays
  *                 for the standby clock and Weather (not
  *                 setpoints); the single Adjust value and the
  *                 main temperature keep the 300-weight display

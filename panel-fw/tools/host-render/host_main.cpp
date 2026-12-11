@@ -308,17 +308,44 @@ int main(int argc, char **argv) {
   S.time_12h = 1;
   S.time_auto = 1;
   if (!render_screen(SCR_TIME, out_dir + "/time_auto.png")) return 33;
+  /* Manual as it FIRST appears after tapping Manual (build
+   * 28): NO scroll — the editor rows sit directly under the
+   * source toggle and must be in frame. This is the owner's
+   * "manual does nothing" regression frame. */
   S.time_auto = 0;
+  if (!render_screen(SCR_TIME, out_dir + "/time_manual.png")) return 34;
+  /* 24-hour segment state (build 28 toggle). */
+  S.time_auto = 1;
+  S.time_12h = 0;
+  if (!render_screen(SCR_TIME, out_dir + "/time_auto_24h.png")) return 35;
+  S.time_12h = 1;
+  /* Celsius frames (build 28 Units): main (big tenths + pair
+   * pill), Settings Units segment, Adjust single/dual,
+   * standby, weather, profile editor. A real wall reading so
+   * the big digits render. */
+  S.units_c = 1;
+  g_temp_c = 22.2f;
+  g_hum = 45.0f;
+  S.ui_mode = 3;
+  S.heat_sp = 71;
+  S.cool_sp = 76;
+  if (!render_screen(SCR_MAIN, out_dir + "/main_c.png")) return 36;
   {
-    /* scroll the list to the manual editor rows for the frame */
-    lv_screen_load(g_scr[SCR_TIME]);
+    lv_screen_load(g_scr[SCR_SETTINGS]);
     refresh_ui(true);
-    uint32_t n = lv_obj_get_child_count(g_scr[SCR_TIME]);
+    uint32_t n = lv_obj_get_child_count(g_scr[SCR_SETTINGS]);
     for (uint32_t i = 0; i < n; i++) {
-      lv_obj_t *c = lv_obj_get_child(g_scr[SCR_TIME], i);
-      if (lv_obj_is_scrollable(c)) lv_obj_scroll_to_y(c, 400, LV_ANIM_OFF);
+      lv_obj_t *c = lv_obj_get_child(g_scr[SCR_SETTINGS], i);
+      if (lv_obj_is_scrollable(c)) lv_obj_scroll_to_y(c, 260, LV_ANIM_OFF);
     }
   }
-  if (!render_screen(SCR_TIME, out_dir + "/time_manual.png")) return 34;
+  if (!render_screen(SCR_SETTINGS, out_dir + "/settings_c.png")) return 37;
+  S.ui_mode = 1;
+  if (!render_screen(SCR_ADJUST, out_dir + "/adjust_single_c.png")) return 38;
+  S.ui_mode = 3;
+  if (!render_screen(SCR_ADJUST, out_dir + "/adjust_dual_c.png")) return 39;
+  if (!render_screen(SCR_STANDBY, out_dir + "/standby_c.png")) return 40;
+  if (!render_screen(SCR_WEATHER, out_dir + "/weather_c.png")) return 41;
+  if (!render_screen(SCR_PROFEDIT, out_dir + "/profedit_c.png")) return 42;
   return 0;
 }

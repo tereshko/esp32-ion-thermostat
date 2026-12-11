@@ -46,9 +46,16 @@ what.
 
 ## Waiting for the bench (owner's hardware time)
 
-- **40 MHz verdict** — the diagnostic SPI clock (PR #14) has never
-  been judged against 80 MHz on the bench. Until it is, the tree
-  stays on the diagnostic configuration.
+- **Artifact verdict (build 28, 2026-12-11)** — the owner's photo
+  showed a garbled band at the diagnostic 40 MHz, closing the
+  40-vs-80 question: neither is clean on Dupont wiring. The flush
+  path was audited end to end (LVGL wait-before-flush, synchronous
+  `tx_param`, one completion callback per band) and carries no
+  buffer-reuse race; the corruption is electrical. Build 28 ships
+  26.7 MHz + serialized flush + 30 s idle self-healing redraw +
+  `[hb]` lcd counters. Bench verdict owed: hammer transitions,
+  watch for bands, send the `[hb]` lines (`winfail` must stay 0).
+  Raising the clock waits for the final PCB.
 - **`[perf]` / `[hb]` logs** — PERF_LOG stays on in the diagnostic
   env until the owner sends the measurement logs; only then does it
   get switched off (`../TODO-PANEL-2026-12-06.md`).
@@ -165,6 +172,17 @@ what.
   (bus-write contract N1/N2, panel W/D items) — see the review
   doc; `tests/known_bugs/` holds XFAIL tests for the unfixed
   findings.
+- **Units °F/°C + Time toggles (build 28, 2026-12-11)** —
+  Settings -> Units is a working °F/°C segmented choice (persisted,
+  default °F). Storage stays °F-native; conversion is display-only
+  (`panel-fw/src/temp_units.h`); Celsius setpoints step on the
+  half-degree grid with exact round-trips (unit-tested). Main and
+  standby big digits are whole degrees in both units (the display
+  fonts have no '.' glyph); Sensors shows tenths. Time screen:
+  source and 12/24-hour are segmented toggles, the manual editor
+  sits directly under the source toggle (the owner's "manual does
+  nothing" — the editor used to appear below the fold), footnote
+  fully visible in Auto. Standby clock lower and bold.
 - **Standby clock + Time settings (build 26, 2026-12-11)** — the
   lock screen shows a real clock. Auto (default): SNTP
   (pool.ntp.org, hourly) runs only while Connected with no

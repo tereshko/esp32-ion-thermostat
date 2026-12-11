@@ -14,7 +14,9 @@
 # NOT regenerated here (do not add):
 #   font_120, font_huge  - display numerals, already bpp 8, no gamma
 #   font_44, font_set    - digit-only display fonts (space, '-',
-#                          digits, ':', degree), already bpp 8;
+#                          digits, ':', degree; font_set also '.'
+#                          since build 28 for Celsius setpoints),
+#                          already bpp 8;
 #                          judged display-class like font_120, so
 #                          no gamma (C3 applies to text faces)
 #   font_msr, font_icon, font_icon24, font_mic_big - icon fonts,

@@ -10,6 +10,7 @@
 #include "theme.h"
 #include "net.h"
 #include "clock_fmt.h"
+#include "temp_units.h"
 #include <time.h>
 #include "version.h"
 #include <math.h>
@@ -26,7 +27,7 @@ PanelState S = {
   3,                        /* ref_source */
   0.85f, 1, 0.0f,           /* bright_man, bright_auto, bright_cur */
   1, 0, 0, 70,              /* night_mode, snd_touch, pin_enabled, vol_pct */
-  1, 1,                     /* time_auto (Auto), time_12h (12-hour) */
+  1, 1, 0,                  /* time_auto (Auto), time_12h (12-hour), units_c (F) */
   0.0f,                     /* filter_hours */
   15, 45, 55, 60,           /* wd_noheat, wd_long, alert_low, alert_hum */
   0.0f,                     /* sht40_cal_offset */
@@ -44,6 +45,30 @@ static const char *kScrName[SCR_COUNT] = {
 
 int eff_heat(void) { return S.vac_on ? S.vac_h : S.heat_sp; }
 int eff_cool(void) { return S.vac_on ? S.vac_c : S.cool_sp; }
+
+/* ---- temperature units (display only; storage is F-native) ----
+ * Every temperature the panel prints goes through one of these
+ * so the Units choice cannot be half-applied. Setpoints use the
+ * half-degree C grid; measured values convert exactly. */
+static bool units_c(void) { return S.units_c != 0; }
+static void fmt_sp(char *b, size_t n, int f) {
+  panel_temp::format_setpoint_f(b, n, f, units_c(), true);
+}
+static void fmt_sp_bare(char *b, size_t n, int f) {
+  panel_temp::format_setpoint_f(b, n, f, units_c(), false);
+}
+static void fmt_pair(char *b, size_t n, int h, int c) {
+  char hb[16], cb[16];
+  fmt_sp(hb, sizeof(hb), h);
+  fmt_sp(cb, sizeof(cb), c);
+  snprintf(b, n, "%s / %s", hb, cb);
+}
+static void fmt_meas_f(char *b, size_t n, double f, int dec) {
+  panel_temp::format_measured_f(b, n, f, units_c(), dec, true);
+}
+static int step_sp(int f, int dir, int lo, int hi) {
+  return panel_temp::step_f(f, dir, lo, hi, units_c());
+}
 
 /* ================= navigation core + back stack =================
  * Owner defect 2026-12-04: the X on every screen jumped straight
@@ -1056,6 +1081,53 @@ static lv_obj_t *make_line_row(lv_obj_t *list, int h) {
   return r;
 }
 
+
+/* Two-segment left/right choice, the Fan Auto/On pattern at row
+ * scale (owner, 2026-12-11: "one normal left-right toggle" for
+ * 12/24-hour; the same control now carries Units and the Time
+ * source, whose check-rows read as doing nothing on the bench).
+ * The halves are plain buttons with their own callbacks and NO
+ * row drag guard: a tap on either half always lands. Refresh
+ * paints the selected half via seg_paint(). */
+struct Seg2 { lv_obj_t *btn[2]; lv_obj_t *lbl[2]; };
+static void seg2_build(lv_obj_t *row, int x, int y, int w,
+                       const char *a, const char *b,
+                       lv_event_cb_t cb, Seg2 *out,
+                       const lv_font_t *font = &font_m24) {
+  lv_obj_t *seg = lv_obj_create(row);
+  lv_obj_set_size(seg, w, 44);
+  lv_obj_set_pos(seg, x, y);
+  lv_obj_set_style_bg_opa(seg, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(seg, 2, 0);
+  lv_obj_set_style_border_color(seg, C_CYAN, 0);
+  lv_obj_set_style_radius(seg, 14, 0);
+  lv_obj_set_style_pad_all(seg, 0, 0);
+  lv_obj_set_scrollable(seg, false);
+  const char *names[2] = {a, b};
+  int inner = w - 4;
+  for (int i = 0; i < 2; i++) {
+    lv_obj_t *btn = mk_btn(seg);
+    int bw = i == 0 ? inner / 2 : inner - inner / 2;
+    lv_obj_set_size(btn, bw, 40);
+    lv_obj_set_pos(btn, i == 0 ? 0 : inner / 2, 0);
+    lv_obj_set_style_radius(btn, 11, 0);
+    lv_obj_set_style_border_width(btn, 0, 0);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(SEL_LIGHT), 0);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_TRANSP, 0);
+    out->lbl[i] = Lctr(btn, font, C_TEXT, names[i]);
+    lv_obj_set_height(out->lbl[i], lv_font_get_line_height(font));
+    lv_label_set_long_mode(out->lbl[i], LV_LABEL_LONG_CLIP);
+    out->btn[i] = btn;
+    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+  }
+}
+static void seg2_paint(Seg2 *sg, int sel) {
+  for (int i = 0; i < 2; i++) {
+    set_bg_opa_if(sg->btn[i], i == sel ? LV_OPA_COVER : LV_OPA_TRANSP, LV_PART_MAIN);
+    set_text_color_if(sg->lbl[i], i == sel ? lv_color_hex(ON_LIGHT) : C_TEXT, LV_PART_MAIN);
+  }
+}
+
 /* ================= modal card picker (owner photo
  * ecobee-mode-picker.jpg, 2026-12-04) =================
  * Tapping a pill opens a CENTERED MODAL CARD over the dimmed
@@ -1227,78 +1299,88 @@ static void step_cb(lv_event_t *e) {
   int a = (int)(intptr_t)lv_event_get_user_data(e);
   switch (a) {
     /* adjust, single (mode-dependent; vacation pair when vac_on).
-     * Single modes only: NO pair gap here — see pair_gap_fix. */
+     * Single modes only: NO pair gap here — see pair_gap_fix.
+     * Temperature steps go through step_sp(): +/-1 F, or the
+     * half-degree C grid in Celsius (temp_units.h). */
     case A_ADJ_M:
       if (S.vac_on) {
-        if (S.ui_mode == 2) { if (S.vac_c > 50) S.vac_c -= 1; }
-        else { if (S.vac_h > 50) S.vac_h -= 1; }
+        if (S.ui_mode == 2) S.vac_c = step_sp(S.vac_c, -1, 50, 99);
+        else S.vac_h = step_sp(S.vac_h, -1, 50, 85);
       } else {
-        if (S.ui_mode == 2) { if (S.cool_sp > 50) S.cool_sp -= 1; }
-        else { if (S.heat_sp > 50) S.heat_sp -= 1; }
+        if (S.ui_mode == 2) S.cool_sp = step_sp(S.cool_sp, -1, 50, 99);
+        else S.heat_sp = step_sp(S.heat_sp, -1, 50, 85);
       } break;
     case A_ADJ_P:
       if (S.vac_on) {
-        if (S.ui_mode == 2) { if (S.vac_c < 99) S.vac_c += 1; }
-        else { if (S.vac_h < 85) S.vac_h += 1; }
+        if (S.ui_mode == 2) S.vac_c = step_sp(S.vac_c, 1, 50, 99);
+        else S.vac_h = step_sp(S.vac_h, 1, 50, 85);
       } else {
-        if (S.ui_mode == 2) { if (S.cool_sp < 99) S.cool_sp += 1; }
-        else { if (S.heat_sp < 85) S.heat_sp += 1; }
+        if (S.ui_mode == 2) S.cool_sp = step_sp(S.cool_sp, 1, 50, 99);
+        else S.heat_sp = step_sp(S.heat_sp, 1, 50, 85);
       } break;
-    /* adjust, dual heat */
+    /* adjust, dual heat. A step that would cross the 3 F gap
+     * does not move (in Celsius a half-degree step can jump
+     * 2 F, so the candidate is checked, not the current). */
     case A_ADJH_M:
-      if (S.vac_on) { if (S.vac_h > 50) S.vac_h -= 1; if (S.vac_c < S.vac_h + 3) S.vac_c = S.vac_h + 3; }
-      else { if (S.heat_sp > 50) S.heat_sp -= 1; if (S.cool_sp < S.heat_sp + 3) S.cool_sp = S.heat_sp + 3; }
+      if (S.vac_on) { S.vac_h = step_sp(S.vac_h, -1, 50, 85); if (S.vac_c < S.vac_h + 3) S.vac_c = S.vac_h + 3; }
+      else { S.heat_sp = step_sp(S.heat_sp, -1, 50, 85); if (S.cool_sp < S.heat_sp + 3) S.cool_sp = S.heat_sp + 3; }
       break;
-    case A_ADJH_P:
-      if (S.vac_on) { if (S.vac_h < 85 && S.vac_h < S.vac_c - 3) S.vac_h += 1; }
-      else { if (S.heat_sp < 85 && S.heat_sp < S.cool_sp - 3) S.heat_sp += 1; }
-      break;
+    case A_ADJH_P: {
+      int *h = S.vac_on ? &S.vac_h : &S.heat_sp;
+      int c = S.vac_on ? S.vac_c : S.cool_sp;
+      int n = step_sp(*h, 1, 50, 85);
+      if (n <= c - 3) *h = n;
+    } break;
     /* adjust, dual cool */
-    case A_ADJC_M:
-      if (S.vac_on) { if (S.vac_c > S.vac_h + 3) S.vac_c -= 1; }
-      else { if (S.cool_sp > S.heat_sp + 3) S.cool_sp -= 1; }
-      break;
+    case A_ADJC_M: {
+      int *c = S.vac_on ? &S.vac_c : &S.cool_sp;
+      int h = S.vac_on ? S.vac_h : S.heat_sp;
+      int n = step_sp(*c, -1, 50, 99);
+      if (n >= h + 3) *c = n;
+    } break;
     case A_ADJC_P:
-      if (S.vac_on) { if (S.vac_c < 99) S.vac_c += 1; }
-      else { if (S.cool_sp < 99) S.cool_sp += 1; }
+      if (S.vac_on) S.vac_c = step_sp(S.vac_c, 1, 50, 99);
+      else S.cool_sp = step_sp(S.cool_sp, 1, 50, 99);
       break;
     /* profile editor */
     case A_PEH_M: {
       int *h = (S.prof_edit == 0) ? &S.day_h : (S.prof_edit == 1) ? &S.eve_h : &S.night_h;
       int *c = (S.prof_edit == 0) ? &S.day_c : (S.prof_edit == 1) ? &S.eve_c : &S.night_c;
-      if (*h > 50) *h -= 1;
-      /* independent invariant, NOT guarded by the if above: cool must
+      *h = step_sp(*h, -1, 50, 85);
+      /* independent invariant, NOT guarded by the step above: cool must
        * always stay at least heat + 3, even when heat did not move */
       if (*c < *h + 3) *c = *h + 3;
     } break;
     case A_PEH_P: {
       int *h = (S.prof_edit == 0) ? &S.day_h : (S.prof_edit == 1) ? &S.eve_h : &S.night_h;
       int *c = (S.prof_edit == 0) ? &S.day_c : (S.prof_edit == 1) ? &S.eve_c : &S.night_c;
-      if (*h < 85 && *h < *c - 3) *h += 1;
+      int n = step_sp(*h, 1, 50, 85);
+      if (n <= *c - 3) *h = n;
     } break;
     case A_PEC_M: {
       int *h = (S.prof_edit == 0) ? &S.day_h : (S.prof_edit == 1) ? &S.eve_h : &S.night_h;
       int *c = (S.prof_edit == 0) ? &S.day_c : (S.prof_edit == 1) ? &S.eve_c : &S.night_c;
-      if (*c > *h + 3) *c -= 1;
+      int n = step_sp(*c, -1, 50, 99);
+      if (n >= *h + 3) *c = n;
     } break;
     case A_PEC_P: {
       int *c = (S.prof_edit == 0) ? &S.day_c : (S.prof_edit == 1) ? &S.eve_c : &S.night_c;
-      if (*c < 99) *c += 1;
+      *c = step_sp(*c, 1, 50, 99);
     } break;
     /* vacation page steppers */
     case A_VD_M: if (S.vac_days > 1) S.vac_days -= 1; break;
     case A_VD_P: if (S.vac_days < 30) S.vac_days += 1; break;
-    case A_VH_M: if (S.vac_h > 50) S.vac_h -= 1; if (S.vac_c < S.vac_h + 3) S.vac_c = S.vac_h + 3; break;
-    case A_VH_P: if (S.vac_h < 85 && S.vac_h < S.vac_c - 3) S.vac_h += 1; break;
-    case A_VC_M: if (S.vac_c > S.vac_h + 3) S.vac_c -= 1; break;
-    case A_VC_P: if (S.vac_c < 99) S.vac_c += 1; break;
+    case A_VH_M: S.vac_h = step_sp(S.vac_h, -1, 50, 85); if (S.vac_c < S.vac_h + 3) S.vac_c = S.vac_h + 3; break;
+    case A_VH_P: { int n = step_sp(S.vac_h, 1, 50, 85); if (n <= S.vac_c - 3) S.vac_h = n; } break;
+    case A_VC_M: { int n = step_sp(S.vac_c, -1, 50, 99); if (n >= S.vac_h + 3) S.vac_c = n; } break;
+    case A_VC_P: S.vac_c = step_sp(S.vac_c, 1, 50, 99); break;
     /* reminders steppers */
     case A_WN_M: if (S.wd_noheat > 5) S.wd_noheat -= 5; break;
     case A_WN_P: if (S.wd_noheat < 60) S.wd_noheat += 5; break;
     case A_WL_M: if (S.wd_long > 15) S.wd_long -= 5; break;
     case A_WL_P: if (S.wd_long < 120) S.wd_long += 5; break;
-    case A_AL_M: if (S.alert_low > 40) S.alert_low -= 1; break;
-    case A_AL_P: if (S.alert_low < 65) S.alert_low += 1; break;
+    case A_AL_M: S.alert_low = step_sp(S.alert_low, -1, 40, 65); break;
+    case A_AL_P: S.alert_low = step_sp(S.alert_low, 1, 40, 65); break;
     case A_AH_M: if (S.alert_hum > 40) S.alert_hum -= 5; break;
     case A_AH_P: if (S.alert_hum < 80) S.alert_hum += 5; break;
     /* brightness steppers (the sliders are gone, owner
@@ -1389,7 +1471,8 @@ static lv_obj_t *lbl_vac_days, *lbl_vac_h, *lbl_vac_c;
 static lv_obj_t *lbl_filter_val, *bar_filter, *lbl_wd_noheat, *lbl_wd_long, *lbl_alert_low, *lbl_alert_hum;
 static lv_obj_t *lbl_lux_val, *set_val_bright, *set_val_vol, *lbl_bright_val, *set_val_time;
 static lv_obj_t *tm_cur_val, *tm_zip_val, *tm_hour_val, *tm_min_val, *tm_ampm_val;
-static lv_obj_t *tm_src_chk[2], *tm_fmt_chk[2], *tm_edit_rows[3];
+static Seg2 tm_src_seg, tm_fmt_seg, units_seg;
+static lv_obj_t *tm_edit_rows[3];
 static lv_obj_t *lux_row = nullptr;
 static lv_obj_t *menu_val_comfort, *menu_val_system;
 static lv_obj_t *lbl_wifi_status, *lbl_wifi_ssid, *lbl_wifi_sig, *lbl_wifi_ip, *menu_val_wifi;
@@ -1665,13 +1748,17 @@ static void build_standby(void) {
   lv_obj_add_event_cb(tap, standby_tap_cb, LV_EVENT_CLICKED, nullptr);
   sb_mode = L(scr, 16, 24, &font_m20, C_MUT, "Heating");
   sb_big = LctrW(scr, 0, 150, 320, &font_120, C_TEXT, "--");
-  sb_time = LctrW(scr, 0, 300, 320, &font_44, C_MUT, "--:--");
+  /* clock (owner, 2026-12-11): lower than build 26's y=300 and
+   * BOLD — F_SET is the frozen set's bold display-digit face
+   * (Nunito 700/40; font_44 was the light 300). AM/PM stays
+   * font_m20, baseline-aligned by refresh_ui. */
+  sb_time = LctrW(scr, 0, 338, 320, F_SET, C_MUT, "--:--");
   /* AM/PM for the 12-hour clock: smaller, beside the digits,
    * positioned by refresh_ui so the pair centers as a group.
    * Hidden in 24-hour mode and while the clock is invalid. */
-  sb_ampm = L(scr, 0, 300, &font_m20, C_MUT, "");
+  sb_ampm = L(scr, 0, 338, &font_m20, C_MUT, "");
   lv_obj_set_hidden(sb_ampm, true);
-  sb_date = LctrW(scr, 0, 356, 320, &font_20, C_DIM, "");
+  sb_date = LctrW(scr, 0, 408, 320, &font_20, C_DIM, "");
 }
 
 /* ================= ADJUST =================
@@ -2864,6 +2951,12 @@ static void build_zip(void) {
 
 /* ================= SETTINGS ================= */
 static void pin_change_cb(lv_event_t *e);   /* PIN section below */
+static void units_cb(lv_event_t *e) {
+  /* segment halves: 0 = °F (left), 1 = °C (right). Display
+   * only — stored pairs stay F-native (temp_units.h). */
+  S.units_c = (int)(intptr_t)lv_event_get_user_data(e);
+  refresh_ui(true);
+}
 
 static void build_settings(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
@@ -2912,9 +3005,9 @@ static void build_settings(void) {
   row_chev(rp);
   lv_obj_add_event_cb(rp, pin_change_cb, LV_EVENT_CLICKED, nullptr);
 
-  lv_obj_t *un = make_line_row(list, STACK_INFO_H);
-  stack_name(un, "Units");
-  stack_value(un, "°F");
+  lv_obj_t *un = make_line_row(list, 64);
+  name_cap(Llm(un, 16, &font_body, C_TEXT, "Units"), 140);
+  seg2_build(un, 176, 10, 128, "°F", "°C", units_cb, &units_seg);
 
   lv_obj_t *rt = make_row(list, STACK_INFO_H);
   stack_name(rt, "Time");
@@ -2950,7 +3043,8 @@ static void build_settings(void) {
  * timezone. The manual editor rows show only in Manual;
  * every step applies immediately. */
 static void time_src_cb(lv_event_t *e) {
-  S.time_auto = (int)(intptr_t)lv_event_get_user_data(e);
+  /* segment halves: 0 = Auto (left), 1 = Manual (right) */
+  S.time_auto = (int)(intptr_t)lv_event_get_user_data(e) == 0 ? 1 : 0;
   clock_set_source_auto(S.time_auto != 0);
   /* Switching to Manual with no valid clock starts the
    * editor from 12:00 instead of a dead "--:--". */
@@ -2958,7 +3052,8 @@ static void time_src_cb(lv_event_t *e) {
   refresh_ui(true);
 }
 static void time_fmt_cb(lv_event_t *e) {
-  S.time_12h = (int)(intptr_t)lv_event_get_user_data(e);
+  /* segment halves: 0 = 12-hour (left), 1 = 24-hour (right) */
+  S.time_12h = (int)(intptr_t)lv_event_get_user_data(e) == 0 ? 1 : 0;
   refresh_ui(true);
 }
 static void time_ampm_cb(lv_event_t *e) {
@@ -2979,46 +3074,20 @@ static void build_time(void) {
   make_menu_header(scr, "Time", true);
   lv_obj_t *list = make_list(scr);
 
-  /* single-line rows for Current time and the format pair keep
-   * every choice above the bottom bar without scrolling; the
-   * source/ZIP rows stay stacked (their value lines carry the
-   * "time zone from ZIP code" statement). */
-  lv_obj_t *cur = make_line_row(list, 54);
+  /* Layout (owner, 2026-12-11, after "manual does nothing"):
+   * source and format are left/right segmented toggles, and
+   * the manual editor sits DIRECTLY under the source toggle,
+   * so tapping Manual puts Hour/Minute/AM-PM on screen at
+   * once — no scroll hunt. In Auto the whole screen incl.
+   * the footnote fits the 354 px list viewport. */
+  lv_obj_t *cur = make_line_row(list, 48);
   name_cap(Llm(cur, 16, &font_body, C_TEXT, "Current time"), 216);
   tm_cur_val = Lrm(cur, -16, &font_body, C_CYAN, "--:--");
 
-  struct Opt { const char *name; const char *val; int v; lv_event_cb_t cb; lv_obj_t **chk; };
-  Opt src[2] = {
-    {"Auto (internet)", "Time zone from ZIP code", 1, time_src_cb, &tm_src_chk[0]},
-    {"Manual", "Set by hand", 0, time_src_cb, &tm_src_chk[1]},
-  };
-  for (int i = 0; i < 2; i++) {
-    lv_obj_t *r = make_row(list, STACK_INFO_H);
-    stack_name(r, src[i].name);
-    stack_value(r, src[i].val);
-    *src[i].chk = row_chk(r, -12, i != 0);
-    lv_obj_add_event_cb(r, src[i].cb, LV_EVENT_CLICKED, (void *)(intptr_t)src[i].v);
-  }
-
-  /* The one shared ZIP (weather + timezone): same editor
-   * screen and same NVS key as the Weather screen's row. */
-  lv_obj_t *zr = make_row(list, STACK_INFO_H);
-  stack_name(zr, "ZIP code");
-  tm_zip_val = stack_value(zr, "Not set");
-  row_chev(zr);
-  lv_obj_add_event_cb(zr, wx_zip_row_cb, LV_EVENT_CLICKED, nullptr);
-
-  Opt fmt[2] = {
-    {"12-hour", "7:05 PM", 1, time_fmt_cb, &tm_fmt_chk[0]},
-    {"24-hour", "19:05", 0, time_fmt_cb, &tm_fmt_chk[1]},
-  };
-  for (int i = 0; i < 2; i++) {
-    lv_obj_t *r = make_row(list, 54);
-    name_cap(Llm(r, 16, &font_body, C_TEXT, fmt[i].name), 160);
-    Lrm(r, -48, F_VALUE, C_MUT, fmt[i].val);
-    *fmt[i].chk = row_chk(r, -12, i != 0);
-    lv_obj_add_event_cb(r, fmt[i].cb, LV_EVENT_CLICKED, (void *)(intptr_t)fmt[i].v);
-  }
+  lv_obj_t *srow = make_line_row(list, 58);
+  name_cap(Llm(srow, 16, &font_body, C_TEXT, "Source"), 110);
+  seg2_build(srow, 136, 7, 168, "Auto", "Manual", time_src_cb,
+             &tm_src_seg, F_VALUE);
 
   /* manual editor: Hour / Minute steppers (Vacation row
    * geometry) plus an AM/PM row in 12-hour mode */
@@ -3042,8 +3111,21 @@ static void build_time(void) {
   tm_ampm_val = Lrm(ar, -16, &font_body, C_CYAN, "PM");
   lv_obj_add_event_cb(ar, time_ampm_cb, LV_EVENT_CLICKED, nullptr);
 
+  /* The one shared ZIP (weather + timezone): same editor
+   * screen and same NVS key as the Weather screen's row. */
+  lv_obj_t *zr = make_row(list, STACK_INFO_H);
+  stack_name(zr, "ZIP code");
+  tm_zip_val = stack_value(zr, "Not set");
+  row_chev(zr);
+  lv_obj_add_event_cb(zr, wx_zip_row_cb, LV_EVENT_CLICKED, nullptr);
+
+  lv_obj_t *frow = make_line_row(list, 58);
+  name_cap(Llm(frow, 16, &font_body, C_TEXT, "Time format"), 124);
+  seg2_build(frow, 146, 7, 158, "12-hour", "24-hour", time_fmt_cb,
+             &tm_fmt_seg, F_VALUE);
+
   Lfootnote(list,
-      "Auto sets the clock from the internet; the time zone comes from the ZIP code above, the same ZIP the weather uses. Manual time does not shift for daylight saving and is lost when power is cut.");
+      "Auto: internet time; time zone from the ZIP above — the same ZIP as the weather. Manual ignores daylight saving and is lost when power is cut.");
   make_bottom_bar(scr, 3); /* General section: Settings child */
 }
 
@@ -3366,7 +3448,7 @@ static void num_exec(void *var, int32_t v) {
   NumAnim *n = (NumAnim *)var;
   *n->disp = (int)v;
   char b[16];
-  snprintf(b, sizeof(b), "%d", (int)v);
+  fmt_sp_bare(b, sizeof(b), (int)v);
   lv_label_set_text(n->label, b);
 }
 static void num_show(NumAnim *n, int target, bool snap) {
@@ -3375,7 +3457,7 @@ static void num_show(NumAnim *n, int target, bool snap) {
     lv_anim_delete(n, num_exec);
     *n->disp = target;
     char b[16];
-    snprintf(b, sizeof(b), "%d", target);
+    fmt_sp_bare(b, sizeof(b), target);
     lv_label_set_text(n->label, b);
     return;
   }
@@ -3484,7 +3566,7 @@ void refresh_ui(bool force) {
      * a fixed sentinel, never its raw value: (long)(NaN) is
      * undefined behavior and would make the signature unstable
      * (review F-01). */
-    mix(sht_ok ? (long)lroundf(rtf) : -1L);
+    mix(sht_ok ? (long)lroundf(units_c() ? rtc * 10.0f : rtf) : -1L);
     mix((hum_ok && isfinite(hum)) ? (long)lroundf(hum) : -1L);
     mix((tsl_ok && isfinite(luxv)) ? (long)lroundf(luxv) : -1L);
     mix(m); mix(eh); mix(ec); mix(S.fan_mode); mix(S.circ_min);
@@ -3506,7 +3588,7 @@ void refresh_ui(bool force) {
     mix(sht_ok ? 1 : 0); mix(hum_ok ? 1 : 0); mix(tsl_ok ? 1 : 0);
     mix((long)(g_uptime_s / 60));
     mix(clk_ok ? 1 : 0); mix(clk_h * 60 + clk_m);
-    mix(S.time_auto); mix(S.time_12h);
+    mix(S.time_auto); mix(S.time_12h); mix(S.units_c);
     /* Wi-Fi / weather (2026-12-09): net.cpp mutates its
      * globals asynchronously (a scan lands, a connect
      * completes, a fetch returns), so they belong in the
@@ -3536,7 +3618,9 @@ void refresh_ui(bool force) {
       }
       if (act == g_scr[SCR_TIME]) mix_str(g_wx_zip);
       mix_str(g_wx_zip); mix_str(g_wx.place); }
-    mix(g_wx.has ? 1 : 0); mix((long)lroundf(g_wx.temp_f));
+    mix(g_wx.has ? 1 : 0);
+    mix((long)lroundf(units_c() ? (g_wx.temp_f - 32.0f) * 10.0f / 9.0f
+                                : g_wx.temp_f));
     mix(g_wx.code); mix(g_wx.hi_f); mix(g_wx.lo_f);
     g_age++;
     if (!force && act == g_page && sig == g_sig && g_age < 30) return;
@@ -3550,7 +3634,7 @@ void refresh_ui(bool force) {
      * 1 Hz temperature path never reallocates a label buffer. */
     static char bar_buf[8] = "";
     char tb[8];
-    if (sht_ok) snprintf(tb, sizeof(tb), "%.0f", rtf);
+    if (sht_ok) panel_temp::format_measured_c(tb, sizeof(tb), rtc, units_c(), 0, false);
     else snprintf(tb, sizeof(tb), "--");
     if (strcmp(tb, bar_buf) != 0) {
       snprintf(bar_buf, sizeof(bar_buf), "%s", tb);
@@ -3603,7 +3687,7 @@ void refresh_ui(bool force) {
     set_text_if(lbl_hum, buf);
     /* outdoor temperature under the weather slot (net.cpp's
      * Open-Meteo data; "--" until the first fetch) */
-    if (g_wx.has) snprintf(buf, sizeof(buf), "%.0f°", (double)g_wx.temp_f);
+    if (g_wx.has) fmt_meas_f(buf, sizeof(buf), (double)g_wx.temp_f, 0);
     else snprintf(buf, sizeof(buf), "--");
     set_text_if(lbl_main_wx, buf);
     set_text_if(lbl_main_prof, S.vac_on ? "Vacation" : prof_names[dprof]);
@@ -3614,7 +3698,12 @@ void refresh_ui(bool force) {
        * with an allocating write. */
       static char big_buf[8] = "";
       char tb[8];
-      if (sht_ok) snprintf(tb, sizeof(tb), "%.0f", rtf);
+      /* whole degrees in both units: the display-numeral
+       * fonts have no '.' glyph (host-render catch, build 28)
+       * and the ecobee main number is whole-degree anyway;
+       * tenths live on the Sensors screen. */
+      if (sht_ok) panel_temp::format_measured_c(tb, sizeof(tb), rtc, units_c(),
+                                                0, false);
       else snprintf(tb, sizeof(tb), "--");
       if (strcmp(tb, big_buf) != 0) {
         snprintf(big_buf, sizeof(big_buf), "%s", tb);
@@ -3652,11 +3741,14 @@ void refresh_ui(bool force) {
           set_text_if(sp_icon, "\uF076");
         }
         if (m == 1) {
-          snprintf(buf, sizeof(buf), "%d", eh);
+          fmt_sp_bare(buf, sizeof(buf), eh);
         } else if (m == 2) {
-          snprintf(buf, sizeof(buf), "%d", ec);
+          fmt_sp_bare(buf, sizeof(buf), ec);
         } else {
-          snprintf(buf, sizeof(buf), "%d–%d", eh, ec);
+          char hb[16], cb[16];
+          fmt_sp_bare(hb, sizeof(hb), eh);
+          fmt_sp_bare(cb, sizeof(cb), ec);
+          snprintf(buf, sizeof(buf), "%s–%s", hb, cb);
         }
         /* No re-align here: the +12 icon offset is the label's
          * stored alignment since the A1 pass (asserted once at
@@ -3670,7 +3762,12 @@ void refresh_ui(bool force) {
   }
   if (act == g_scr[SCR_STANDBY]) {
     /* ---------- STANDBY (real clock since 2026-12-11) ---------- */
-    if (sht_ok) snprintf(buf, sizeof(buf), "%s · %.0f", mode_sb[m], rtf);
+    if (sht_ok) {
+      char tb[16];
+      panel_temp::format_measured_c(tb, sizeof(tb), rtc, units_c(),
+                                    units_c() ? 1 : 0, false);
+      snprintf(buf, sizeof(buf), "%s · %s", mode_sb[m], tb);
+    }
     else snprintf(buf, sizeof(buf), "%s", mode_sb[m]);
     set_text_if(sb_mode, buf);
     panel_clock::ClockText ct;
@@ -3688,19 +3785,19 @@ void refresh_ui(bool force) {
         /* 12-hour: digits + AM/PM center as one group, the
          * AM/PM baseline riding the digits' baseline. */
         lv_point_t dsz, asz;
-        lv_text_get_size(&dsz, hm, &font_44, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        lv_text_get_size(&dsz, hm, F_SET, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
         lv_text_get_size(&asz, ampm, &font_m20, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
         const int gap = 8;
         int x = (320 - (dsz.x + gap + asz.x)) / 2;
         lv_obj_set_width(sb_time, dsz.x);
-        lv_obj_set_pos(sb_time, x, 300);
+        lv_obj_set_pos(sb_time, x, 338);
         lv_obj_set_pos(sb_ampm, x + dsz.x + gap,
-                       300 + lv_font_get_line_height(&font_44) -
+                       338 + lv_font_get_line_height(F_SET) -
                            lv_font_get_line_height(&font_m20) - 2);
         set_hidden_if(sb_ampm, false);
       } else {
         lv_obj_set_width(sb_time, 320);
-        lv_obj_set_pos(sb_time, 0, 300);
+        lv_obj_set_pos(sb_time, 0, 338);
         set_hidden_if(sb_ampm, true);
       }
     }
@@ -3718,6 +3815,17 @@ void refresh_ui(bool force) {
     } else {
       set_hidden_if(adj_single, false);
       set_hidden_if(adj_dual, true);
+      /* Celsius single value ("21.5") is four glyphs: at
+       * font_120 it would run under the stepper rings, so it
+       * drops to the bold display face F_SET, recentered on
+       * the block axis (y=89). Fahrenheit keeps font_120. */
+      {
+        const lv_font_t *vf = units_c() ? F_SET : &font_120;
+        if (lv_obj_get_style_text_font(adj_val, LV_PART_MAIN) != vf) {
+          lv_obj_set_style_text_font(adj_val, vf, 0);
+          lv_obj_set_y(adj_val, 89 - lv_font_get_line_height(vf) / 2);
+        }
+      }
       num_show(&na_val, (m == 2) ? ec : eh, snap);
       lv_color_t acc = (m == 2) ? C_COOL : C_HEAT;
       set_border_color_if(adj_m_btn, acc, LV_PART_MAIN);
@@ -3743,9 +3851,12 @@ void refresh_ui(bool force) {
     uint32_t sc = C_CYAN_HEX;
     if (!sht_ok) { snprintf(buf, sizeof(buf), "Wall sensor not responding"); sc = C_RED_HEX; }
     else if (m == 0) { snprintf(buf, sizeof(buf), "No Equipment Running"); }
-    else if (m == 1) { snprintf(buf, sizeof(buf), rtf < eh - 0.2f ? "Heating to %d" : "Holding %d", eh); }
-    else if (m == 2) { snprintf(buf, sizeof(buf), rtf > ec + 0.2f ? "Cooling to %d" : "Holding %d", ec); }
-    else { snprintf(buf, sizeof(buf), "Auto · heat %d · cool %d", eh, ec); }
+    else if (m == 1) { char tb[16]; fmt_sp_bare(tb, sizeof(tb), eh);
+      snprintf(buf, sizeof(buf), rtf < eh - 0.2f ? "Heating to %s" : "Holding %s", tb); }
+    else if (m == 2) { char tb[16]; fmt_sp_bare(tb, sizeof(tb), ec);
+      snprintf(buf, sizeof(buf), rtf > ec + 0.2f ? "Cooling to %s" : "Holding %s", tb); }
+    else { char hb[16], cb[16]; fmt_sp_bare(hb, sizeof(hb), eh); fmt_sp_bare(cb, sizeof(cb), ec);
+      snprintf(buf, sizeof(buf), "Auto · heat %s · cool %s", hb, cb); }
     set_text_if(sys_status, buf);
     set_text_color_if(sys_status, lv_color_hex(sc), LV_PART_MAIN);
   }
@@ -3778,19 +3889,22 @@ void refresh_ui(bool force) {
   }
   if (act == g_scr[SCR_SCHEDULE] || act == g_scr[SCR_PROFEDIT]) {
     /* ---------- SCHEDULE + PROFILE EDITOR ---------- */
-    snprintf(buf, sizeof(buf), "Night · 0:00–10:00 · %d° / %d°", S.night_h, S.night_c);
+    { char pb[40]; fmt_pair(pb, sizeof(pb), S.night_h, S.night_c);
+      snprintf(buf, sizeof(buf), "Night · 0:00–10:00 · %s", pb); }
     set_text_if(sch_night, buf);
-    snprintf(buf, sizeof(buf), "Day · 10:00–17:30 · %d° / %d°", S.day_h, S.day_c);
+    { char pb[40]; fmt_pair(pb, sizeof(pb), S.day_h, S.day_c);
+      snprintf(buf, sizeof(buf), "Day · 10:00–17:30 · %s", pb); }
     set_text_if(sch_day, buf);
-    snprintf(buf, sizeof(buf), "Evening · 17:30–24:00 · %d° / %d°", S.eve_h, S.eve_c);
+    { char pb[40]; fmt_pair(pb, sizeof(pb), S.eve_h, S.eve_c);
+      snprintf(buf, sizeof(buf), "Evening · 17:30–24:00 · %s", pb); }
     set_text_if(sch_eve, buf);
     {
       static const char *pn[3] = {"Day", "Evening", "Night"};
       int ph = (S.prof_edit == 0) ? S.day_h : (S.prof_edit == 1) ? S.eve_h : S.night_h;
       int pc = (S.prof_edit == 0) ? S.day_c : (S.prof_edit == 1) ? S.eve_c : S.night_c;
       set_text_if(pe_title, pn[S.prof_edit]);
-      snprintf(buf, sizeof(buf), "%d°", ph); set_text_if(pe_h_val, buf);
-      snprintf(buf, sizeof(buf), "%d°", pc); set_text_if(pe_c_val, buf);
+      fmt_sp(buf, sizeof(buf), ph); set_text_if(pe_h_val, buf);
+      fmt_sp(buf, sizeof(buf), pc); set_text_if(pe_c_val, buf);
     }
   }
   if (act == g_scr[SCR_COMFORT] || act == g_scr[SCR_MENU]) {
@@ -3801,11 +3915,11 @@ void refresh_ui(bool force) {
       snprintf(buf, sizeof(buf), "Active: %s", S.vac_on ? "Vacation" : prof_names[dprof]);
       set_text_if(menu_val_comfort, buf);
     }
-    snprintf(buf, sizeof(buf), "%d° / %d°", S.home_h, S.home_c);
+    fmt_pair(buf, sizeof(buf), S.home_h, S.home_c);
     set_text_if(com_t_home, buf);
-    snprintf(buf, sizeof(buf), "%d° / %d°", S.away_h, S.away_c);
+    fmt_pair(buf, sizeof(buf), S.away_h, S.away_c);
     set_text_if(com_t_away, buf);
-    snprintf(buf, sizeof(buf), "%d° / %d°", S.sleep_h, S.sleep_c);
+    fmt_pair(buf, sizeof(buf), S.sleep_h, S.sleep_c);
     set_text_if(com_t_sleep, buf);
     snprintf(buf, sizeof(buf), "Now: %s", S.vac_on ? "Vacation" : prof_names[dprof]);
     set_text_if(com_active, buf);
@@ -3819,7 +3933,7 @@ void refresh_ui(bool force) {
   if (act == g_scr[SCR_SENSORS]) {
     /* ---------- SENSORS ---------- */
     if (sht_ok) {
-      snprintf(buf, sizeof(buf), "%.1f°", rtf);
+      fmt_meas_f(buf, sizeof(buf), (double)rtf, 1);
       set_text_if(sen_v_wall, buf);
       set_text_if(sen_v_avg, buf);
     } else {
@@ -3832,8 +3946,8 @@ void refresh_ui(bool force) {
   if (act == g_scr[SCR_VACATION]) {
     /* ---------- VACATION ---------- */
     snprintf(buf, sizeof(buf), "%d", S.vac_days); set_text_if(lbl_vac_days, buf);
-    snprintf(buf, sizeof(buf), "%d°", S.vac_h); set_text_if(lbl_vac_h, buf);
-    snprintf(buf, sizeof(buf), "%d°", S.vac_c); set_text_if(lbl_vac_c, buf);
+    fmt_sp(buf, sizeof(buf), S.vac_h); set_text_if(lbl_vac_h, buf);
+    fmt_sp(buf, sizeof(buf), S.vac_c); set_text_if(lbl_vac_c, buf);
   }
   if (act == g_scr[SCR_REMINDERS] || act == g_scr[SCR_MENU]) {
     /* ---------- REMINDERS ---------- */
@@ -3843,7 +3957,7 @@ void refresh_ui(bool force) {
       lv_bar_set_value(bar_filter, (int)S.filter_hours, LV_ANIM_OFF);
     snprintf(buf, sizeof(buf), "%d", S.wd_noheat); set_text_if(lbl_wd_noheat, buf);
     snprintf(buf, sizeof(buf), "%d", S.wd_long); set_text_if(lbl_wd_long, buf);
-    snprintf(buf, sizeof(buf), "%d°", S.alert_low); set_text_if(lbl_alert_low, buf);
+    fmt_sp(buf, sizeof(buf), S.alert_low); set_text_if(lbl_alert_low, buf);
     snprintf(buf, sizeof(buf), "%d%%", S.alert_hum); set_text_if(lbl_alert_hum, buf);
   }
   if (act == g_scr[SCR_BRIGHTNESS] || act == g_scr[SCR_VOLUME] || act == g_scr[SCR_MENU]) {
@@ -3952,11 +4066,14 @@ void refresh_ui(bool force) {
     /* ---------- WEATHER (Open-Meteo via net.cpp) ---------- */
     set_text_if(wx_zip_val, g_wx_zip[0] ? g_wx_zip : "Not set");
     if (g_wx.has) {
-      snprintf(buf, sizeof(buf), "%.0f°", (double)g_wx.temp_f);
+      fmt_meas_f(buf, sizeof(buf), (double)g_wx.temp_f, 0);
       set_text_if(wx_temp, buf);
       set_text_if(wx_cond, wx_condition_text(g_wx.code));
       set_text_if(wx_place, g_wx.place);
-      snprintf(buf, sizeof(buf), "High %d° · Low %d°", g_wx.hi_f, g_wx.lo_f);
+      { char hb[16], lb[16];
+        fmt_meas_f(hb, sizeof(hb), (double)g_wx.hi_f, 0);
+        fmt_meas_f(lb, sizeof(lb), (double)g_wx.lo_f, 0);
+        snprintf(buf, sizeof(buf), "High %s · Low %s", hb, lb); }
       set_text_if(wx_hilo, buf);
     } else {
       set_text_if(wx_temp, "--");
@@ -3978,6 +4095,7 @@ void refresh_ui(bool force) {
              S.time_auto ? "Auto" : "Manual",
              S.time_12h ? "12-hour" : "24-hour");
     set_text_if(set_val_time, buf);
+    seg2_paint(&units_seg, S.units_c ? 1 : 0);
   }
   if (act == g_scr[SCR_TIME]) {
     panel_clock::ClockText ct;
@@ -3988,10 +4106,8 @@ void refresh_ui(bool force) {
       snprintf(buf, sizeof(buf), "--:--");
     }
     set_text_if(tm_cur_val, buf);
-    set_hidden_if(tm_src_chk[0], !S.time_auto);
-    set_hidden_if(tm_src_chk[1], S.time_auto != 0);
-    set_hidden_if(tm_fmt_chk[0], !S.time_12h);
-    set_hidden_if(tm_fmt_chk[1], S.time_12h != 0);
+    seg2_paint(&tm_src_seg, S.time_auto ? 0 : 1);
+    seg2_paint(&tm_fmt_seg, S.time_12h ? 0 : 1);
     set_text_if(tm_zip_val, g_wx_zip[0] ? g_wx_zip : "Not set");
     bool manual = S.time_auto == 0;
     set_hidden_if(tm_edit_rows[0], !manual);

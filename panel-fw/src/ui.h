@@ -28,6 +28,8 @@ struct PanelState {
   int night_mode, snd_touch, pin_enabled, vol_pct;
   int time_auto;      /* 1 = Auto (SNTP + ZIP timezone), 0 = Manual */
   int time_12h;       /* 1 = 12-hour clock with AM/PM, 0 = 24-hour */
+  int units_c;        /* 0 = Fahrenheit, 1 = Celsius (display only;
+                         storage stays F-native, see temp_units.h) */
   float filter_hours;
   int wd_noheat, wd_long, alert_low, alert_hum;
   float sht40_cal_offset;

@@ -315,21 +315,55 @@ constantly. The corruption did not start with PR #10 — PR #9 made it
 *visible*. The marquee is gone by design (PR #16; the no-scrolling-
 text rule in `theme.h` is the standing form of this lesson).
 
-One real race was found in the flush path and is recorded here so it
-is not rediscovered as a mystery: when the async flush wait times out
-(main.cpp takes the completion semaphore with a 100 ms timeout and
-logs `async flush wait timeout — proceeding anyway`), a completion
-signal from the *previous* flush can arrive late and be consumed as
-the *next* flush's completion — a stale-token race. A second timeout
-site logs `flush completion timeout — signalling ready anyway`. The
-race is benign at UI traffic levels (the next frame overwrites), but
-it is the first suspect if a torn frame ever survives on screen.
+An earlier note here described a stale-token race on flush-wait
+timeout ("proceeding anyway"). That code is gone: since the D1
+discipline (PR #25) a lost DMA completion or an ambiguous
+`tx_color` failure is a diagnosable restart, never a reuse.
 
-**State:** investigation open. The tree carries the diagnostic
-configuration (40 MHz, −Os); one traffic source was removed by design
-(PR #16); closure waits for the owner's bench verdicts on the
-40 MHz build and the `[perf]`/`[hb]` logs
-(`OPEN-ITEMS.md`).
+**Build 28 verdict (2026-12-11).** The owner's photo of the Time
+screen on build 26 showed one garbled horizontal band (the
+24-hour row) with clean neighbours at the diagnostic 40 MHz —
+so 40 MHz is not clean on this wiring either. The flush path was
+then audited end to end against the pinned LVGL 9.6 source and
+the shipped ESP-IDF esp_lcd driver:
+
+- LVGL double-buffered `draw_buf_flush()` waits (flush_wait_cb)
+  before every subsequent flush; at most one color transfer is
+  ever outstanding, and a buffer is never rendered into while
+  its DMA runs.
+- `esp_lcd_panel_io_tx_param` is synchronous polling: it drains
+  any in-flight color transfer before sending the window
+  registers, so window commands can never overtake pixel data.
+  `trans_queue_depth` is never approached; queue-full cannot
+  drop a band.
+- Exactly one `on_color_trans_done` per submitted band (single
+  chunk at our geometry); polling transactions never fire it.
+- The only designed band drop is a window-setup `tx_param`
+  failure, which logs `window setup failed` and leaves exactly
+  one stale band. It cannot come from queue pressure.
+- Draw buffers are internal DMA SRAM; partial-area stride is
+  packed by area width. No cache-coherency suspect.
+
+Conclusion: no software race produces the photographed garbled
+(not stale) band. The mechanism is electrical — Dupont ringing
+into an ST7796 specified near 15 MHz, through the GPIO matrix
+(documented ~40 MHz territory), on a link with no framing or
+checksums: one phantom/lost SCK edge shifts the rest of a band.
+Build 28 therefore: SPI 40 -> **26.7 MHz** (next ladder step;
+full frame ~92 ms wire time); **serialized flush** by default
+(one 40-line buffer; async kept behind `PANEL_FLUSH_ASYNC 1`,
+with its pending flag hardened to a count + defensive drain);
+**self-healing redraw** — the whole active screen repaints every
+30 s while idle, so a corrupted band cannot persist; and
+**counters in `[hb]`** (`lcd bands / winfail / heal`) so the
+next bench log proves or refutes this: a garbled band with
+`winfail == 0` is the physical layer. Drive-strength / CS-delay
+knobs stay off (Build 1 black screen). Raising the clock again
+waits for the final PCB (short traces, native FSPI pins).
+
+**State:** mechanism identified as electrical; build 28 carries
+the mitigation. Closure waits for the owner's bench run
+(transitions hammered, `[hb]` counters) — `OPEN-ITEMS.md`.
 
 ### 9.3 HaloWatch reference
 
