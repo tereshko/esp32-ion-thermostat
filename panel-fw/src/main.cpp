@@ -81,12 +81,16 @@
 #include <esp_partition.h>
 #include <Wire.h>
 #include <Preferences.h>
-#include <LovyanGFX.hpp>
 #include <lvgl.h>
 #include <math.h>
 #include "ui.h"
 #include "net.h"
 #include "version.h"
+
+/* Bench 2026-12-10: screen navigation + Wi-Fi scan left only ~2.2 KB
+ * of the default 8 KB loop stack unused; 16 KB keeps room for the
+ * sensors still to come (watch "loop stack min free" in [hb]). */
+SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 
 /* ================= LVGL allocator: PSRAM first =================
  * LVGL is configured with LV_STDLIB_CUSTOM (include/lv_conf.h), so
@@ -215,7 +219,8 @@ lv_result_t lv_mem_test_core(void) {
 #include "esp_lcd_panel_io.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
-#endif
+#else
+#include <LovyanGFX.hpp>
 
 /* ================= LovyanGFX device (from panel-fw-test) ================= */
 class LGFX : public lgfx::LGFX_Device {
@@ -293,6 +298,7 @@ public:
 };
 
 static LGFX tft;
+#endif
 static lv_display_t *g_disp = nullptr;
 
 /* ================= perf instrumentation =================
@@ -360,62 +366,40 @@ static esp_lcd_panel_io_handle_t g_io = nullptr;
  * disp_flush() does not return until THIS flush's pixel DMA has
  * actually completed (the done callback only posts a semaphore),
  * and flush_ready is then called exactly once, in order, from the
- * flush context. The ISR never touches LVGL state, the pending ring
- * below is perf attribution only and can no longer desync anything,
- * and at most one color transfer is ever outstanding, so a draw
+ * flush context. The ISR never touches LVGL state, and at most
+ * one color transfer is ever outstanding, so a draw
  * buffer is never reused while its DMA is in flight. */
 static SemaphoreHandle_t g_lcd_done_sem = nullptr;
 
-/* Pending-transfer attribution (perf only): LVGL flushes complete
- * in FIFO order, so a small ring of (start time, is_last) pairs is
- * enough to time every DMA transfer in the done callback. */
-struct PendItem { uint32_t t0; bool is_last; };
-static volatile PendItem g_pend[16];
-static volatile uint8_t g_pend_head = 0;  /* ISR pops */
-static volatile uint8_t g_pend_tail = 0;  /* flush pushes */
-
-#if PERF_LOG && PANEL_FLUSH_ASYNC
-/* Async perf: the completion ISR counts frame completions here
- * (a plain volatile store — the ISR must not call into ui.cpp,
- * which lives in flash); disp_async_perf_pump() drains the
- * count in loop(), in task context, and does the actual
- * perf_screen_done() bookkeeping there. */
+#if PERF_LOG
+static volatile uint32_t g_lcd_band_t0 = 0;
+#if PANEL_FLUSH_ASYNC
+static volatile bool g_lcd_band_is_last = false;
 static volatile uint32_t g_async_frame_done = 0;
 #endif
+#endif
+
+[[noreturn]] static void lcd_restart(const char *reason, esp_err_t err) {
+  Serial.printf("[panel-fw][lcd] %s: %s; restarting\n", reason, esp_err_to_name(err));
+  Serial.flush();
+  esp_restart();
+}
 
 static bool IRAM_ATTR lcd_done_cb(esp_lcd_panel_io_handle_t io,
                                   esp_lcd_panel_io_event_data_t *edata,
                                   void *user_ctx) {
   (void)io; (void)edata; (void)user_ctx;
-  if (g_pend_head != g_pend_tail) {
-    uint32_t pt0 = g_pend[g_pend_head].t0;        /* field copy: g_pend is volatile */
-#if PERF_LOG && PANEL_FLUSH_ASYNC
-    bool plast = g_pend[g_pend_head].is_last;     /* field copy, same reason */
-#endif
-    g_pend_head = (g_pend_head + 1) & 15;
-#if PERF_LOG && PANEL_FLUSH_ASYNC
-    if (plast) g_async_frame_done = g_async_frame_done + 1;   /* volatile: no ++ */
-#endif
 #if PERF_LOG
-    /* ISR-side perf is limited to these plain counter stores
-     * (B5 closure, 2026-12-07): the callback runs in IRAM and
-     * must not call into flash. perf_screen_done() used to be
-     * called here on the last band; it lives in ui.cpp (flash),
-     * so the frame/screen bookkeeping moved to disp_flush(),
-     * which knows its own completion and is_last from task
-     * context and records the same numbers there. */
-    uint32_t dt = micros() - pt0;
-    g_perf_win_xfer_sum += dt;
-    if (dt > g_perf_win_xfer_max) g_perf_win_xfer_max = dt;
-    g_perf_win_bands = g_perf_win_bands + 1;   /* volatile: no ++ (deprecated on volatile) */
-#else
-    (void)pt0;
+  uint32_t dt = micros() - g_lcd_band_t0;
+  g_perf_win_xfer_sum = g_perf_win_xfer_sum + dt;
+  if (dt > g_perf_win_xfer_max) g_perf_win_xfer_max = dt;
+  g_perf_win_bands = g_perf_win_bands + 1;
+#if PANEL_FLUSH_ASYNC
+  if (g_lcd_band_is_last) g_async_frame_done = g_async_frame_done + 1;
 #endif
-  }
-  /* Post the completion; disp_flush() is blocked on this semaphore
-   * and performs the single lv_display_flush_ready() itself. */
+#endif
   BaseType_t hp_task_woken = pdFALSE;
-  if (g_lcd_done_sem) xSemaphoreGiveFromISR(g_lcd_done_sem, &hp_task_woken);
+  xSemaphoreGiveFromISR(g_lcd_done_sem, &hp_task_woken);
   return hp_task_woken == pdTRUE;
 }
 
@@ -518,19 +502,8 @@ static void esp_panel_init(uint32_t pclk_hz) {
   buscfg.max_transfer_sz = SCR_W * BUF_LINES * 2;
   ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO));
 
-  if (!g_lcd_done_sem) {
-#if PANEL_FLUSH_ASYNC
-    /* Counting: one token per completed color transfer, taken
-     * by disp_flush_wait (and re-posted by disp_flush_async
-     * itself for a band the driver refused, so the accounting
-     * stays balanced). The max count is headroom only — LVGL's
-     * draw_buf_flush waits before every flush, so at most one
-     * transfer is ever in flight. */
-    g_lcd_done_sem = xSemaphoreCreateCounting(16, 0);
-#else
-    g_lcd_done_sem = xSemaphoreCreateBinary();
-#endif
-  }
+  g_lcd_done_sem = xSemaphoreCreateBinary();
+  if (!g_lcd_done_sem) lcd_restart("completion semaphore allocation failed", ESP_ERR_NO_MEM);
 
   esp_lcd_panel_io_spi_config_t io_cfg = {};
   io_cfg.dc_gpio_num = (gpio_num_t)PIN_DC;
@@ -659,85 +632,61 @@ static void panel_set_brightness(uint8_t b) {
 }
 
 #if PANEL_FLUSH_ESP_LCD_DMA
-#if PANEL_FLUSH_ASYNC
-/* ================= async flush (Build 2 experiment) =================
- * The LVGL 9 double-buffer pattern, against this panel's queue:
- * disp_flush_async() swaps the bytes, sets the window, queues
- * the color transfer and RETURNS — no wait, and no
- * lv_display_flush_ready() call anywhere in this path. LVGL
- * renders the next band into the other draw buffer while the
- * DMA is on the wire; when it needs the busy buffer back,
- * draw_buf_flush calls wait_for_flushing, which runs
- * disp_flush_wait() below and then clears LVGL's flushing flag
- * itself (lv_refr.c). Because the wait happens BEFORE every
- * flush, at most one color transfer is ever in flight, the
- * esp_lcd queue stays in FIFO order, and a buffer is never
- * rendered into while its DMA is outstanding — the invariants
- * the serialized path enforces by waiting are enforced here by
- * LVGL's own buffer rotation. The completion ISR is unchanged:
- * it only times the transfer and posts the counting semaphore. */
-static void disp_flush_async(lv_display_t *display, const lv_area_t *area, uint8_t *data) {
-  uint32_t w = lv_area_get_width(area);
-  uint32_t h = lv_area_get_height(area);
-  lv_draw_sw_rgb565_swap(data, w * h);            /* panel wants swapped RGB565 */
-#if PERF_LOG
-  uint32_t sync_t0 = micros();
-#endif
+static bool lcd_queue_band(lv_display_t *display, const lv_area_t *area, uint8_t *data) {
+  uint32_t pixels = lv_area_get_width(area) * lv_area_get_height(area);
+  lv_draw_sw_rgb565_swap(data, pixels);
   uint8_t caset[4] = {(uint8_t)(area->x1 >> 8), (uint8_t)area->x1,
                       (uint8_t)(area->x2 >> 8), (uint8_t)area->x2};
   uint8_t raset[4] = {(uint8_t)(area->y1 >> 8), (uint8_t)area->y1,
                       (uint8_t)(area->y2 >> 8), (uint8_t)area->y2};
-  /* Same return-checking rule as the serialized path (B5): a
-   * band the driver refused never produces a completion. */
   esp_err_t err = esp_lcd_panel_io_tx_param(g_io, 0x2A, caset, 4);
   if (err == ESP_OK) err = esp_lcd_panel_io_tx_param(g_io, 0x2B, raset, 4);
-  if (err == ESP_OK) {
-    uint8_t nt = (g_pend_tail + 1) & 15;
-    if (nt != g_pend_head) {                      /* ring full: drop timing, never block */
-      g_pend[g_pend_tail].t0 = micros();
-      g_pend[g_pend_tail].is_last = lv_display_flush_is_last(display);
-      g_pend_tail = nt;
-    }
-    err = esp_lcd_panel_io_tx_color(g_io, 0x2C, data, w * h * 2);
-  }
   if (err != ESP_OK) {
-    static uint32_t last_err_log_ms = 0;
+    static uint32_t last_err_log_ms = millis() - 1000;
     uint32_t now_ms = millis();
     if (now_ms - last_err_log_ms >= 1000) {
       last_err_log_ms = now_ms;
-      Serial.printf("[panel-fw][lcd] async flush queue failed: %s — band dropped\n",
+      Serial.printf("[panel-fw][lcd] window setup failed: %s; band dropped\n",
                     esp_err_to_name(err));
     }
-    /* No completion will ever arrive for a refused band, but
-     * LVGL's wait accounting expects one token per flush:
-     * post it here so disp_flush_wait never blocks on a
-     * transfer that does not exist. */
-    if (g_lcd_done_sem) xSemaphoreGive(g_lcd_done_sem);
+    return false;  /* No color DMA was submitted. */
   }
 #if PERF_LOG
-  g_perf_xfer_total_us += micros() - sync_t0;     /* queueing cost only; the wire time is the ISR's counters */
+  g_lcd_band_t0 = micros();
+#if PANEL_FLUSH_ASYNC
+  g_lcd_band_is_last = lv_display_flush_is_last(display);
+#endif
+#endif
+  (void)display;
+  err = esp_lcd_panel_io_tx_color(g_io, 0x2C, data, pixels * 2);
+  if (err != ESP_OK) lcd_restart("color submission failed", err);
+  return true;
+}
+
+static void lcd_wait_for_dma(void) {
+  if (xSemaphoreTake(g_lcd_done_sem, pdMS_TO_TICKS(100)) != pdTRUE)
+    lcd_restart("DMA completion missing; draw buffer still owned by driver", ESP_ERR_TIMEOUT);
+}
+
+#if PANEL_FLUSH_ASYNC
+static bool lcd_dma_pending = false;
+
+static void disp_flush_async(lv_display_t *display, const lv_area_t *area, uint8_t *data) {
+#if PERF_LOG
+  uint32_t t0 = micros();
+#endif
+  lcd_dma_pending = lcd_queue_band(display, area, data);
+#if PERF_LOG
+  g_perf_xfer_total_us += micros() - t0;
 #endif
 }
 
-/* LVGL calls this (via lv_display_set_flush_wait_cb) when it
- * needs the buffer whose transfer is still in flight. Block
- * until the oldest outstanding color transfer completes — the
- * counting semaphore's tokens are exactly the completions, in
- * order. The 100 ms bound is the same watchdog philosophy as
- * the serialized path: a lost completion degrades to one
- * logged hitch instead of a frozen UI. LVGL clears its
- * flushing flag when this returns; nothing here may call
- * lv_display_flush_ready(). */
+/* LVGL returns the buffer to its renderer when this callback returns. */
 static void disp_flush_wait(lv_display_t *display) {
   (void)display;
-  if (!g_lcd_done_sem) return;
-  if (xSemaphoreTake(g_lcd_done_sem, pdMS_TO_TICKS(100)) != pdTRUE) {
-    static uint32_t last_to_log_ms = 0;
-    uint32_t now_ms = millis();
-    if (now_ms - last_to_log_ms >= 1000) {
-      last_to_log_ms = now_ms;
-      Serial.printf("[panel-fw][lcd] async flush wait timeout — proceeding anyway\n");
-    }
+  if (lcd_dma_pending) {
+    lcd_wait_for_dma();
+    lcd_dma_pending = false;
   }
 }
 
@@ -750,77 +699,29 @@ static void disp_flush_wait(lv_display_t *display) {
  * (bounded by the loop's 20 ms cap); the per-band xfer figures
  * stay ISR-measured and exact in both modes. */
 static void disp_async_perf_pump(void) {
-  while (g_async_frame_done) {
-    g_async_frame_done = g_async_frame_done - 1;   /* volatile: no -- */
-    g_perf_win_frames++;
+  static uint32_t reported = 0;
+  uint32_t done = g_async_frame_done;
+  if (done != reported) {
+    g_perf_win_frames += done - reported;
+    reported = done;
     perf_screen_done();
   }
 }
 #endif
 #else
 static void disp_flush(lv_display_t *display, const lv_area_t *area, uint8_t *data) {
-  uint32_t w = lv_area_get_width(area);
-  uint32_t h = lv_area_get_height(area);
-  lv_draw_sw_rgb565_swap(data, w * h);            /* panel wants swapped RGB565 */
 #if PERF_LOG
-  uint32_t sync_t0 = micros();
+  uint32_t t0 = micros();
 #endif
-  /* No transfer from a previous flush can be outstanding (the
-   * previous disp_flush waited for its own completion), but drain
-   * a possibly spurious semaphore token anyway: the wait below
-   * must be released by THIS flush's completion, nobody else's. */
-  if (g_lcd_done_sem) xSemaphoreTake(g_lcd_done_sem, 0);
-  uint8_t caset[4] = {(uint8_t)(area->x1 >> 8), (uint8_t)area->x1,
-                      (uint8_t)(area->x2 >> 8), (uint8_t)area->x2};
-  uint8_t raset[4] = {(uint8_t)(area->y1 >> 8), (uint8_t)area->y1,
-                      (uint8_t)(area->y2 >> 8), (uint8_t)area->y2};
-  /* Every queue call's return is checked (B5 closure,
-   * 2026-12-07): a band the driver refused will never produce a
-   * completion, so on error the band is treated as failed —
-   * logged (rate-limited: a dead bus must not flood the log at
-   * frame rate) and released to LVGL at once instead of waiting
-   * out the watchdog for a completion that cannot come. */
-  esp_err_t err = esp_lcd_panel_io_tx_param(g_io, 0x2A, caset, 4);
-  if (err == ESP_OK) err = esp_lcd_panel_io_tx_param(g_io, 0x2B, raset, 4);
-  if (err == ESP_OK) {
-    uint8_t nt = (g_pend_tail + 1) & 15;
-    if (nt != g_pend_head) {                      /* ring full: drop timing, never block */
-      g_pend[g_pend_tail].t0 = micros();
-      g_pend[g_pend_tail].is_last = lv_display_flush_is_last(display);
-      g_pend_tail = nt;
-    }
-    err = esp_lcd_panel_io_tx_color(g_io, 0x2C, data, w * h * 2);
-  }
-  if (err != ESP_OK) {
-    static uint32_t last_err_log_ms = 0;
-    uint32_t now_ms = millis();
-    if (now_ms - last_err_log_ms >= 1000) {
-      last_err_log_ms = now_ms;
-      Serial.printf("[panel-fw][lcd] flush queue failed: %s — band dropped\n",
-                    esp_err_to_name(err));
-    }
-  } else {
-    /* Wait until this flush's pixel DMA has actually completed
-     * (lcd_done_cb posts the semaphore from the completion ISR).
-     * A strip is 25 600 B — 2.6 ms on the wire at 80 MHz — so the
-     * 100 ms timeout is a watchdog, not a schedule: if a completion
-     * were ever lost, the UI degrades to one logged hitch instead
-     * of freezing mid-frame on LVGL's `while (disp->flushing);`. */
-    if (g_lcd_done_sem &&
-        xSemaphoreTake(g_lcd_done_sem, pdMS_TO_TICKS(100)) != pdTRUE) {
-      Serial.printf("[panel-fw][lcd] flush completion timeout — signalling ready anyway\n");
-    }
-  }
+  bool submitted = lcd_queue_band(display, area, data);
+  if (submitted) lcd_wait_for_dma();
 #if PERF_LOG
-  g_perf_xfer_total_us += micros() - sync_t0;     /* queue + completion wait; the ISR split stays in lcd_done_cb */
-  if (err == ESP_OK && lv_display_flush_is_last(display)) {
+  g_perf_xfer_total_us += micros() - t0;
+  if (submitted && lv_display_flush_is_last(display)) {
     g_perf_win_frames++;
     perf_screen_done();   /* task context (B5): the ISR no longer calls into flash */
   }
 #endif
-  /* Exactly one flush_ready per flush, in order, from task
-   * context, after the pixels are on the wire — LVGL may reuse
-   * this buffer from here on, and not a moment sooner. */
   lv_display_flush_ready(display);
 }
 #endif /* PANEL_FLUSH_ASYNC */
@@ -1043,7 +944,7 @@ static void sht_cycle(uint32_t now) {
 static Preferences prefs;
 
 /* Lock-screen PIN (F-14): stored under its own Preferences key,
- * outside the PersistPack layout, so the pack format is untouched.
+ * separate from the settings below.
  * Factory default 1234 until changed in Settings. Loaded by
  * load_state(); written by pin_code_save(). */
 char g_pin_code[5] = "1234";
@@ -1061,27 +962,33 @@ void pin_code_save(const char *code) {
     Serial.printf("[pin] WARNING: NVS open failed — new code kept in RAM only\n");
   }
 }
-struct PersistPack {
-  int32_t i[33];
-  float f[3];
+template <typename T>
+struct PersistField {
+  const char *key;
+  T PanelState::*member;
+  T saved{};
 };
-static void pack_persist(PersistPack &p) {
-  int k = 0;
-  p.i[k++] = S.ui_mode; p.i[k++] = S.fan_mode; p.i[k++] = S.circ_min;
-  p.i[k++] = S.heat_sp; p.i[k++] = S.cool_sp;
-  p.i[k++] = S.home_h; p.i[k++] = S.home_c; p.i[k++] = S.away_h; p.i[k++] = S.away_c;
-  p.i[k++] = S.sleep_h; p.i[k++] = S.sleep_c;
-  p.i[k++] = S.day_h; p.i[k++] = S.day_c; p.i[k++] = S.eve_h; p.i[k++] = S.eve_c;
-  p.i[k++] = S.night_h; p.i[k++] = S.night_c;
-  p.i[k++] = S.profiles_on;
-  p.i[k++] = S.vac_on; p.i[k++] = S.vac_days; p.i[k++] = S.vac_h; p.i[k++] = S.vac_c;
-  p.i[k++] = S.ref_source;
-  p.i[k++] = S.bright_auto; p.i[k++] = S.night_mode; p.i[k++] = S.snd_touch;
-  p.i[k++] = S.pin_enabled; p.i[k++] = S.vol_pct;
-  p.i[k++] = S.wd_noheat; p.i[k++] = S.wd_long; p.i[k++] = S.alert_low; p.i[k++] = S.alert_hum;
-  p.i[k++] = S.active_profile;
-  p.f[0] = S.bright_man; p.f[1] = S.filter_hours; p.f[2] = S.sht40_cal_offset;
-}
+static PersistField<int> int_settings[] = {
+  {"mode", &PanelState::ui_mode}, {"fan", &PanelState::fan_mode}, {"circ", &PanelState::circ_min},
+  {"hsp", &PanelState::heat_sp}, {"csp", &PanelState::cool_sp},
+  {"hh", &PanelState::home_h}, {"hc", &PanelState::home_c},
+  {"ah", &PanelState::away_h}, {"ac", &PanelState::away_c},
+  {"sh", &PanelState::sleep_h}, {"sc", &PanelState::sleep_c},
+  {"dh", &PanelState::day_h}, {"dc", &PanelState::day_c},
+  {"eh", &PanelState::eve_h}, {"ec", &PanelState::eve_c},
+  {"nh", &PanelState::night_h}, {"nc", &PanelState::night_c},
+  {"prof", &PanelState::profiles_on}, {"vac", &PanelState::vac_on},
+  {"vd", &PanelState::vac_days}, {"vh", &PanelState::vac_h}, {"vc", &PanelState::vac_c},
+  {"ref", &PanelState::ref_source}, {"bauto", &PanelState::bright_auto},
+  {"night", &PanelState::night_mode}, {"snd", &PanelState::snd_touch},
+  {"pin", &PanelState::pin_enabled}, {"vol", &PanelState::vol_pct},
+  {"wdnh", &PanelState::wd_noheat}, {"wdlg", &PanelState::wd_long},
+  {"alow", &PanelState::alert_low}, {"ahum", &PanelState::alert_hum},
+};
+static PersistField<float> float_settings[] = {
+  {"bman", &PanelState::bright_man}, {"filt", &PanelState::filter_hours},
+  {"cal", &PanelState::sht40_cal_offset},
+};
 /* Enum-like values are used as array indices in ui.cpp (mode_en[4],
  * pill_w[4], spd[4], fn3[4], prof_names[7], pn[3]) with no range
  * checks there. A corrupt or stale NVS entry would read out of
@@ -1095,39 +1002,20 @@ static void nvs_clamp(const char *field, int &v, int lo, int hi, int safe) {
   }
 }
 static void load_state(void) {
-  prefs.begin("panel", true);
-  S.ui_mode = prefs.getInt("mode", S.ui_mode);
-  S.fan_mode = prefs.getInt("fan", S.fan_mode);
-  S.circ_min = prefs.getInt("circ", S.circ_min);
-  S.heat_sp = prefs.getInt("hsp", S.heat_sp);
-  S.cool_sp = prefs.getInt("csp", S.cool_sp);
-  S.home_h = prefs.getInt("hh", S.home_h);   S.home_c = prefs.getInt("hc", S.home_c);
-  S.away_h = prefs.getInt("ah", S.away_h);   S.away_c = prefs.getInt("ac", S.away_c);
-  S.sleep_h = prefs.getInt("sh", S.sleep_h); S.sleep_c = prefs.getInt("sc", S.sleep_c);
-  S.day_h = prefs.getInt("dh", S.day_h);     S.day_c = prefs.getInt("dc", S.day_c);
-  S.eve_h = prefs.getInt("eh", S.eve_h);     S.eve_c = prefs.getInt("ec", S.eve_c);
-  S.night_h = prefs.getInt("nh", S.night_h); S.night_c = prefs.getInt("nc", S.night_c);
-  S.profiles_on = prefs.getInt("prof", S.profiles_on);
-  /* active_profile persists since the Touch-N-Go rule
-   * (owner, 2026-12-07): a manual override must survive a
-   * reboot together with the pair it edited — before this,
-   * the field was runtime-only and the activity label fell
-   * back to Home while the manual pair stayed in effect. */
-  S.active_profile = prefs.getInt("aprof", S.active_profile);
-  S.vac_on = prefs.getInt("vac", S.vac_on);
-  S.vac_days = prefs.getInt("vd", S.vac_days);
-  S.vac_h = prefs.getInt("vh", S.vac_h);
-  S.vac_c = prefs.getInt("vc", S.vac_c);
-  S.ref_source = prefs.getInt("ref", S.ref_source);
-  S.bright_man = prefs.getFloat("bman", S.bright_man);
-  S.bright_auto = prefs.getInt("bauto", S.bright_auto);
-  S.night_mode = prefs.getInt("night", S.night_mode);
-  S.snd_touch = prefs.getInt("snd", S.snd_touch);
-  S.pin_enabled = prefs.getInt("pin", S.pin_enabled);
+  const bool opened = prefs.begin("panel", true);
+  if (!opened) Serial.printf("[cp] NVS settings unavailable; using defaults\n");
+  for (auto &f : int_settings) {
+    if (opened) S.*f.member = prefs.getInt(f.key, S.*f.member);
+    f.saved = S.*f.member;
+  }
+  for (auto &f : float_settings) {
+    if (opened) S.*f.member = prefs.getFloat(f.key, S.*f.member);
+    f.saved = S.*f.member;
+  }
   /* PIN (F-14): own key, not part of PersistPack. A stored code
    * must be exactly 4 digits; anything else (missing/corrupt)
    * falls back to the factory default. */
-  if (prefs.getString("pincode", g_pin_code, sizeof(g_pin_code)) == 0)
+  if (opened && prefs.getString("pincode", g_pin_code, sizeof(g_pin_code)) == 0)
     strcpy(g_pin_code, "1234");
   {
     bool ok = strlen(g_pin_code) == 4;
@@ -1138,23 +1026,10 @@ static void load_state(void) {
       Serial.printf("[cp] stored PIN invalid -> default 1234\n");
     }
   }
-  S.vol_pct = prefs.getInt("vol", S.vol_pct);
-  S.filter_hours = prefs.getFloat("filt", S.filter_hours);
-  S.wd_noheat = prefs.getInt("wdnh", S.wd_noheat);
-  S.wd_long = prefs.getInt("wdlg", S.wd_long);
-  S.alert_low = prefs.getInt("alow", S.alert_low);
-  S.alert_hum = prefs.getInt("ahum", S.alert_hum);
-  S.sht40_cal_offset = prefs.getFloat("cal", S.sht40_cal_offset);
-  prefs.end();
-  /* Validate enum-like values used as array indices (see nvs_clamp).
-   * prof_edit is runtime-only (not persisted); active_profile
-   * persists (see load_state) — both index prof_names[7] / pn[3],
-   * so they are checked at the same point. circ_min is not an index but a fixed option
-   * set (the Fan circulation picker values). */
+  if (opened) prefs.end();
+  /* circ_min is a fixed option set, not an array index. */
   nvs_clamp("ui_mode", S.ui_mode, 0, 3, 0);              /* -> Off */
   nvs_clamp("fan_mode", S.fan_mode, 0, 3, 0);            /* -> Auto */
-  nvs_clamp("active_profile", S.active_profile, 0, 6, 0);/* -> Home */
-  nvs_clamp("prof_edit", S.prof_edit, 0, 2, 0);          /* -> Day */
   nvs_clamp("ref_source", S.ref_source, 0, 3, 3);        /* -> Average (factory default) */
   {
     static const int circ_opts[7] = {0, 5, 10, 15, 20, 25, 30};
@@ -1261,48 +1136,29 @@ static void validate_state(void) {
   }
 }
 static void save_state_if_changed(void) {
-  static PersistPack last;
-  static bool have_last = false;
-  PersistPack cur;
-  pack_persist(cur);
-  if (have_last && memcmp(&cur, &last, sizeof(cur)) == 0) return;
-  /* last/have_last are updated only after a fully written save
-   * (F-15): if the NVS open fails — or any single put* writes
-   * nothing — the state stays dirty and the next 1 s call retries
-   * instead of believing the save happened. Every put* return is
-   * checked; ok &= never short-circuits, so all writes run. */
-  if (!prefs.begin("panel", false)) {
-    Serial.printf("[cp] NVS save: prefs.begin failed — will retry\n");
-    return;
+  bool opened = false;
+  auto open = [&opened]() {
+    if (!opened) {
+      opened = prefs.begin("panel", false);
+      if (!opened) Serial.printf("[cp] NVS save: prefs.begin failed; will retry\n");
+    }
+    return opened;
+  };
+  for (auto &f : int_settings) {
+    const int value = S.*f.member;
+    if (value == f.saved) continue;
+    if (!open()) return;
+    if (prefs.putInt(f.key, value)) f.saved = value;
+    else Serial.printf("[cp] NVS save: %s failed; will retry\n", f.key);
   }
-  bool ok = true;
-  ok &= prefs.putInt("mode", S.ui_mode) > 0; ok &= prefs.putInt("fan", S.fan_mode) > 0; ok &= prefs.putInt("circ", S.circ_min) > 0;
-  ok &= prefs.putInt("hsp", S.heat_sp) > 0; ok &= prefs.putInt("csp", S.cool_sp) > 0;
-  ok &= prefs.putInt("hh", S.home_h) > 0; ok &= prefs.putInt("hc", S.home_c) > 0;
-  ok &= prefs.putInt("ah", S.away_h) > 0; ok &= prefs.putInt("ac", S.away_c) > 0;
-  ok &= prefs.putInt("sh", S.sleep_h) > 0; ok &= prefs.putInt("sc", S.sleep_c) > 0;
-  ok &= prefs.putInt("dh", S.day_h) > 0; ok &= prefs.putInt("dc", S.day_c) > 0;
-  ok &= prefs.putInt("eh", S.eve_h) > 0; ok &= prefs.putInt("ec", S.eve_c) > 0;
-  ok &= prefs.putInt("nh", S.night_h) > 0; ok &= prefs.putInt("nc", S.night_c) > 0;
-  ok &= prefs.putInt("prof", S.profiles_on) > 0;
-  ok &= prefs.putInt("aprof", S.active_profile) > 0;
-  ok &= prefs.putInt("vac", S.vac_on) > 0; ok &= prefs.putInt("vd", S.vac_days) > 0;
-  ok &= prefs.putInt("vh", S.vac_h) > 0; ok &= prefs.putInt("vc", S.vac_c) > 0;
-  ok &= prefs.putInt("ref", S.ref_source) > 0;
-  ok &= prefs.putFloat("bman", S.bright_man) > 0; ok &= prefs.putInt("bauto", S.bright_auto) > 0;
-  ok &= prefs.putInt("night", S.night_mode) > 0; ok &= prefs.putInt("snd", S.snd_touch) > 0;
-  ok &= prefs.putInt("pin", S.pin_enabled) > 0; ok &= prefs.putInt("vol", S.vol_pct) > 0;
-  ok &= prefs.putFloat("filt", S.filter_hours) > 0;
-  ok &= prefs.putInt("wdnh", S.wd_noheat) > 0; ok &= prefs.putInt("wdlg", S.wd_long) > 0;
-  ok &= prefs.putInt("alow", S.alert_low) > 0; ok &= prefs.putInt("ahum", S.alert_hum) > 0;
-  ok &= prefs.putFloat("cal", S.sht40_cal_offset) > 0;
-  prefs.end();
-  if (!ok) {
-    Serial.printf("[cp] NVS save: a put* write failed — will retry\n");
-    return;
+  for (auto &f : float_settings) {
+    const float value = S.*f.member;
+    if (value == f.saved) continue;
+    if (!open()) return;
+    if (prefs.putFloat(f.key, value)) f.saved = value;
+    else Serial.printf("[cp] NVS save: %s failed; will retry\n", f.key);
   }
-  last = cur;
-  have_last = true;
+  if (opened) prefs.end();
 }
 
 /* ================= backlight engine (YAML 2 s interval) ================= */
@@ -1338,7 +1194,7 @@ static void backlight_tick(void) {
 
 /* ================= bench counters (YAML 60 s interval) =================
  * The time-profile boundary switching from the same YAML interval
- * needs a valid clock and stays inert in this build (kTimeValid).
+ * needs a valid clock and stays inert in this build.
  *
  * Counter semantics (F-03):
  *  - Demand is split by side. Heat mode demands heat only, Cool mode
@@ -1635,7 +1491,24 @@ void loop(void) {
    * every pass; each pass does at most one short step. */
   net_loop();
 
-  if (now - t_refresh >= 1000) {
+  static int last_wifi_state = WIFI_UI_IDLE;
+  static bool last_link = false;
+  static bool last_scan_failed = false;
+  static uint32_t last_scan_gen = 0;
+  const bool periodic_refresh = now - t_refresh >= 1000;
+  if (last_wifi_state != g_wifi_state || last_link != g_wifi_connected ||
+      last_scan_failed != g_scan_failed || last_scan_gen != g_scan_gen) {
+    last_wifi_state = g_wifi_state;
+    last_link = g_wifi_connected;
+    last_scan_failed = g_scan_failed;
+    last_scan_gen = g_scan_gen;
+    lv_obj_t *screen = lv_screen_active();
+    if (!periodic_refresh && (screen == g_scr[SCR_WIFI] || screen == g_scr[SCR_WIFINETS] ||
+                              screen == g_scr[SCR_ABOUT] || screen == g_scr[SCR_MENU]))
+      refresh_ui(false);
+  }
+
+  if (periodic_refresh) {
     t_refresh = now;
     refresh_ui(false);
     /* A6 (review 2026-12-08): a settings change used to reach
@@ -1663,9 +1536,22 @@ void loop(void) {
     int act_idx = -1;
     lv_obj_t *act_scr = lv_screen_active();
     for (int i = 0; i < SCR_COUNT; i++) if (g_scr[i] == act_scr) { act_idx = i; break; }
-    Serial.printf("[panel-fw][hb] heap %u, psram free %u, up %u s, screen %d, sht40 %s\n",
-                  (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram(),
-                  (unsigned)g_uptime_s, act_idx, sht_stat_str(g_sht_stat));
+    /* Stack low-water mark and largest internal block: a creeping
+     * stack or a shrinking block in the bench log flags a leak or
+     * fragmentation long before an allocation fails. */
+    constexpr uint32_t internal = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    constexpr uint32_t dma = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA;
+    constexpr uint32_t psram = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    Serial.printf("[panel-fw][hb] int %u/%u, dma %u/%u, psram %u/%u free/largest, "
+                  "up %u s, screen %d, sht40 %s, loop stack min free %u\n",
+                  (unsigned)heap_caps_get_free_size(internal),
+                  (unsigned)heap_caps_get_largest_free_block(internal),
+                  (unsigned)heap_caps_get_free_size(dma),
+                  (unsigned)heap_caps_get_largest_free_block(dma),
+                  (unsigned)heap_caps_get_free_size(psram),
+                  (unsigned)heap_caps_get_largest_free_block(psram),
+                  (unsigned)g_uptime_s, act_idx, sht_stat_str(g_sht_stat),
+                  (unsigned)uxTaskGetStackHighWaterMark(nullptr));
   }
 
   /* idle 60 s -> standby (YAML lvgl on_idle) */

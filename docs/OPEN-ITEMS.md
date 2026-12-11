@@ -143,10 +143,28 @@ what.
   PSRAM-first core allocator in `panel-fw/src/main.cpp`
   (`heap_caps_*` with `MALLOC_CAP_SPIRAM`, internal RAM only as
   allocation fallback); the display draw buffers remain explicitly
-  allocated internal DMA RAM. Bench verification pending: the boot
-  heap trace must no longer flatline, internal free heap after UI
-  build should be on the order of 200 KB, entering Networks must
-  not reset, and connect + weather must complete.
+  allocated internal DMA RAM. Bench (build 24): internal free
+  heap 233,496 bytes — the heap fix worked, but the scan panic
+  recurred with the identical PC and fault address
+  (`0x3fcea101`), proving heap exhaustion was a real but separate
+  problem. **Root cause, proven 2026-12-10** (full account in
+  `FIRMWARE-REVIEW-2026-12-10.md`): our scan-results array was
+  named `g_scan`, and the ESP32-S3 ROM linker script pins
+  `g_scan = 0x3fcef854` — the Wi-Fi driver's scan state. The
+  script assignment silently won over our definition (no linker
+  error or warning), so the array physically overlapped driver
+  state: every finished scan wrote SSIDs over it, and whatever
+  touched the corruption first panicked (heap lock, `String`,
+  printf, stack check). Fixed by renaming to `g_wifi_scan_list`;
+  `panel-fw/tools/check_rom_symbols.py` now fails the build if
+  any project global collides with a ROM-script symbol. Verified
+  on the bench board: 31 scans, 0 panics, heap intact; connect,
+  password save, weather and reboot auto-connect all clean.
+  Remaining watch: `[hb]` heap over several 30-minute weather
+  cycles (leak check), and the review's open P0/P1 items
+  (bus-write contract N1/N2, panel W/D items) — see the review
+  doc; `tests/known_bugs/` holds XFAIL tests for the unfixed
+  findings.
 - **Weather by ZIP (Open-Meteo)** — implemented with the same
   build: ZIP in NVS, geocoding + forecast, no API key, refresh
   every 30 min while connected; the Weather screen and the main

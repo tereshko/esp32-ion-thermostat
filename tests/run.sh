@@ -19,6 +19,15 @@ mkdir -p build
   test_steering.cpp \
   test_cache.cpp \
   test_circulation.cpp \
+  test_panel_wifi.cpp \
   -o build/run_tests
 
 ./build/run_tests
+
+# Optional: use the same cJSON release as the ESP32 SDK.
+if [ -n "${CJSON_SOURCE_DIR:-}" ]; then
+  "${CC:-cc}" -O1 -c "$CJSON_SOURCE_DIR/cJSON.c" -o build/cJSON.o
+  "$CXX" -std=c++17 -O1 -Wall -Wextra -I"$CJSON_SOURCE_DIR" \
+    test_main.cpp test_panel_weather.cpp build/cJSON.o -o build/run_panel_weather
+  ./build/run_panel_weather
+fi

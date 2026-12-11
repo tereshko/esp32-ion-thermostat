@@ -5,10 +5,14 @@
  * and the Open-Meteo weather fetch (ZIP -> geocode -> forecast,
  * every 30 min while connected).
  *
- * NVS: Preferences namespace "netcfg", keys "ssid", "pass",
- * "zip". The password is written ONLY after a connect with it
- * has succeeded — a failed attempt never overwrites the stored
- * working pair — and it is never printed to Serial.
+ * NVS: Preferences namespace "netcfg": blob "cred" (SSID and
+ * password written together in ONE putBytes, so a power cut can
+ * never leave a new SSID next to an old password) and "zip".
+ * Older firmware kept separate "ssid"/"pass" keys; they are
+ * read once and migrated to "cred" on the next successful
+ * connect. The pair is written ONLY after a connect with it has
+ * succeeded — a failed attempt never overwrites the stored
+ * working pair — and the password is never printed to Serial.
  *
  * RADIO DISCIPLINE (owner rule, 2026-12-09): while the Wi-Fi
  * status is not Connected the firmware performs NO network
@@ -30,19 +34,28 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <Preferences.h>
+#include <esp_event.h>
+#include <esp_err.h>
+#include <esp_wifi.h>
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
+#include "wifi_ssid.h"
+#include "weather_parse.h"
+#include "net_timer.h"
+#include <atomic>
 
-volatile int g_wifi_state = WIFI_UI_IDLE;
+int g_wifi_state = WIFI_UI_IDLE;
+bool g_wifi_connected = false;
 char g_wifi_ssid[33] = "";
 char g_wifi_ip[16] = "";
 int  g_wifi_rssi = 0;
 char g_wifi_err[48] = "";
 
-ScanNet g_scan[WIFI_SCAN_MAX];
-volatile int g_scan_count = 0;
-volatile int g_scan_gen = 0;
+ScanNet g_wifi_scan_list[WIFI_SCAN_MAX];
+int g_scan_count = 0;
+bool g_scan_failed = false;
+uint32_t g_scan_gen = 0;
 
 WeatherData g_wx = {false, 0.0f, 0, 0, 0, ""};
 char g_wx_zip[6] = "";
@@ -55,92 +68,167 @@ static char stored_pass[65] = "";
 static char att_ssid[33] = "";
 static char att_pass[65] = "";
 static bool have_stored = false;
+static bool stored_needs_save = false;  /* legacy keys or last write failed */
 
 static Preferences netprefs;
 
+struct CredBlob {
+  uint8_t ver;
+  char ssid[33];
+  char pass[65];
+};
+static const uint8_t CRED_VER = 1;
+
 static void store_credentials(const char *ssid, const char *pass) {
+  CredBlob b;
+  memset(&b, 0, sizeof(b));
+  b.ver = CRED_VER;
+  snprintf(b.ssid, sizeof(b.ssid), "%s", ssid);
+  snprintf(b.pass, sizeof(b.pass), "%s", pass);
+  bool ok = false;
   if (netprefs.begin("netcfg", false)) {
-    netprefs.putString("ssid", ssid);
-    netprefs.putString("pass", pass);
+    ok = netprefs.putBytes("cred", &b, sizeof(b)) == sizeof(b);
+    if (ok) {
+      if (netprefs.isKey("ssid")) netprefs.remove("ssid");
+      if (netprefs.isKey("pass")) netprefs.remove("pass");
+    }
     netprefs.end();
   }
-  snprintf(stored_ssid, sizeof(stored_ssid), "%s", ssid);
-  snprintf(stored_pass, sizeof(stored_pass), "%s", pass);
+  /* The RAM copy follows the live connection either way, so the
+   * silent fallback works for this session even if NVS failed. */
+  snprintf(stored_ssid, sizeof(stored_ssid), "%s", b.ssid);
+  snprintf(stored_pass, sizeof(stored_pass), "%s", b.pass);
   have_stored = true;
-  Serial.printf("[net] credentials stored for \"%s\"\n", ssid);
+  stored_needs_save = !ok;
+  if (ok) Serial.printf("[net] credentials stored for \"%s\"\n", b.ssid);
+  else Serial.printf("[net] ERROR: credentials for \"%s\" NOT saved (NVS write failed)\n", b.ssid);
+}
+
+static void load_credentials(void) {
+  stored_ssid[0] = stored_pass[0] = 0;
+  stored_needs_save = false;
+  CredBlob b;
+  if (netprefs.isKey("cred") && netprefs.getBytesLength("cred") == sizeof(b) &&
+      netprefs.getBytes("cred", &b, sizeof(b)) == sizeof(b) && b.ver == CRED_VER) {
+    b.ssid[sizeof(b.ssid) - 1] = 0;
+    b.pass[sizeof(b.pass) - 1] = 0;
+    snprintf(stored_ssid, sizeof(stored_ssid), "%s", b.ssid);
+    snprintf(stored_pass, sizeof(stored_pass), "%s", b.pass);
+  } else if (netprefs.isKey("ssid")) {
+    String ls = netprefs.getString("ssid", "");
+    String lp = netprefs.isKey("pass") ? netprefs.getString("pass", "") : String();
+    snprintf(stored_ssid, sizeof(stored_ssid), "%s", ls.c_str());
+    snprintf(stored_pass, sizeof(stored_pass), "%s", lp.c_str());
+    stored_needs_save = stored_ssid[0] != 0;
+  }
+  have_stored = stored_ssid[0] != 0;
 }
 
 /* ---------------- connect bookkeeping ---------------- */
-static uint32_t conn_t0 = 0;          /* attempt start (millis) */
-static bool     conn_active = false;  /* an attempt is in flight */
-static bool     fb_pending = false;   /* silent fallback to the
-                                       * stored pair is scheduled */
-static uint32_t fb_at = 0;
-static bool     fb_active = false;    /* fallback attempt running */
-static uint32_t fb_t0 = 0;
-static uint32_t lost_since = 0;       /* CONNECTED but link down
-                                       * since this millis, 0 = up */
+enum class Attempt { None, Connect, Restore };
+static Attempt attempt = Attempt::None;
+static panel_net::Timer attempt_timer, restore_delay, disconnect_wait, link_loss;
+static panel_net::Timer reconnect_delay;
+static bool link_known = false;
+static bool radio_ready = false;
+static bool scan_requested = false;
+static uint32_t last_rssi_at = 0;
+static std::atomic<bool> ip_changed{false};
 
 /* Last STA-disconnected reason from the WiFi event handler:
  * distinguishes a wrong password (auth failure) from a network
  * that simply is not there. */
-static volatile int last_disc_reason = 0;
+static std::atomic<int> last_disc_reason{0};
+static constexpr uint32_t SCAN_EVENT_PENDING = UINT32_MAX;
+static std::atomic<uint32_t> scan_event_status{SCAN_EVENT_PENDING};
+static esp_event_handler_instance_t scan_event_instance = nullptr;
+static bool scan_event_registered = false;
+static wifi_ap_record_t scan_records[WIFI_SCAN_MAX];
+
+static void on_idf_scan_done(void *, esp_event_base_t, int32_t, void *event_data) {
+  const auto *event = static_cast<const wifi_event_sta_scan_done_t *>(event_data);
+  scan_event_status.store(event ? event->status : 1);
+}
+
 static void on_wifi_event(WiFiEvent_t ev, WiFiEventInfo_t info) {
   if (ev == ARDUINO_EVENT_WIFI_STA_DISCONNECTED)
-    last_disc_reason = info.wifi_sta_disconnected.reason;
+    last_disc_reason.store(info.wifi_sta_disconnected.reason);
+  else if (ev == ARDUINO_EVENT_WIFI_STA_GOT_IP)
+    ip_changed.store(true);
 }
 
-static void begin_attempt(const char *ssid, const char *pass) {
-  snprintf(att_ssid, sizeof(att_ssid), "%s", ssid);
-  snprintf(att_pass, sizeof(att_pass), "%s", pass);
-  last_disc_reason = 0;
-  if (pass && pass[0]) WiFi.begin(ssid, pass);
-  else WiFi.begin(ssid);
-  conn_t0 = millis();
-  conn_active = true;
+static void read_link_facts(uint32_t now, bool initial) {
+  if (initial || ip_changed.load()) {
+    ip_changed.store(false);
+    const IPAddress ip = WiFi.localIP();
+    snprintf(g_wifi_ip, sizeof(g_wifi_ip), "%u.%u.%u.%u",
+             (unsigned)ip[0], (unsigned)ip[1], (unsigned)ip[2], (unsigned)ip[3]);
+  }
+  if (initial || now - last_rssi_at >= 1000) {
+    g_wifi_rssi = WiFi.RSSI();
+    last_rssi_at = now;
+  }
 }
 
-static void connect_succeeded(void) {
-  conn_active = false;
-  fb_pending = false;
-  fb_active = false;
-  lost_since = 0;
+static void link_up(const char *ssid) {
+  attempt = Attempt::None;
+  restore_delay.clear();
+  reconnect_delay.clear();
+  link_loss.clear();
+  link_known = g_wifi_connected = true;
   g_wifi_err[0] = 0;
-  snprintf(g_wifi_ssid, sizeof(g_wifi_ssid), "%s", att_ssid);
-  g_wifi_state = WIFI_UI_CONNECTED;
-  /* Store on success only (see the file header). The boot /
-   * fallback attempts carry the stored pair itself, so this
-   * writes only when the pair actually changed. */
-  if (!have_stored || strcmp(att_ssid, stored_ssid) != 0 ||
-      strcmp(att_pass, stored_pass) != 0)
-    store_credentials(att_ssid, att_pass);
-  Serial.printf("[net] connected to \"%s\"\n", att_ssid);
+  snprintf(g_wifi_ssid, sizeof(g_wifi_ssid), "%s", ssid);
+  read_link_facts(millis(), true);
+  g_wifi_state = scan_requested ? WIFI_UI_SCANNING : WIFI_UI_CONNECTED;
   wx_on_connect();
 }
 
+static void connect_succeeded(void) {
+  /* Store on success only (see the file header). The boot /
+   * reconnect attempts carry the stored pair itself, so this
+   * writes only when the pair changed (or still sits in the
+   * legacy split keys). */
+  if (!have_stored || stored_needs_save || strcmp(att_ssid, stored_ssid) != 0 ||
+      strcmp(att_pass, stored_pass) != 0)
+    store_credentials(att_ssid, att_pass);
+  Serial.printf("[net] connected to \"%s\"\n", att_ssid);
+  link_up(att_ssid);
+}
+
+/* Retry saving only the pair that actually worked, not att_pass
+ * (which may still belong to a failed attempt). */
+static void restore_succeeded(void) {
+  if (stored_needs_save) store_credentials(stored_ssid, stored_pass);
+  Serial.printf("[net] restored stored \"%s\"\n", stored_ssid);
+  link_up(stored_ssid);
+}
+
 static void connect_failed(const char *why) {
-  conn_active = false;
+  attempt = Attempt::None;
   snprintf(g_wifi_err, sizeof(g_wifi_err), "%s", why);
   g_wifi_state = WIFI_UI_FAILED;
   Serial.printf("[net] connect to \"%s\" failed: %s\n", att_ssid, why);
   /* If the user just mistyped a password for some OTHER
    * network, the panel lost the working connection too
-   * (WiFi.begin drops it). Silently restore the stored pair
+   * while switching. Silently restore the stored pair
    * once, after a short pause; the FAILED state (and its
    * error text) stays on screen meanwhile, and clears only
    * if the restore actually lands. */
-  if (have_stored && strcmp(att_ssid, stored_ssid) != 0) {
-    fb_pending = true;
-    fb_at = millis() + 3000;
+  if (have_stored && (strcmp(att_ssid, stored_ssid) != 0 ||
+                      strcmp(att_pass, stored_pass) != 0)) {
+    restore_delay.start(millis());
+  } else if (have_stored) {
+    reconnect_delay.start(millis());
   }
 }
 
 static const char *failure_text(void) {
   int st = WiFi.status();
-  if (last_disc_reason == 201 || st == WL_NO_SSID_AVAIL)
+  int reason = last_disc_reason.load();
+  if (reason == WIFI_REASON_NO_AP_FOUND || st == WL_NO_SSID_AVAIL)
     return "Network not found";
-  if (last_disc_reason == 202 || last_disc_reason == 15 ||
-      last_disc_reason == 2 || st == WL_CONNECT_FAILED)
+  if (reason == WIFI_REASON_AUTH_FAIL || reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT ||
+      reason == WIFI_REASON_AUTH_EXPIRE)
     return "Wrong password";
   return "Connection timed out";
 }
@@ -168,9 +256,9 @@ static const char *failure_text(void) {
  * own on core 0; net_loop only raises the request and
  * collects the published result, so no radio state change
  * can stall or reset the UI. If the task cannot be created
- * (heap), the fallback runs the cycle inline with the HTTP
- * timeout cut to 4 s: bounded under the watchdog — at worst
- * a shorter freeze, never a reset.
+ * (heap) there is NO inline fallback any more (a blocking TLS
+ * fetch on the UI task is exactly the freeze above): the
+ * cycle is retried a minute later.
  *
  * PR #20's task still crashed the panel on the bench (black
  * screen -> reboot -> main screen): the fetch ran a TLS
@@ -187,26 +275,30 @@ static const char *failure_text(void) {
 static bool     wx_due = false;
 static uint32_t wx_last_attempt = 0;
 
-/* One fetch cycle (geocode if the ZIP is new to the cache,
- * then the forecast), shared by the task and the fallback.
- * The geocode cache travels with the caller, so the two
- * paths never share state. Fills *out (place included) and
- * returns true only when the forecast parsed. */
-struct WxCache { char zip[6]; double lat, lon; char place[48]; };
-static bool wx_fetch_cycle(const char *zip, WxCache *cache,
-                           WeatherData *out, int timeout_ms);
+static panel_net::Timer wx_backoff;
 
-/* Fetch-task handoff: single producer / single consumer,
- * plain flags in the style of this file's other globals. */
-static volatile bool wx_req = false;      /* loop -> task: run a cycle */
-static char          wx_req_zip[6] = "";  /* ZIP snapshot for the cycle */
-static volatile bool wx_done = false;     /* task -> loop: cycle over */
-static volatile bool wx_done_ok = false;  /* the cycle produced data */
+/* One fetch cycle (geocode if the ZIP is new to the cache, then
+ * the forecast). Fills *out (place included) and returns true only
+ * when the forecast parsed and passed the plausibility checks.
+ * *yielded reports a checkpoint hand-over of the radio. */
+struct WxCache { char zip[6]; panel_wx::Place place; };
+static bool wx_fetch_cycle(const char *zip, WxCache *cache,
+                           WeatherData *out, int timeout_ms, bool *yielded);
+
+/* Fetch-task mailbox. Every field is read and written under
+ * wx_mux (the task runs on core 0, the loop on core 1: plain
+ * volatile flags gave no ordering for the multi-byte payload).
+ * The loop wakes the task with a task notification instead of
+ * the old 50 ms polling. */
+static portMUX_TYPE  wx_mux = portMUX_INITIALIZER_UNLOCKED;
+static char          wx_req_zip[6] = "";  /* loop -> task: ZIP of the cycle */
+static bool          wx_done = false;     /* task -> loop: cycle over */
+static bool          wx_done_ok = false;  /* the cycle produced data */
+static bool          wx_done_yielded = false;
+static char          wx_done_zip[6] = ""; /* ZIP the result belongs to */
 static WeatherData   wx_done_data;        /* valid when wx_done_ok */
-static bool          wx_inflight = false; /* a cycle is out (loop side) */
+static bool          wx_inflight = false; /* a cycle is out (loop side only) */
 static TaskHandle_t  wx_task = nullptr;
-static bool          wx_task_failed = false;
-static WxCache       wx_fb_cache = {"", 0.0, 0.0, ""};  /* fallback cache */
 
 /* Radio discipline: loop -> task "a scan/connect wants the
  * radio — yield at your next checkpoint". Set only together
@@ -214,45 +306,58 @@ static WxCache       wx_fb_cache = {"", 0.0, 0.0, ""};  /* fallback cache */
  * cleared when the next cycle is issued. The task checks it
  * before starting a cycle and between the cycle's two GETs;
  * a TLS session is never torn down from the side. */
-static volatile bool wx_yield = false;
+static std::atomic<bool> wx_yield{false};
 
 static void wx_task_fn(void *arg) {
   (void)arg;
-  static WxCache cache = {"", 0.0, 0.0, ""};
+  static WxCache cache{};
   for (;;) {
-    if (!wx_req) { vTaskDelay(pdMS_TO_TICKS(50)); continue; }
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     char zip[6];
-    snprintf(zip, sizeof(zip), "%s", wx_req_zip);
-    wx_req = false;
+    portENTER_CRITICAL(&wx_mux);
+    memcpy(zip, wx_req_zip, sizeof(zip));
+    portEXIT_CRITICAL(&wx_mux);
+    zip[sizeof(zip) - 1] = 0;
+    WeatherData out;
+    memset(&out, 0, sizeof(out));
+    bool ok = false, yielded = false;
     if (wx_yield) {
       /* Checkpoint 1 (before the cycle): a priority radio
        * job is queued behind this fetch — skip the cycle
        * entirely and hand the radio over at once. */
       Serial.printf("[net] weather cycle skipped: radio wanted\n");
-      wx_done_ok = false;
-      wx_done = true;
-      continue;
+      yielded = true;
+    } else {
+      ok = wx_fetch_cycle(zip, &cache, &out, 10000, &yielded);
     }
-    WeatherData out;
-    memset(&out, 0, sizeof(out));
-    bool ok = wx_fetch_cycle(zip, &cache, &out, 10000);
+    portENTER_CRITICAL(&wx_mux);
     if (ok) wx_done_data = out;
+    memcpy(wx_done_zip, zip, sizeof(wx_done_zip));
     wx_done_ok = ok;
-    wx_done = true;   /* the flag goes last: the data is final */
+    wx_done_yielded = yielded;
+    wx_done = true;
+    portEXIT_CRITICAL(&wx_mux);
   }
 }
 
 static void wx_on_connect(void) { wx_due = true; }
 
 void net_set_zip(const char *zip) {
+  if (zip && zip[0] && (strlen(zip) != 5 || strspn(zip, "0123456789") != 5)) {
+    Serial.printf("[net] ZIP ignored: expected five digits\n");
+    return;
+  }
   char z[6];
   snprintf(z, sizeof(z), "%s", zip ? zip : "");
   if (strcmp(z, g_wx_zip) == 0) return;
   snprintf(g_wx_zip, sizeof(g_wx_zip), "%s", z);
+  g_wx = {};   /* A visible forecast must belong to this ZIP. */
+  bool saved = false;
   if (netprefs.begin("netcfg", false)) {
-    netprefs.putString("zip", g_wx_zip);
+    saved = netprefs.putString("zip", g_wx_zip) == strlen(g_wx_zip) || !g_wx_zip[0];
     netprefs.end();
   }
+  if (!saved) Serial.printf("[net] ERROR: ZIP not saved (NVS write failed)\n");
   Serial.printf("[net] ZIP set to %s\n", g_wx_zip);
   wx_due = true;   /* refetch; the geocode cache keys on the ZIP */
 }
@@ -262,134 +367,128 @@ void net_set_zip(const char *zip) {
  * its response is public data displayed as numbers. Never use
  * setInsecure() for anything that carries the Wi-Fi password
  * or any other secret; the password never leaves the panel. */
-static bool http_get(const char *url, String &body, int timeout_ms) {
+/* Body sink with a hard cap: writeToStream() stops (error
+ * HTTPC_ERROR_STREAM_WRITE) once the cap is hit, so a hostile or
+ * broken response can never grow the heap the way getString()
+ * did (review P2). The buffer stays NUL-terminated. */
+class BoundedSink : public Stream {
+ public:
+  BoundedSink(char *buf, size_t cap) : buf_(buf), cap_(cap) { buf_[0] = 0; }
+  size_t write(uint8_t c) override { return write(&c, 1); }
+  size_t write(const uint8_t *b, size_t n) override {
+    if (len_ + n + 1 > cap_) { overflow_ = true; return 0; }
+    memcpy(buf_ + len_, b, n);
+    len_ += n;
+    buf_[len_] = 0;
+    return n;
+  }
+  int available() override { return 0; }
+  int read() override { return -1; }
+  int peek() override { return -1; }
+  void flush() override {}
+  bool overflow() const { return overflow_; }
+  size_t length() const { return len_; }
+
+ private:
+  char *buf_;
+  size_t cap_;
+  size_t len_ = 0;
+  bool overflow_ = false;
+};
+
+/* Both Open-Meteo bodies are ~0.5-1.5 KB; 8 KB is generous.
+ * Used only by the fetch task (one cycle at a time), so a
+ * static buffer: no per-fetch heap churn. */
+static char wx_body[8192];
+
+static size_t http_get(const char *url, char *body, size_t cap, int timeout_ms) {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.printf("[net] weather GET skipped: link down\n");
+    return 0;
+  }
   WiFiClientSecure client;
   client.setInsecure();   /* weather only — see the note above */
-  client.setTimeout(timeout_ms / 1000 + 1);
+  client.setHandshakeTimeout((timeout_ms + 999) / 1000);
   HTTPClient http;
+  http.setConnectTimeout(timeout_ms);
   http.setTimeout(timeout_ms);
-  if (!http.begin(client, url)) return false;
+  if (!http.begin(client, url)) {
+    Serial.printf("[net] weather GET setup failed\n");
+    return 0;
+  }
   int code = http.GET();
   if (code != HTTP_CODE_OK) {
     Serial.printf("[net] GET failed: HTTP %d\n", code);
     http.end();
-    return false;
+    return 0;
   }
-  body = http.getString();
+  int size = http.getSize();   /* -1 when chunked / unknown */
+  if (size >= 0 && (size_t)size + 1 > cap) {
+    Serial.printf("[net] GET refused: body %d bytes > %u\n", size, (unsigned)(cap - 1));
+    http.end();
+    return 0;
+  }
+  BoundedSink sink(body, cap);
+  int n = http.writeToStream(&sink);
   http.end();
-  return true;
-}
-
-/* Small hand-rolled extractors: the two responses are tiny and
- * their shape is fixed by the query, so a full JSON parser
- * would be dead weight. Each finds "key" and parses the value
- * right after it, optionally starting the search at a section
- * marker (the forecast body repeats field names across
- * sections: current first, then daily). */
-static bool json_num(const char *json, const char *from, const char *key, double *out) {
-  const char *base = from ? strstr(json, from) : json;
-  if (!base) return false;
-  char pat[40];
-  snprintf(pat, sizeof(pat), "\"%s\":", key);
-  const char *p = strstr(base, pat);
-  if (!p) return false;
-  *out = strtod(p + strlen(pat), nullptr);
-  return true;
-}
-static bool json_arr_num(const char *json, const char *key, double *out) {
-  char pat[40];
-  snprintf(pat, sizeof(pat), "\"%s\":[", key);
-  const char *p = strstr(json, pat);
-  if (!p) return false;
-  *out = strtod(p + strlen(pat), nullptr);
-  return true;
-}
-static bool json_str(const char *json, const char *key, char *out, size_t outsz) {
-  char pat[40];
-  snprintf(pat, sizeof(pat), "\"%s\":\"", key);
-  const char *p = strstr(json, pat);
-  if (!p) return false;
-  p += strlen(pat);
-  size_t n = 0;
-  while (*p && *p != '"' && n + 1 < outsz) out[n++] = *p++;
-  out[n] = 0;
-  return n > 0;
+  if (n <= 0 || sink.overflow() || (size >= 0 && n != size)) {
+    Serial.printf("[net] GET body failed: %d%s\n", n, sink.overflow() ? " (over cap)" : "");
+    return 0;
+  }
+  return sink.length();
 }
 
 static bool wx_fetch_cycle(const char *zip, WxCache *cache,
-                           WeatherData *out, int timeout_ms) {
+                           WeatherData *out, int timeout_ms, bool *yielded) {
   char url[288];
   if (strcmp(cache->zip, zip) != 0) {
     /* geocoding: postal-code search, first result wins */
     snprintf(url, sizeof(url),
              "https://geocoding-api.open-meteo.com/v1/search?name=%s&count=1&language=en&format=json",
              zip);
-    String body;
-    if (!http_get(url, body, timeout_ms)) return false;
-    double lat, lon;
-    char name[24], admin1[20];
-    if (!json_num(body.c_str(), "\"results\"", "latitude", &lat) ||
-        !json_num(body.c_str(), "\"results\"", "longitude", &lon) ||
-        !json_str(body.c_str(), "name", name, sizeof(name))) {
-      Serial.printf("[net] geocode: no result for ZIP %s\n", zip);
+    size_t length = http_get(url, wx_body, sizeof(wx_body), timeout_ms);
+    if (!length) return false;
+    if (!panel_wx::geocode(wx_body, length, cache->place)) {
+      Serial.printf("[net] geocode: no valid result for ZIP %s\n", zip);
       return false;
     }
-    if (!json_str(body.c_str(), "admin1", admin1, sizeof(admin1)))
-      admin1[0] = 0;
-    cache->lat = lat;
-    cache->lon = lon;
     snprintf(cache->zip, sizeof(cache->zip), "%s", zip);
-    if (admin1[0]) snprintf(cache->place, sizeof(cache->place), "%s, %s", name, admin1);
-    else snprintf(cache->place, sizeof(cache->place), "%s", name);
   }
   /* Checkpoint 2 (between the two GETs): a queued scan or
    * connect takes the radio now. The geocode result stays in
    * the cache, so the next cycle goes straight to the
-   * forecast. (On the inline-fallback path this flag cannot
-   * be set mid-pass — the requests ride the same task — so
-   * the check is a no-op there.) */
+   * forecast. */
   if (wx_yield) {
     Serial.printf("[net] weather cycle yielded the radio\n");
+    *yielded = true;
     return false;
   }
-  snprintf(out->place, sizeof(out->place), "%s", cache->place);
   snprintf(url, sizeof(url),
            "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
            "&current=temperature_2m,weather_code"
            "&daily=temperature_2m_max,temperature_2m_min"
            "&temperature_unit=fahrenheit&timezone=auto&forecast_days=1",
-           cache->lat, cache->lon);
-  String body;
-  if (!http_get(url, body, timeout_ms)) return false;
-  double t, hi, lo, code;
-  if (!json_num(body.c_str(), "\"current\":{", "temperature_2m", &t) ||
-      !json_num(body.c_str(), "\"current\":{", "weather_code", &code) ||
-      !json_arr_num(body.c_str(), "temperature_2m_max", &hi) ||
-      !json_arr_num(body.c_str(), "temperature_2m_min", &lo)) {
-    Serial.printf("[net] forecast: unparseable body\n");
+           cache->place.lat, cache->place.lon);
+  size_t length = http_get(url, wx_body, sizeof(wx_body), timeout_ms);
+  if (!length) return false;
+  panel_wx::Forecast data;
+  if (!panel_wx::forecast(wx_body, length, data)) {
+    Serial.printf("[net] forecast: malformed body or invalid values\n");
     return false;
   }
-  out->temp_f = (float)t;
-  out->hi_f = (int)lround(hi);
-  out->lo_f = (int)lround(lo);
-  out->code = (int)code;
+  snprintf(out->place, sizeof(out->place), "%s", cache->place.name);
+  out->temp_f = (float)data.temp_f;
+  out->hi_f = (int)lround(data.hi_f);
+  out->lo_f = (int)lround(data.lo_f);
+  out->code = data.code;
   out->has = true;
   /* The fetch task reports its stack high-water mark (the
    * least free stack seen since the task started, in the
    * units uxTaskGetStackHighWaterMark returns) so the bench
-   * measures the TLS margin. The inline fallback runs in the
-   * loop task — not the fetch task — and omits it. */
-  unsigned hwm = 0;
-  if (wx_task && xTaskGetCurrentTaskHandle() == wx_task)
-    hwm = (unsigned)uxTaskGetStackHighWaterMark(nullptr);
-  if (hwm)
-    Serial.printf("[net] weather: %s %.0f F, code %d, hi %d lo %d, stack hwm %u\n",
-                  out->place, (double)out->temp_f, out->code, out->hi_f,
-                  out->lo_f, hwm);
-  else
-    Serial.printf("[net] weather: %s %.0f F, code %d, hi %d lo %d\n",
-                  out->place, (double)out->temp_f, out->code, out->hi_f,
-                  out->lo_f);
+   * measures the TLS margin. */
+  Serial.printf("[net] weather: %s %.0f F, code %d, hi %d lo %d, stack hwm %u\n",
+                out->place, (double)out->temp_f, out->code, out->hi_f,
+                out->lo_f, (unsigned)uxTaskGetStackHighWaterMark(nullptr));
   return true;
 }
 
@@ -406,210 +505,340 @@ const char *wx_condition_text(int code) {
   return "Cloudy";
 }
 
-/* ---------------- commands ---------------- */
-static int scan_target = WIFI_UI_LIST;   /* where a finished
-                                          * scan lands */
-
-/* Radio discipline, request side: a scan/connect requested
- * while a weather fetch holds the radio is QUEUED here (the
- * latest request wins) and the fetch is asked to yield via
- * wx_yield; net_loop launches the queued job the moment the
- * cycle ends. The UI state moves to SCANNING / CONNECTING at
- * request time — from the user's side the job is in flight,
- * it just starts a few seconds late in that rare overlap. */
-enum PendingJob { PJ_NONE, PJ_SCAN, PJ_CONNECT };
-static PendingJob pending_job = PJ_NONE;
+/* ---------------- commands ----------------
+ * Radio discipline, request side: ONE radio job at a time —
+ * weather fetch, scan, connect, silent restore. A request that
+ * finds the radio busy is queued and
+ * net_loop launches it the moment the radio frees up; a fetch
+ * in flight is asked to yield via wx_yield. The UI state moves
+ * to SCANNING / CONNECTING at request time — from the user's
+ * side the job is in flight, it just starts a little late.
+ * Where a finished scan lands (LIST / CONNECTED_LIST) is
+ * decided when it finishes, from the link state at that time. */
+static bool connect_requested = false;
 static char pend_ssid[33] = "";
 static char pend_pass[65] = "";
-static bool scan_launched = false;   /* scanNetworks() has
-                                      * actually been called
-                                      * for the current
-                                      * SCANNING state */
+static bool scan_launched = false;   /* driver scan running */
+static bool scan_stopping = false;
+static uint32_t scan_started_at = 0;
 
 void net_request_scan(void) {
-  int st = g_wifi_state;
-  if (st == WIFI_UI_SCANNING || st == WIFI_UI_CONNECTING) return;
-  g_wifi_err[0] = 0;
-  scan_target = (WiFi.status() == WL_CONNECTED) ? WIFI_UI_CONNECTED_LIST
-                                                : WIFI_UI_LIST;
-  scan_launched = false;
-  pending_job = PJ_SCAN;
-  if (wx_inflight) wx_yield = true;
   g_wifi_state = WIFI_UI_SCANNING;
-  Serial.printf("[net] scan requested%s\n",
-                wx_inflight ? " (queued behind the weather fetch)" : "");
+  if (scan_launched || scan_requested) return;
+  scan_requested = true;
+  if (wx_inflight) wx_yield = true;
 }
 
 void net_request_connect(const char *ssid, const char *pass) {
-  if (!ssid || !ssid[0]) return;
-  fb_pending = false;
-  fb_active = false;
-  g_wifi_err[0] = 0;
-  if (wx_inflight) {
-    snprintf(pend_ssid, sizeof(pend_ssid), "%s", ssid);
-    snprintf(pend_pass, sizeof(pend_pass), "%s", pass ? pass : "");
-    pending_job = PJ_CONNECT;
-    wx_yield = true;
-    g_wifi_state = WIFI_UI_CONNECTING;
-    Serial.printf("[net] connect to \"%s\" queued behind the weather fetch\n",
-                  ssid);
+  if (!ssid || !ssid[0] || strlen(ssid) >= sizeof(pend_ssid) ||
+      (pass && strlen(pass) >= sizeof(pend_pass))) {
+    Serial.printf("[net] connect request rejected: invalid credential length\n");
+    snprintf(g_wifi_err, sizeof(g_wifi_err), "Invalid network credentials");
+    g_wifi_state = WIFI_UI_FAILED;
     return;
   }
-  pending_job = PJ_NONE;   /* a live connect supersedes a queued scan */
-  begin_attempt(ssid, pass ? pass : "");
+  restore_delay.clear();
+  reconnect_delay.clear();
+  g_wifi_err[0] = 0;
   g_wifi_state = WIFI_UI_CONNECTING;
-  Serial.printf("[net] connecting to \"%s\"...\n", ssid);
+  snprintf(pend_ssid, sizeof(pend_ssid), "%s", ssid);
+  snprintf(pend_pass, sizeof(pend_pass), "%s", pass ? pass : "");
+  connect_requested = true;
+  if (wx_inflight) wx_yield = true;
+}
+
+static void report_attempt_failure(Attempt kind, const char *why) {
+  attempt = Attempt::None;
+  if (kind == Attempt::Restore) {
+    Serial.printf("[net] restore failed: %s\n", why);
+    reconnect_delay.start(millis());
+  } else {
+    connect_failed(why);
+  }
+}
+
+static void begin_attempt(Attempt kind, const char *ssid, const char *pass) {
+  if (kind == Attempt::Connect) {
+    snprintf(att_ssid, sizeof(att_ssid), "%s", ssid);
+    snprintf(att_pass, sizeof(att_pass), "%s", pass);
+  }
+  link_known = g_wifi_connected = false;
+  link_loss.clear();
+  last_disc_reason.store(0);
+  if (!WiFi.STA.connect(ssid, pass[0] ? pass : nullptr)) {
+    report_attempt_failure(kind, "Could not start connection");
+    return;
+  }
+  attempt = kind;
+  attempt_timer.start(millis());
+  Serial.printf("[net] %s \"%s\"\n", kind == Attempt::Restore ? "restoring" : "connecting to", ssid);
+}
+
+static void stop_connect(void) {
+  esp_err_t err = esp_wifi_disconnect();
+  if (err != ESP_OK)
+    Serial.printf("[net] disconnect failed: %s\n", esp_err_to_name(err));
 }
 
 /* ---------------- lifecycle ---------------- */
 void net_init(void) {
   if (netprefs.begin("netcfg", true)) {
-    String s = netprefs.getString("ssid", "");
-    String p = netprefs.getString("pass", "");
-    String z = netprefs.getString("zip", "");
-    snprintf(stored_ssid, sizeof(stored_ssid), "%s", s.c_str());
-    snprintf(stored_pass, sizeof(stored_pass), "%s", p.c_str());
-    snprintf(g_wx_zip, sizeof(g_wx_zip), "%.5s", z.c_str());
+    load_credentials();
+    if (netprefs.isKey("zip")) {
+      String z = netprefs.getString("zip", "");
+      snprintf(g_wx_zip, sizeof(g_wx_zip), "%.5s", z.c_str());
+    }
     netprefs.end();
   }
-  have_stored = stored_ssid[0] != 0;
-  WiFi.mode(WIFI_STA);
   WiFi.persistent(false);   /* credentials are ours (netcfg) */
+  if (!WiFi.mode(WIFI_STA)) {
+    Serial.printf("[net] failed to start STA\n");
+    snprintf(g_wifi_err, sizeof(g_wifi_err), "Wi-Fi unavailable");
+    g_wifi_state = WIFI_UI_FAILED;
+    return;
+  }
+  esp_err_t storage_err = esp_wifi_set_storage(WIFI_STORAGE_RAM);
+  if (storage_err != ESP_OK) {
+    Serial.printf("[net] failed to set RAM-only Wi-Fi storage: %s\n", esp_err_to_name(storage_err));
+    snprintf(g_wifi_err, sizeof(g_wifi_err), "Wi-Fi unavailable");
+    g_wifi_state = WIFI_UI_FAILED;
+    return;
+  }
+  radio_ready = true;
+  WiFi.setAutoReconnect(false);   /* net_loop owns regular reconnects */
   WiFi.onEvent(on_wifi_event);
+  esp_err_t event_err = esp_event_handler_instance_register(
+      WIFI_EVENT, WIFI_EVENT_SCAN_DONE, on_idf_scan_done, nullptr, &scan_event_instance);
+  if (event_err == ESP_OK) {
+    scan_event_registered = true;
+  } else {
+    Serial.printf("[net] scan event registration failed: %s\n", esp_err_to_name(event_err));
+  }
   if (have_stored) {
     Serial.printf("[net] auto-connect to stored \"%s\"\n", stored_ssid);
-    begin_attempt(stored_ssid, stored_pass);
-    g_wifi_state = WIFI_UI_CONNECTING;
+    net_request_connect(stored_ssid, stored_pass);
   } else {
     Serial.printf("[net] no stored network; idle\n");
   }
   if (g_wx_zip[0]) Serial.printf("[net] ZIP %s\n", g_wx_zip);
 }
 
+static void clear_scan_results(void) {
+  esp_err_t err = esp_wifi_clear_ap_list();
+  if (err != ESP_OK)
+    Serial.printf("[net] clear scan results failed: %s\n", esp_err_to_name(err));
+}
+
+/* Read and release the driver list, or return -1 on failure. */
+static int scan_collect(uint32_t status) {
+  if (status != 0) {
+    clear_scan_results();
+    Serial.printf("[net] scan failed in driver (status %lu)\n",
+                  (unsigned long)status);
+    return -1;
+  }
+  uint16_t found = 0;
+  esp_err_t err = esp_wifi_scan_get_ap_num(&found);
+  uint16_t returned = 0;
+  if (err == ESP_OK) {
+    returned = found < WIFI_SCAN_MAX ? found : WIFI_SCAN_MAX;
+    /* get_ap_records frees the driver list; with 0 to fetch,
+     * clear it explicitly */
+    if (returned == 0) err = esp_wifi_clear_ap_list();
+    else err = esp_wifi_scan_get_ap_records(&returned, scan_records);
+  }
+  if (err != ESP_OK) {
+    clear_scan_results();
+    Serial.printf("[net] scan result retrieval failed: %s\n", esp_err_to_name(err));
+    return -1;
+  }
+  for (uint16_t i = 0; i < returned; i++) {
+    const wifi_ap_record_t &ap = scan_records[i];
+    panel_wifi::copy_ssid(g_wifi_scan_list[i].ssid, sizeof(g_wifi_scan_list[i].ssid), ap.ssid,
+                          sizeof(ap.ssid));
+    g_wifi_scan_list[i].rssi = ap.rssi;
+    g_wifi_scan_list[i].secured = ap.authmode != WIFI_AUTH_OPEN;
+  }
+  Serial.printf("[net] scan done: %u networks (found %u), loop stack min free %u\n",
+                (unsigned)returned, (unsigned)found,
+                (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+  return returned;
+}
+
+static void scan_finish(int count) {
+  scan_launched = false;
+  scan_stopping = false;
+  g_scan_failed = count < 0;
+  if (count >= 0) {
+    g_scan_count = count;
+    g_scan_gen++;
+  }
+  if (g_wifi_state == WIFI_UI_SCANNING)
+    g_wifi_state = g_wifi_connected ? WIFI_UI_CONNECTED_LIST : WIFI_UI_LIST;
+}
+
 void net_loop(void) {
   uint32_t now = millis();
-  int st = g_wifi_state;
+  if (!radio_ready) {
+    if (connect_requested || scan_requested) {
+      if (scan_requested) g_scan_failed = true;
+      connect_requested = scan_requested = false;
+      snprintf(g_wifi_err, sizeof(g_wifi_err), "Wi-Fi unavailable");
+      g_wifi_state = WIFI_UI_FAILED;
+    }
+    return;
+  }
 
   /* --- collect a finished weather cycle FIRST: several
    * blocks below return early, and a queued radio job waits
    * on wx_inflight clearing, which happens only here --- */
-  if (wx_done) {
-    wx_done = false;
-    wx_inflight = false;
-    if (wx_done_ok) g_wx = wx_done_data;
-  }
-
-  /* --- launch a connect queued behind the fetch --- */
-  if (pending_job == PJ_CONNECT && !wx_inflight) {
-    pending_job = PJ_NONE;
-    begin_attempt(pend_ssid, pend_pass);
-    Serial.printf("[net] connecting to \"%s\"...\n", pend_ssid);
-    st = g_wifi_state;
-  }
-
-  /* --- scan: launch (once the radio is free) + completion --- */
-  if (st == WIFI_UI_SCANNING) {
-    if (!scan_launched) {
-      if (wx_inflight) return;   /* the fetch still holds the radio */
-      if (pending_job == PJ_SCAN) pending_job = PJ_NONE;
-      WiFi.scanDelete();
-      int r = WiFi.scanNetworks(true, false);   /* async, hide hidden */
-      if (r == WIFI_SCAN_RUNNING || r >= 0) {
-        scan_launched = true;
-        Serial.printf("[net] scan started\n");
-      } else {
-        Serial.printf("[net] scan failed to start (%d)\n", r);
-        g_scan_count = 0;
-        g_scan_gen = g_scan_gen + 1;
-        g_wifi_state = (scan_target == WIFI_UI_CONNECTED_LIST)
-                           ? WIFI_UI_CONNECTED : WIFI_UI_IDLE;
-      }
-      return;
+  if (wx_inflight) {
+    bool done = false, ok = false, yielded = false;
+    WeatherData data;
+    char zip[6];
+    portENTER_CRITICAL(&wx_mux);
+    if (wx_done) {
+      done = true;
+      wx_done = false;
+      ok = wx_done_ok;
+      yielded = wx_done_yielded;
+      if (ok) data = wx_done_data;
+      memcpy(zip, wx_done_zip, sizeof(zip));
     }
-    int r = WiFi.scanComplete();
-    if (r >= 0) {
-      int n = r < WIFI_SCAN_MAX ? r : WIFI_SCAN_MAX;
-      for (int i = 0; i < n; i++) {
-        snprintf(g_scan[i].ssid, sizeof(g_scan[i].ssid), "%s", WiFi.SSID(i).c_str());
-        g_scan[i].rssi = WiFi.RSSI(i);
-        g_scan[i].secured = WiFi.encryptionType(i) != WIFI_AUTH_OPEN;
+    portEXIT_CRITICAL(&wx_mux);
+    if (done) {
+      wx_inflight = false;
+      zip[sizeof(zip) - 1] = 0;
+      /* a result for a ZIP the user has since changed is
+       * dropped (net_set_zip already re-armed wx_due) */
+      if (ok && strcmp(zip, g_wx_zip) == 0) g_wx = data;
+      /* a yielded cycle did not fail: retry right after the
+       * radio job instead of in 30 min */
+      if (yielded) wx_due = true;
+    }
+  }
+
+  const bool connected = WiFi.status() == WL_CONNECTED;
+  if (link_known) {
+    if (connected) {
+      read_link_facts(now, !g_wifi_connected);
+      g_wifi_connected = true;
+      link_loss.clear();
+    } else {
+      g_wifi_connected = false;
+      if (!link_loss.active) link_loss.start(now);
+    }
+  }
+
+  /* --- a running scan: completion / timeout. Handled whatever
+   * the UI state is (a connect may have been queued behind it,
+   * moving the state to CONNECTING); the result list is
+   * published either way, the state lands only if still
+   * SCANNING. --- */
+  if (scan_launched) {
+    const uint32_t status = scan_event_status.exchange(SCAN_EVENT_PENDING);
+    if (status != SCAN_EVENT_PENDING) {
+      if (scan_stopping) {
+        clear_scan_results();
+        scan_finish(-1);
+      } else {
+        scan_finish(scan_collect(status));
       }
-      g_scan_count = n;
-      g_scan_gen = g_scan_gen + 1;   /* volatile: no ++ */
-      WiFi.scanDelete();
-      g_wifi_state = scan_target;
-      Serial.printf("[net] scan done: %d networks\n", n);
-    } else if (r == WIFI_SCAN_FAILED) {
-      g_scan_count = 0;
-      g_scan_gen = g_scan_gen + 1;   /* volatile: no ++ */
-      g_wifi_state = (scan_target == WIFI_UI_CONNECTED_LIST)
-                         ? WIFI_UI_CONNECTED : WIFI_UI_IDLE;
-      Serial.printf("[net] scan failed\n");
+    } else if (!scan_stopping) {
+      if (now - scan_started_at < 60000) return;
+      esp_err_t stop_err = esp_wifi_scan_stop();
+      if (stop_err != ESP_OK)
+        Serial.printf("[net] scan stop after timeout failed: %s\n", esp_err_to_name(stop_err));
+      Serial.printf("[net] scan timed out\n");
+      scan_stopping = true;
+      scan_started_at = now;
+    } else if (now - scan_started_at >= 2000) {
+      /* No later scan may mistake this scan's callback for its own. */
+      Serial.printf("[net] missing scan stop event; scans disabled until reboot\n");
+      scan_event_registered = false;
+      scan_finish(-1);
     }
     return;   /* one radio job per pass is enough */
   }
+  if (!scan_event_registered &&
+      scan_event_status.exchange(SCAN_EVENT_PENDING) != SCAN_EVENT_PENDING)
+    clear_scan_results();
 
-  /* --- connect attempt in flight --- */
-  if (conn_active) {
-    if (WiFi.status() == WL_CONNECTED) { connect_succeeded(); return; }
-    if (now - conn_t0 >= 15000) connect_failed(failure_text());
-    return;
-  }
-
-  /* --- silent fallback to the stored pair --- */
-  if (fb_pending && (int32_t)(now - fb_at) >= 0) {
-    if (wx_inflight) return;   /* radio discipline: wait for the fetch */
-    fb_pending = false;
-    last_disc_reason = 0;
-    if (stored_pass[0]) WiFi.begin(stored_ssid, stored_pass);
-    else WiFi.begin(stored_ssid);
-    fb_active = true;
-    fb_t0 = now;
-    Serial.printf("[net] restoring stored \"%s\"\n", stored_ssid);
-    return;
-  }
-  if (fb_active) {
-    if (WiFi.status() == WL_CONNECTED) {
-      snprintf(att_ssid, sizeof(att_ssid), "%s", stored_ssid);
-      connect_succeeded();
-    } else if (now - fb_t0 >= 15000) {
-      fb_active = false;   /* stay FAILED; the error stands */
-      Serial.printf("[net] restore failed; staying unconnected\n");
+  if (attempt != Attempt::None) {
+    if (connected) {
+      if (attempt == Attempt::Restore) restore_succeeded();
+      else connect_succeeded();
+    } else if (attempt_timer.elapsed(now, 15000)) {
+      const char *why = failure_text();
+      stop_connect();
+      report_attempt_failure(attempt, why);
     }
     return;
   }
 
-  /* --- link supervision + facts while connected --- */
-  if (st == WIFI_UI_CONNECTED || st == WIFI_UI_CONNECTED_LIST) {
-    if (WiFi.status() == WL_CONNECTED) {
-      lost_since = 0;
-      g_wifi_rssi = WiFi.RSSI();
-      char ip[16];
-      snprintf(ip, sizeof(ip), "%s", WiFi.localIP().toString().c_str());
-      if (strcmp(ip, g_wifi_ip) != 0)
-        snprintf(g_wifi_ip, sizeof(g_wifi_ip), "%s", ip);
-    } else {
-      if (!lost_since) lost_since = now;
-      if (now - lost_since >= 5000 && have_stored) {
-        /* the router blinked: one auto-reconnect with the
-         * stored pair; its failure lands in FAILED below via
-         * the normal attempt path. Radio discipline: if a
-         * weather fetch holds the radio (the link dropped
-         * under it), the reconnect queues behind it like any
-         * other connect. */
-        Serial.printf("[net] link lost; reconnecting\n");
-        if (wx_inflight) {
-          snprintf(pend_ssid, sizeof(pend_ssid), "%s", stored_ssid);
-          snprintf(pend_pass, sizeof(pend_pass), "%s", stored_pass);
-          pending_job = PJ_CONNECT;
-          wx_yield = true;
-        } else {
-          begin_attempt(stored_ssid, stored_pass);
-        }
-        g_wifi_state = WIFI_UI_CONNECTING;
+  if (link_known && link_loss.elapsed(now, 5000) && !connect_requested) {
+    Serial.printf("[net] link lost; reconnecting\n");
+    net_request_connect(stored_ssid, stored_pass);
+  }
+
+  const bool restore_requested = !scan_requested &&
+      (restore_delay.elapsed(now, 3000) || reconnect_delay.elapsed(now, 30000));
+  if ((connect_requested || restore_requested) && !wx_inflight) {
+    /* STA.connect() otherwise waits up to 1 s for a disconnect.
+     * Wait for the old association/IP to go away across loop passes. */
+    if (connected || WiFi.STA.connected()) {
+      if (!disconnect_wait.active) {
+        stop_connect();
+        disconnect_wait.start(millis());
+      } else if (disconnect_wait.elapsed(now, 1000)) {
+        connect_requested = false;
+        restore_delay.clear();
+        if (restore_requested) reconnect_delay.start(now);
+        else reconnect_delay.clear();
+        disconnect_wait.clear();
+        snprintf(g_wifi_err, sizeof(g_wifi_err), "Could not disconnect");
+        g_wifi_state = WIFI_UI_FAILED;
+        Serial.printf("[net] network change aborted: disconnect timed out\n");
       }
       return;
     }
+    disconnect_wait.clear();
+    restore_delay.clear();
+    reconnect_delay.clear();
+    if (connect_requested) {
+      connect_requested = false;
+      g_wifi_state = scan_requested ? WIFI_UI_SCANNING : WIFI_UI_CONNECTING;
+      begin_attempt(Attempt::Connect, pend_ssid, pend_pass);
+    } else {
+      begin_attempt(Attempt::Restore, stored_ssid, stored_pass);
+    }
+    return;  /* Attempt timer was started after this pass's time snapshot. */
+  }
+
+  if (scan_requested && !wx_inflight) {
+    scan_requested = false;
+    g_wifi_state = WIFI_UI_SCANNING;
+    if (!scan_event_registered) {
+      Serial.printf("[net] scan not started: no ESP-IDF scan event handler\n");
+      scan_finish(-1);
+      return;
+    }
+    wifi_scan_config_t config = {};
+    config.show_hidden = false;
+    config.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+    config.scan_time.active.min = 100;
+    config.scan_time.active.max = 300;
+    scan_event_status.store(SCAN_EVENT_PENDING);
+    esp_err_t err = esp_wifi_scan_start(&config, false);
+    if (err == ESP_OK) {
+      scan_launched = true;
+      scan_started_at = now;
+      Serial.printf("[net] scan started\n");
+    } else {
+      Serial.printf("[net] scan failed to start: %s\n", esp_err_to_name(err));
+      scan_finish(-1);
+    }
+    return;
   }
 
   /* --- weather cadence (the fetch itself runs in its own
@@ -619,40 +848,31 @@ void net_loop(void) {
    * 2026-12-09): a cycle is issued ONLY from the
    * connected-idle state — link up, no scan / connect /
    * restore in flight, no radio job queued, no cycle already
-   * out. The 30-minute cadence is evaluated only here, i.e.
-   * it counts connected time; while disconnected nothing
-   * issues, nothing fires. --- */
-  if ((g_wifi_state == WIFI_UI_CONNECTED ||
-       g_wifi_state == WIFI_UI_CONNECTED_LIST) &&
-      WiFi.status() == WL_CONNECTED &&
-      !conn_active && !fb_active && !fb_pending &&
-      pending_job == PJ_NONE && !wx_inflight &&
-      g_wx_zip[0] &&
+   * out. Disconnected panels do not issue fetches. --- */
+  if (g_wifi_connected && !restore_delay.active &&
+      !connect_requested && !scan_requested && !wx_inflight &&
+      g_wx_zip[0] && (!wx_backoff.active || wx_backoff.elapsed(now, 60000)) &&
       (wx_due || now - wx_last_attempt >= 30UL * 60UL * 1000UL)) {
+    wx_backoff.clear();
     wx_due = false;
     wx_yield = false;
     wx_last_attempt = now;
-    snprintf(wx_req_zip, sizeof(wx_req_zip), "%s", g_wx_zip);
-    wx_inflight = true;
-    if (!wx_task && !wx_task_failed) {
+    if (!wx_task) {
       /* created lazily on the first cycle, so the stack is
        * only spent once weather is actually in use */
       if (xTaskCreatePinnedToCore(wx_task_fn, "wxfetch", 16384, nullptr,
                                   1, &wx_task, 0) != pdPASS) {
         wx_task = nullptr;
-        wx_task_failed = true;
-        Serial.printf("[net] weather task creation failed; inline fallback\n");
+        wx_due = true;
+        wx_backoff.start(now);
+        Serial.printf("[net] weather task creation failed; retry in 60 s\n");
+        return;
       }
     }
-    if (wx_task) {
-      wx_req = true;
-    } else {
-      /* inline fallback: the cycle runs here, bounded by the
-       * 4 s HTTP timeout (see the weather section header) */
-      WeatherData out;
-      memset(&out, 0, sizeof(out));
-      if (wx_fetch_cycle(wx_req_zip, &wx_fb_cache, &out, 4000)) g_wx = out;
-      wx_inflight = false;
-    }
+    portENTER_CRITICAL(&wx_mux);
+    memcpy(wx_req_zip, g_wx_zip, sizeof(wx_req_zip));
+    portEXIT_CRITICAL(&wx_mux);
+    wx_inflight = true;
+    xTaskNotifyGive(wx_task);
   }
 }

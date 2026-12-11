@@ -19,7 +19,7 @@ PanelState S = {
   70, 76,                   /* heat_sp, cool_sp */
   72, 76, 62, 82, 68, 78,   /* home, away, sleep */
   70, 74, 71, 75, 68, 76,   /* day, eve, night */
-  -1, 0, 0, 0,              /* last_period, active_profile, profiles_on, prof_edit */
+  0, 0,                     /* profiles_on, prof_edit */
   0, 7, 55, 85,             /* vac_on, vac_days, vac_h, vac_c */
   3,                        /* ref_source */
   0.85f, 1, 0.0f,           /* bright_man, bright_auto, bright_cur */
@@ -36,7 +36,7 @@ static const char *kScrName[SCR_COUNT] = {
   "main", "standby", "adjust", "menu", "system", "fan", "schedule",
   "profedit", "comfort", "sensors", "vacation", "reminders", "weather",
   "brightness", "volume", "wifi", "settings", "about", "stats", "pin",
-  "voice", "door", "wifipw", "zip"
+  "voice", "door", "wifipw", "zip", "wifinets"
 };
 
 int eff_heat(void) { return S.vac_on ? S.vac_h : S.heat_sp; }
@@ -116,15 +116,13 @@ static void nav_load_now(int idx) {
   perf_screen_mark(idx);
 #endif
   lv_screen_load(g_scr[idx]);
-  /* Wi-Fi scan on ENTRY (owner, 2026-12-09): the network
-   * search starts when the user walks INTO the Wi-Fi screen —
-   * this funnel is the one place every screen change passes
-   * through, so entry is exact. net_request_scan() itself
-   * no-ops while a scan or a connect attempt is in flight, so
-   * landing here from the password screen (attempt running)
-   * or mid-scan never disturbs the radio; the "Networks"
-   * row's manual rescan stays available on top of this. */
-  if (idx == SCR_WIFI) net_request_scan();
+  /* Wi-Fi scan on ENTRY (owner, 2026-12-09; moved to the
+   * Networks screen 2026-12-10): the search starts when the
+   * user walks INTO the network list — this funnel is the one
+   * place every screen change passes through, so entry is
+   * exact. The request coalesces with a running scan or waits
+   * for an active connect to finish. */
+  if (idx == SCR_WIFINETS) net_request_scan();
   /* Owner bug (2026-12-08): scroll position leaked between
    * screens — scroll General down, open Settings, and Settings
    * starts at the bottom. The screens are built once and kept;
@@ -564,7 +562,10 @@ static void style_rowbtn(lv_obj_t *o, uint32_t line) {
   lv_obj_set_style_border_side(o, LV_BORDER_SIDE_BOTTOM, 0);
   lv_obj_set_style_shadow_width(o, 0, 0);
   lv_obj_set_style_pad_all(o, 0, 0);
-  press_feedback(o);   /* B2: rows acknowledge the finger */
+  /* No grey PRESSED fill on list rows (owner, 2026-12-10): it
+   * lit at touch-down, before a tap and a scroll can be told
+   * apart, so every scroll flashed a row grey. The screen
+   * change is the tap's acknowledgement. */
 }
 static void style_pill(lv_obj_t *o, uint32_t col) {
   lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0);
@@ -1009,22 +1010,17 @@ static lv_obj_t *row_chk(lv_obj_t *row, int xoff, bool hidden) {
 }
 
 /* checkable toggle pill (YAML tog_* pattern) */
-struct TogBind { int *var; int special; }; /* special 1: profiles -> reset last_period on enable */
-static TogBind tog_profiles{&S.profiles_on, 1}, tog_vac{&S.vac_on, 0}, tog_night{&S.night_mode, 0},
-               tog_snd{&S.snd_touch, 0}, tog_pin{&S.pin_enabled, 0}, tog_bauto{&S.bright_auto, 0};
 static lv_obj_t *tog_btn[6];
 static lv_obj_t *tog_lbl[6];
 enum { TG_PROFILES, TG_VAC, TG_NIGHT, TG_SND, TG_PIN, TG_BAUTO };
 
 static void tog_cb(lv_event_t *e) {
   lv_obj_t *b = lv_event_get_target_obj(e);
-  TogBind *t = (TogBind *)lv_event_get_user_data(e);
-  int v = lv_obj_has_state(b, LV_STATE_CHECKED) ? 1 : 0;
-  *t->var = v;
-  if (t->special == 1 && v) S.last_period = -1;
+  auto *value = static_cast<int *>(lv_event_get_user_data(e));
+  *value = lv_obj_has_state(b, LV_STATE_CHECKED);
   refresh_ui(true);
 }
-static lv_obj_t *make_toggle(lv_obj_t *p, int x, int y, TogBind *bind, int slot, const char *init) {
+static lv_obj_t *make_toggle(lv_obj_t *p, int x, int y, int *value, int slot, const char *init) {
   lv_obj_t *b = mk_btn(p);
   /* 64x44: the report 03 touch-target floor is 44 px; the old
    * 64x32 pill was the smallest target on its screens. Callers
@@ -1040,7 +1036,7 @@ static lv_obj_t *make_toggle(lv_obj_t *p, int x, int y, TogBind *bind, int slot,
   lv_obj_set_style_border_color(b, lv_color_hex(TOG_BD), 0);
   lv_obj_set_style_bg_color(b, lv_color_hex(C_CYAN_HEX), LV_STATE_CHECKED);
   row_guard_attach(b);   /* the flip rides RELEASED: same drag guard */
-  lv_obj_add_event_cb(b, tog_cb, LV_EVENT_VALUE_CHANGED, bind);
+  lv_obj_add_event_cb(b, tog_cb, LV_EVENT_VALUE_CHANGED, value);
   tog_btn[slot] = b;
   tog_lbl[slot] = Lctr(b, &font_18, C_TEXT, init);
   return b;
@@ -1076,8 +1072,7 @@ static void picker_scrim_cb(lv_event_t *e) {
   lv_obj_set_hidden((lv_obj_t *)lv_event_get_user_data(e), true);
 }
 static void picker_build(lv_obj_t *scr, Picker *pk, int n, int row_h,
-                         const char **names, const int *vals, lv_event_cb_t cb,
-                         const char *title) {
+                         const char **names, const int *vals, lv_event_cb_t cb) {
   pk->n = n;
   lv_obj_t *ov = lv_obj_create(scr);
   pk->ov = ov;
@@ -1101,19 +1096,6 @@ static void picker_build(lv_obj_t *scr, Picker *pk, int n, int row_h,
   lv_obj_set_clickable(scrim, true);
   lv_obj_add_event_cb(scrim, picker_scrim_cb, LV_EVENT_CLICKED, ov);
   const int cw = 244;                    /* ~76% of 320 */
-  /* Card title (owner defect, 2026-12-09): the cards used to
-   * be titleless, and on the System screen the section heading
-   * BEHIND the scrim ("System Mode", y=100) sits right above
-   * the centered card while the heading the open picker
-   * belongs to ("Comfort Setting", y=196) hides behind it —
-   * so the comfort picker read as a "System Mode" card on the
-   * bench photo. The card now carries its own title line; the
-   * mode pickers pass "System Mode" (correct there), the
-   * comfort picker passes "Comfort Setting". The fan
-   * circulation picker passes NULL and keeps the old
-   * titleless card: it opens under a "Fan Mode" header its
-   * pill already names, and no misreading was reported. */
-  const int title_h = title ? 38 : 0;
   /* Card border hygiene (owner defect 2026-12-04: the selected
    * row's light fill spilled past the card's rounded corners and
    * stray pixels lined the top/side edges). Three causes, three
@@ -1125,7 +1107,7 @@ static void picker_build(lv_obj_t *scr, Picker *pk, int n, int row_h,
    * take the content width (pct 100); (3) the card height ignored
    * its own border, so the last row overflowed 2 px at the
    * bottom — the height now includes the 2 border pixels. */
-  const int ch = title_h + n * row_h + 2;
+  const int ch = n * row_h + 2;
   lv_obj_t *card = lv_obj_create(ov);
   lv_obj_set_size(card, cw, ch);
   lv_obj_set_pos(card, (320 - cw) / 2, (480 - ch) / 2);
@@ -1140,22 +1122,6 @@ static void picker_build(lv_obj_t *scr, Picker *pk, int n, int row_h,
   lv_obj_set_layout(card, LV_LAYOUT_FLEX);
   lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
   lv_obj_set_style_pad_row(card, 0, 0);
-  if (title) {
-    lv_obj_t *t = lv_label_create(card);
-    lv_label_set_text(t, title);
-    lv_obj_set_width(t, lv_pct(100));
-    lv_obj_set_height(t, title_h);
-    lv_obj_set_flex_grow(t, 0);
-    lv_obj_set_style_text_font(t, F_BODY, 0);
-    lv_obj_set_style_text_color(t, C_TEXT, 0);
-    lv_obj_set_style_text_align(t, LV_TEXT_ALIGN_CENTER, 0);
-    /* center the title's line box in its row and rule it off
-     * from the options with the card's hairline */
-    lv_obj_set_style_pad_top(t, (title_h - lv_font_get_line_height(F_BODY)) / 2, 0);
-    lv_obj_set_style_border_width(t, 1, 0);
-    lv_obj_set_style_border_color(t, lv_color_hex(DIVIDER), 0);
-    lv_obj_set_style_border_side(t, LV_BORDER_SIDE_BOTTOM, 0);
-  }
   for (int i = 0; i < n; i++) {
     lv_obj_t *row = mk_btn(card);
     lv_obj_set_width(row, lv_pct(100));
@@ -1398,10 +1364,20 @@ static lv_obj_t *sen_v_wall, *sen_v_avg, *sen_chks[4];
 static lv_obj_t *lbl_vac_days, *lbl_vac_h, *lbl_vac_c;
 static lv_obj_t *lbl_filter_val, *bar_filter, *lbl_wd_noheat, *lbl_wd_long, *lbl_alert_low, *lbl_alert_hum;
 static lv_obj_t *lbl_lux_val, *set_val_bright, *set_val_vol, *lbl_bright_val;
+static lv_obj_t *lux_row = nullptr;
 static lv_obj_t *menu_val_comfort, *menu_val_system;
 static lv_obj_t *lbl_wifi_status, *lbl_wifi_ssid, *lbl_wifi_sig, *lbl_wifi_ip, *menu_val_wifi;
-static lv_obj_t *wifi_act_val, *wifi_err_lbl;
-static lv_obj_t *wifi_rows[WIFI_SCAN_MAX], *wifi_row_ssid[WIFI_SCAN_MAX], *wifi_row_meta[WIFI_SCAN_MAX];
+static lv_obj_t *wifi_act_val, *wifi_err_lbl, *wifi_scan_val;
+static lv_obj_t *wifi_rows[WIFI_SCAN_MAX], *wifi_row_ssid[WIFI_SCAN_MAX];
+static lv_obj_t *wifi_row_bar[WIFI_SCAN_MAX][4];   /* signal glyph, 4 bars */
+static lv_obj_t *wifi_sig_bar[4];                  /* same glyph, status screen */
+/* W4 (review 2026-12-10): the UI's own copy of the networks the
+ * rows currently SHOW. A row tap reads this copy, never
+ * g_wifi_scan_list by index — a scan landing between the paint
+ * and the tap would otherwise connect to whatever network now
+ * sits at that index. */
+static ScanNet wifi_shown[WIFI_SCAN_MAX];
+static int wifi_shown_count = 0;
 static lv_obj_t *lbl_main_wx;
 static lv_obj_t *wx_temp, *wx_cond, *wx_place, *wx_hilo, *wx_zip_val, *wx_note;
 static lv_obj_t *pw_ssid_lbl, *pw_ta, *zip_ta, *pw_kb, *zip_kb;
@@ -1595,6 +1571,9 @@ static void build_main(void) {
   lbl_big = LctrW(scr, 0, 196, 320, &font_huge, C_TEXT, "--");
 
   lv_obj_t *tap = ghost_btn(scr, 20, 182, 280, 190);
+  /* no pressed fill here (owner, 2026-12-10): on a 280x190 zone
+   * over the big number it read as a grey slab, not feedback */
+  lv_obj_set_style_bg_opa(tap, LV_OPA_TRANSP, LV_STATE_PRESSED);
   lv_obj_add_event_cb(tap, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_ADJUST);
 
   /* ---- setpoint pill (Heat/Cool/Auto only): mode accent outline,
@@ -1631,7 +1610,9 @@ static void build_main(void) {
    * built last so it opens above everything on this screen */
   static const char *dd_names[4] = {"Heat", "Cool", "Auto", "Off"};
   static const int dd_modes[4] = {1, 2, 3, 0};
-  picker_build(scr, &pk_main_mode, 4, 52, dd_names, dd_modes, dd_row_cb, "System Mode");
+  /* titleless on the main screen (owner, 2026-12-10): the pill
+   * it opens from already names the mode */
+  picker_build(scr, &pk_main_mode, 4, 52, dd_names, dd_modes, dd_row_cb);
 }
 
 /* ================= STANDBY ================= */
@@ -1870,10 +1851,10 @@ static void build_system(void) {
    * pattern), built last so they open above everything */
   static const char *mnames[4] = {"Heat", "Cool", "Auto", "Off"};
   static const int mvals[4] = {1, 2, 3, 0};
-  picker_build(scr, &pk_sys_mode, 4, 52, mnames, mvals, sys_dd_mrow_cb, "System Mode");
+  picker_build(scr, &pk_sys_mode, 4, 52, mnames, mvals, sys_dd_mrow_cb);
   static const char *cnames[4] = {"Home", "Away", "Sleep", "Manual"};
   static const int cvals[4] = {0, 1, 2, 3};
-  picker_build(scr, &pk_sys_com, 4, 52, cnames, cvals, sys_dd_crow_cb, "Comfort Setting");
+  picker_build(scr, &pk_sys_com, 4, 52, cnames, cvals, sys_dd_crow_cb);
 }
 
 /* ================= FAN (owner photo ecobee-fan-live.jpg) =================
@@ -1968,7 +1949,7 @@ static void build_fan(void) {
   static const char *cnames[7] = {"0 min / hr", "5 min / hr", "10 min / hr",
                                   "15 min / hr", "20 min / hr", "25 min / hr", "30 min / hr"};
   static const int cvals[7] = {0, 5, 10, 15, 20, 25, 30};
-  picker_build(scr, &pk_fan_circ, 7, 46, cnames, cvals, circ_row_cb, nullptr);
+  picker_build(scr, &pk_fan_circ, 7, 46, cnames, cvals, circ_row_cb);
 }
 
 /* ================= SCHEDULE =================
@@ -2029,7 +2010,7 @@ static void build_schedule(void) {
   style_rowbtn(trow, DIVIDER);
   lv_obj_set_scrollable(trow, false);
   name_cap(Llm(trow, 16, &font_body, C_TEXT, "Time profiles on"), 216);
-  make_toggle(trow, 240, 5, &tog_profiles, TG_PROFILES, "Off");
+  make_toggle(trow, 240, 5, &S.profiles_on, TG_PROFILES, "Off");
   lv_obj_t *note = Lwrap(scr, 16, 434, 288,
       "At a period boundary the period pair becomes the live pair.");
   lv_obj_set_style_text_align(note, LV_TEXT_ALIGN_CENTER, 0);
@@ -2073,7 +2054,6 @@ static void apply_profile(int p) {
   if (p == 0) { S.heat_sp = S.home_h; S.cool_sp = S.home_c; }
   else if (p == 1) { S.heat_sp = S.away_h; S.cool_sp = S.away_c; }
   else if (p == 2) { S.heat_sp = S.sleep_h; S.cool_sp = S.sleep_c; }
-  S.active_profile = p;
   S.ui_mode = 3;   /* Auto */
 }
 static void comfort_cb(lv_event_t *e) {
@@ -2171,7 +2151,7 @@ static void build_vacation(void) {
 
   lv_obj_t *trow = make_line_row(list, 54);
   name_cap(Llm(trow, 16, &font_body, C_TEXT, "Vacation mode"), 216);
-  make_toggle(trow, 240, 5, &tog_vac, TG_VAC, "Off");
+  make_toggle(trow, 240, 5, &S.vac_on, TG_VAC, "Off");
 
   struct V { const char *name; lv_obj_t **val; const char *init; int am, ap; };
   V vs[3] = {
@@ -2306,13 +2286,17 @@ static void build_brightness(void) {
   stepper_btns(brow, 65, STACK_CTRL_Y, 40, &font_24, A_BR_M, A_BR_P, 150);
   lbl_bright_val = step_val(brow, 105, STACK_CTRL_Y + (40 - lv_font_get_line_height(&font_24)) / 2,
                             110, &font_24, "85");
+  /* lux readout row: shown only while the TSL2591 answers —
+   * no "not connected" line (owner, 2026-12-10) */
   lv_obj_t *lrow = lv_obj_create(list);
+  lux_row = lrow;
   lv_obj_set_width(lrow, lv_pct(100)); lv_obj_set_height(lrow, 34); lv_obj_set_flex_grow(lrow, 0);
   style_plain_obj(lrow);
-  lbl_lux_val = L(lrow, 30, 4, &font_20, C_MUT, "Light sensor not connected");
+  lv_obj_set_hidden(lrow, true);
+  lbl_lux_val = L(lrow, 30, 4, &font_20, C_MUT, "");
   /* B4: fixed width for a per-second value — the lux text
    * changes length as the reading moves ("Now: 98 lx" vs
-   * "Now: 1024 lx" vs the not-connected line), and a
+   * "Now: 1024 lx"), and a
    * content-sized label re-ran its own layout on every change.
    * 260 px holds the longest form at font_20; CLIP, never
    * scroll, for a status readout. */
@@ -2325,7 +2309,7 @@ static void build_brightness(void) {
    * host frame's 1 px of slack said — the bench photo is the
    * authority. The footnote below keeps the full explanation. */
   name_cap(Llm(trow, 16, &font_body, C_TEXT, "Auto light"), 216);
-  make_toggle(trow, 240, 5, &tog_bauto, TG_BAUTO, "On");
+  make_toggle(trow, 240, 5, &S.bright_auto, TG_BAUTO, "On");
   Lfootnote(list,
       "A manual level set here turns auto off. Auto uses the TSL2591 light sensor when it is connected.");
   make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
@@ -2388,36 +2372,85 @@ static void build_volume(void) {
 }
 
 /* ================= WI-FI (provisioning, 2026-12-09) =================
- * The panel's Wi-Fi screen is REAL provisioning now (owner
- * requirement, 2026-12-05): the network is picked on this
- * screen, the password is typed on the panel keyboard
- * (SCR_WIFIPW), and credentials live only in NVS — the radio
- * work itself lives in src/net.cpp behind the globals in
- * net.h; this screen only reads state and issues requests.
+ * The panel's Wi-Fi screens are REAL provisioning (owner
+ * requirement, 2026-12-05): the network is picked on the panel,
+ * the password is typed on the panel keyboard (SCR_WIFIPW), and
+ * credentials live only in NVS — the radio work itself lives in
+ * src/net.cpp behind the globals in net.h; these screens only
+ * read state and issue requests.
  *
- * Layout (the usual scrollable list): the four stacked info
- * rows (Status / Network / Signal / IP), an error line that
- * appears after a failed attempt, the "Networks" action row
- * (Scan again / Change network), then one stacked row per
- * found network (pool of WIFI_SCAN_MAX, refilled by refresh
- * whenever net.cpp bumps g_scan_gen). Entering the screen
- * starts a scan by itself (nav_load_now, the load funnel). */
+ * Two screens (owner, 2026-12-10: the scan rows stacked under
+ * the status rows read as one cluttered page):
+ *  - SCR_WIFI: the four stacked info rows (Status / Network /
+ *    Signal / IP), an error line after a failed attempt, and
+ *    the "Networks" row that opens the list;
+ *  - SCR_WIFINETS: a "Scan again" row carrying the search
+ *    state, then one stacked row per found network (pool of
+ *    WIFI_SCAN_MAX, refilled whenever net.cpp bumps
+ *    g_scan_gen). Entering it starts a scan (nav_load_now).
+ * Picking a network returns to SCR_WIFI, which shows the
+ * attempt's outcome. */
 static char wifi_pw_target[33] = "";
+
+/* back to `idx` if it is on the back stack, else a plain back */
+static void go_back_to(int idx) {
+  for (int k = nav_sp - 1; k >= 0; k--) {
+    if (nav_stack[k] == idx) { nav_sp = k + 1; break; }
+  }
+  go_back();
+}
 
 static void wifi_net_row_cb(lv_event_t *e) {
   int i = (int)(intptr_t)lv_event_get_user_data(e);
-  if (i < 0 || i >= g_scan_count) return;
-  if (g_scan[i].secured) {
-    wifi_pw_open(g_scan[i].ssid);
+  if (i < 0 || i >= wifi_shown_count) return;
+  if (wifi_shown[i].secured) {
+    wifi_pw_open(wifi_shown[i].ssid);
     go(SCR_WIFIPW);
   } else {
-    net_request_connect(g_scan[i].ssid, "");
+    net_request_connect(wifi_shown[i].ssid, "");
+    go_back_to(SCR_WIFI);
   }
 }
-static void wifi_act_cb(lv_event_t *e) {
+static void wifi_networks_cb(lv_event_t *e) {
+  (void)e;
+  go(SCR_WIFINETS);
+}
+static void wifi_rescan_cb(lv_event_t *e) {
   (void)e;
   net_request_scan();
 }
+static constexpr int WIFI_SIGNAL_H = 17;
+
+/* Anchor the glyph at TOP_LEFT or TOP_RIGHT so the bars share a baseline. */
+static void sig_bars_make(lv_obj_t *parent, lv_align_t al, int x, int top, lv_obj_t *bars[4]) {
+  for (int b = 0; b < 4; b++) {
+    lv_obj_t *bar = lv_obj_create(parent);
+    style_plain_obj(bar);
+    lv_obj_set_clickable(bar, false);
+    int h = WIFI_SIGNAL_H - (3 - b) * 4;
+    lv_obj_set_size(bar, 4, h);
+    lv_obj_set_style_radius(bar, 1, 0);
+    lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(bar, C_DIM, 0);
+    int bx = (al == LV_ALIGN_TOP_RIGHT) ? x - (3 - b) * 6 : x + b * 6;
+    lv_obj_align(bar, al, bx, top + WIFI_SIGNAL_H - h);
+    bars[b] = bar;
+  }
+}
+static int signal_level(int rssi) {
+  return rssi == 0 ? 0 : rssi >= -55 ? 4 : rssi >= -67 ? 3 : rssi >= -75 ? 2 : 1;
+}
+static void sig_bars_set(lv_obj_t *const bars[4], int level) {
+  for (int b = 0; b < 4; b++) {
+    lv_color_t color = b < level ? C_TEXT : C_DIM;
+    if (bars[b] && !lv_color_eq(lv_obj_get_style_bg_color(bars[b], LV_PART_MAIN), color))
+      lv_obj_set_style_bg_color(bars[b], color, 0);
+  }
+}
+static void sig_bars_show(lv_obj_t *const bars[4], bool on) {
+  for (int b = 0; b < 4; b++) set_hidden_if(bars[b], !on);
+}
+
 static void build_wifi(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_WIFI] = scr;
@@ -2436,6 +2469,12 @@ static void build_wifi(void) {
     stack_name(r, rs[i].name);
     lv_obj_t *v = stack_value(r, rs[i].init);
     if (rs[i].val) *rs[i].val = v;
+    if (rs[i].val == &lbl_wifi_sig) {
+      /* the signal value is the bar glyph where the value text
+       * starts; "—" shows only while unconnected */
+      sig_bars_make(r, LV_ALIGN_TOP_LEFT, 16, STACK_VAL_Y + 3, wifi_sig_bar);
+      sig_bars_show(wifi_sig_bar, false);
+    }
   }
   /* the network name is the ONE clipped value in the UI
    * (owner, 2026-12-09): an SSID can run 32 chars, and this
@@ -2451,30 +2490,54 @@ static void build_wifi(void) {
   lv_label_set_long_mode(wifi_err_lbl, LV_LABEL_LONG_MODE_CLIP);
   lv_obj_set_hidden(wifi_err_lbl, true);
 
-  /* the action row: one row for both jobs — "Scan again" when
+  /* "Networks" opens the list screen: "Choose a network" when
    * unconnected, "Change network" when connected */
   lv_obj_t *ar = make_row(list, STACK_INFO_H);
   stack_name(ar, "Networks");
-  wifi_act_val = stack_value(ar, "Scan");
+  wifi_act_val = stack_value(ar, "Choose a network");
   row_chev(ar);
-  lv_obj_add_event_cb(ar, wifi_act_cb, LV_EVENT_CLICKED, nullptr);
+  lv_obj_add_event_cb(ar, wifi_networks_cb, LV_EVENT_CLICKED, nullptr);
+  Lfootnote(list,
+      "Credentials are stored only on this panel. The connection serves the weather by ZIP — there is still no Home Assistant link and no OTA.");
+  make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
+}
+static void build_wifinets(void) {
+  lv_obj_t *scr = lv_obj_create(NULL);
+  g_scr[SCR_WIFINETS] = scr;
+  style_screen_grad(scr);
+  make_menu_header(scr, "Networks", true);
+  lv_obj_t *list = make_list(scr);
 
-  /* scan-result rows: a fixed pool, hidden until refresh has
-   * results to show. The SSID line CLIPS (the sanctioned
-   * exception — a 32-char SSID has no second line here); the
-   * meta line carries signal + lock state as plain text. */
+  /* rescan row; its value line is the search state
+   * ("Searching..." / "N networks found") */
+  lv_obj_t *ar = make_row(list, STACK_INFO_H);
+  stack_name(ar, "Scan again");
+  wifi_scan_val = stack_value(ar, "Searching...");
+  lv_obj_add_event_cb(ar, wifi_rescan_cb, LV_EVENT_CLICKED, nullptr);
+
+  /* scan-result rows (owner, 2026-12-10): ONE compact line —
+   * the SSID in the regular-weight note font, cut with "..."
+   * when long, and a monochrome 4-bar signal glyph on the
+   * right. No dBm / secured text. The connected network's
+   * name is drawn in the accent colour. Fixed pool, hidden
+   * until refresh has results to show. */
+  constexpr int row_h = 46;
   for (int i = 0; i < WIFI_SCAN_MAX; i++) {
-    lv_obj_t *r = make_row(list, STACK_INFO_H);
-    wifi_row_ssid[i] = stack_name(r, "");
-    lv_label_set_long_mode(wifi_row_ssid[i], LV_LABEL_LONG_MODE_CLIP);
-    wifi_row_meta[i] = stack_value(r, "");
+    lv_obj_t *r = make_row(list, row_h);
+    lv_obj_t *l = lv_label_create(r);
+    lv_obj_set_style_text_font(l, F_NOTE, 0);
+    lv_obj_set_style_text_color(l, C_TEXT, 0);
+    lv_obj_set_size(l, 248, lv_font_get_line_height(F_NOTE));   /* one line: DOTS cuts */
+    lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
+    lv_label_set_text(l, "");
+    lv_obj_align(l, LV_ALIGN_LEFT_MID, 16, 0);
+    wifi_row_ssid[i] = l;
+    sig_bars_make(r, LV_ALIGN_TOP_RIGHT, -16, (row_h - WIFI_SIGNAL_H) / 2, wifi_row_bar[i]);
     wifi_rows[i] = r;
     lv_obj_set_hidden(r, true);
     lv_obj_add_event_cb(r, wifi_net_row_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
   }
-  Lfootnote(list,
-      "Credentials are stored only on this panel. The connection serves the weather by ZIP — there is still no Home Assistant link and no OTA.");
-  make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
+  make_bottom_bar(scr, 3);
 }
 
 /* ================= keypad screens (Wi-Fi password / ZIP) ====
@@ -2516,14 +2579,21 @@ static void style_keyboard(lv_obj_t *kb) {
    * fonts at key size. */
   lv_obj_set_style_text_font(kb, &lv_font_montserrat_20, LV_PART_ITEMS);
   lv_obj_set_style_text_color(kb, C_TEXT, LV_PART_ITEMS);
+  /* modifier keys (CHECKED in the maps): one step lighter than
+   * letters; without this the default theme paints them its own
+   * pale grey */
+  lv_obj_set_style_bg_color(kb, lv_color_hex(CARD_BD),
+                            (lv_style_selector_t)LV_PART_ITEMS | (lv_style_selector_t)LV_STATE_CHECKED);
+  lv_obj_set_style_text_color(kb, C_TEXT,
+                              (lv_style_selector_t)LV_PART_ITEMS | (lv_style_selector_t)LV_STATE_CHECKED);
   lv_obj_set_style_bg_color(kb, lv_color_hex(SEL_LIGHT),
                             (lv_style_selector_t)LV_PART_ITEMS | (lv_style_selector_t)LV_STATE_PRESSED);
   lv_obj_set_style_text_color(kb, lv_color_hex(ON_LIGHT),
                               (lv_style_selector_t)LV_PART_ITEMS | (lv_style_selector_t)LV_STATE_PRESSED);
 }
-static lv_obj_t *keypad_btn(lv_obj_t *scr, int x, const char *txt, lv_event_cb_t cb) {
+static lv_obj_t *keypad_btn(lv_obj_t *scr, int x, int y, const char *txt, lv_event_cb_t cb) {
   lv_obj_t *b = mk_btn(scr);
-  lv_obj_set_size(b, 136, 42); lv_obj_set_pos(b, x, 182);
+  lv_obj_set_size(b, 136, 42); lv_obj_set_pos(b, x, y);
   style_pill(b, C_CYAN_HEX);
   Lctr(b, &font_18, C_TEXT, txt);
   lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, nullptr);
@@ -2535,47 +2605,156 @@ static void pw_cancel_cb(lv_event_t *e) { (void)e; go_back(); }
 static void pw_connect_cb(lv_event_t *e) {
   (void)e;
   net_request_connect(wifi_pw_target, lv_textarea_get_text(pw_ta));
-  go_back();   /* back to the Wi-Fi screen, which shows progress */
+  go_back_to(SCR_WIFI);   /* past the list: the Wi-Fi screen shows the outcome */
 }
 static void pw_kb_event(lv_event_t *e) {
   if (lv_event_get_code(e) == LV_EVENT_READY) pw_connect_cb(e);
   else if (lv_event_get_code(e) == LV_EVENT_CANCEL) pw_cancel_cb(e);
 }
+
+/* Phone-style password keyboard (owner, 2026-12-10: the stock
+ * 12-column LVGL QWERTY gave ~22 px keys on this 320 px panel).
+ * Ten letters per row, modifiers moved to their own row, so a
+ * letter key is ~28x60 px with montserrat_24 labels and a
+ * popover on press. Widths are in row units (20 per row);
+ * hidden " " spacers give the a-row its half-key indent.
+ * Four pages: lower, upper, digits+common symbols, rest of
+ * printable ASCII — every character a WPA passphrase may
+ * contain is reachable. The page keys (shift up/down arrows,
+ * "abc", "123", "#+=") are handled in pw_kb_value_cb, which replaces LVGL's
+ * default handler so those labels are never typed. */
+#define KB_K   ((lv_buttonmatrix_ctrl_t)(LV_BUTTONMATRIX_CTRL_POPOVER | 2))
+#define KB_SP  ((lv_buttonmatrix_ctrl_t)(LV_BUTTONMATRIX_CTRL_HIDDEN | 1))
+#define KB_FN(w) ((lv_buttonmatrix_ctrl_t)(LV_BUTTONMATRIX_CTRL_CHECKED | \
+                  LV_BUTTONMATRIX_CTRL_NO_REPEAT | LV_BUTTONMATRIX_CTRL_CLICK_TRIG | (w)))
+#define KB_BSW(w) ((lv_buttonmatrix_ctrl_t)(LV_BUTTONMATRIX_CTRL_CHECKED | (w)))   /* keeps auto-repeat */
+#define KB_BS  KB_BSW(3)
+static const char * const pw_map_lc[] = {
+  "q", "w", "e", "r", "t", "y", "u", "i", "o", "p", "\n",
+  " ", "a", "s", "d", "f", "g", "h", "j", "k", "l", " ", "\n",
+  LV_SYMBOL_UP, "z", "x", "c", "v", "b", "n", "m", LV_SYMBOL_BACKSPACE, "\n",
+  "123", " ", LV_SYMBOL_OK, ""
+};
+static const char * const pw_map_uc[] = {
+  "Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P", "\n",
+  " ", "A", "S", "D", "F", "G", "H", "J", "K", "L", " ", "\n",
+  LV_SYMBOL_DOWN, "Z", "X", "C", "V", "B", "N", "M", LV_SYMBOL_BACKSPACE, "\n",
+  "123", " ", LV_SYMBOL_OK, ""
+};
+static const lv_buttonmatrix_ctrl_t pw_ctrl_letters[] = {
+  KB_K, KB_K, KB_K, KB_K, KB_K, KB_K, KB_K, KB_K, KB_K, KB_K,
+  KB_SP, KB_K, KB_K, KB_K, KB_K, KB_K, KB_K, KB_K, KB_K, KB_K, KB_SP,
+  KB_FN(3), KB_K, KB_K, KB_K, KB_K, KB_K, KB_K, KB_K, KB_BS,
+  KB_FN(4), (lv_buttonmatrix_ctrl_t)12, KB_FN(4)
+};
+static const char * const pw_map_num[] = {
+  "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "\n",
+  "-", "/", ":", ";", "(", ")", "$", "&", "@", "\"", "\n",
+  "#+=", ".", ",", "?", "!", "'", "_", LV_SYMBOL_BACKSPACE, "\n",
+  "abc", " ", LV_SYMBOL_OK, ""
+};
+static const char * const pw_map_sym[] = {
+  "[", "]", "{", "}", "#", "%", "^", "*", "+", "=", "\n",
+  "_", "\\", "|", "~", "<", ">", "`", "'", "\"", ",", "\n",
+  "123", ".", "?", "!", "@", "&", "$", LV_SYMBOL_BACKSPACE, "\n",
+  "abc", " ", LV_SYMBOL_OK, ""
+};
+static const lv_buttonmatrix_ctrl_t pw_ctrl_syms[] = {
+  KB_K, KB_K, KB_K, KB_K, KB_K, KB_K, KB_K, KB_K, KB_K, KB_K,
+  KB_K, KB_K, KB_K, KB_K, KB_K, KB_K, KB_K, KB_K, KB_K, KB_K,
+  /* 6 symbols (the dropped "*" / "-" live on the other page)
+   * so "#+=" / "123" get 4 units and are not clipped */
+  KB_FN(4), KB_K, KB_K, KB_K, KB_K, KB_K, KB_K, KB_BSW(4),
+  KB_FN(4), (lv_buttonmatrix_ctrl_t)12, KB_FN(4)
+};
+static void pw_kb_value_cb(lv_event_t *e) {
+  lv_obj_t *kb = (lv_obj_t *)lv_event_get_current_target(e);
+  uint32_t id = lv_buttonmatrix_get_selected_button(kb);
+  if (id == LV_BUTTONMATRIX_BUTTON_NONE) return;
+  const char *t = lv_buttonmatrix_get_button_text(kb, id);
+  if (!t) return;
+  if (strcmp(t, LV_SYMBOL_UP) == 0) lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_TEXT_UPPER);
+  else if (strcmp(t, LV_SYMBOL_DOWN) == 0 || strcmp(t, "abc") == 0) lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_TEXT_LOWER);
+  else if (strcmp(t, "123") == 0) lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_SPECIAL);
+  else if (strcmp(t, "#+=") == 0) lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_USER_2);
+  else lv_keyboard_def_event_cb(e);   /* letters, space, backspace, OK -> READY */
+}
+static lv_obj_t *pw_eye_lbl = nullptr;
+static void pw_eye_cb(lv_event_t *e) {
+  (void)e;
+  bool hidden = !lv_textarea_get_password_mode(pw_ta);
+  lv_textarea_set_password_mode(pw_ta, hidden);
+  lv_label_set_text(pw_eye_lbl, hidden ? LV_SYMBOL_EYE_OPEN : LV_SYMBOL_EYE_CLOSE);
+}
+
 void wifi_pw_open(const char *ssid) {
   snprintf(wifi_pw_target, sizeof(wifi_pw_target), "%s", ssid ? ssid : "");
   if (pw_ssid_lbl) lv_label_set_text(pw_ssid_lbl, wifi_pw_target);
-  if (pw_ta) lv_textarea_set_text(pw_ta, "");
+  if (pw_ta) {
+    lv_textarea_set_text(pw_ta, "");
+    lv_textarea_set_password_mode(pw_ta, true);   /* every entry starts masked */
+  }
+  if (pw_eye_lbl) lv_label_set_text(pw_eye_lbl, LV_SYMBOL_EYE_OPEN);
+  if (pw_kb) lv_keyboard_set_mode(pw_kb, LV_KEYBOARD_MODE_TEXT_LOWER);
 }
 static void build_wifipw(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_WIFIPW] = scr;
   style_screen_grad(scr);
   make_menu_header(scr, "Wi-Fi password", true);
-  pw_ssid_lbl = LctrW(scr, 16, 84, 288, F_BODY, C_TEXT, "");
+  /* upper part: SSID 90, field 120..166, pills 182..224; the
+   * keyboard sits on the bottom edge, 270..480 (keys ~46 px
+   * tall: the 61 px keys of the first cut were too much grey
+   * around the letters — owner, 2026-12-10) */
+  pw_ssid_lbl = LctrW(scr, 16, 90, 288, F_BODY, C_TEXT, "");
   lv_label_set_long_mode(pw_ssid_lbl, LV_LABEL_LONG_MODE_CLIP);
   lv_obj_set_style_text_align(pw_ssid_lbl, LV_TEXT_ALIGN_CENTER, 0);
   pw_ta = lv_textarea_create(scr);
-  lv_obj_set_size(pw_ta, 288, 48); lv_obj_set_pos(pw_ta, 16, 118);
+  lv_obj_set_size(pw_ta, 288, 46); lv_obj_set_pos(pw_ta, 16, 120);
   lv_textarea_set_one_line(pw_ta, true);
   lv_textarea_set_password_mode(pw_ta, true);
   lv_textarea_set_max_length(pw_ta, 63);
   style_keypad_ta(pw_ta);
+  lv_obj_set_style_pad_right(pw_ta, 52, LV_PART_MAIN);   /* room for the eye */
   lv_textarea_set_placeholder_text(pw_ta, "Password");
-  keypad_btn(scr, 16, "Cancel", pw_cancel_cb);
-  keypad_btn(scr, 168, "Connect", pw_connect_cb);
+  /* show/hide toggle over the field's right end (owner,
+   * 2026-12-10); a sibling, not a child, so the textarea's
+   * scrolling never moves it */
+  lv_obj_t *eye = mk_btn(scr);
+  lv_obj_set_size(eye, 48, 46); lv_obj_set_pos(eye, 256, 120);
+  lv_obj_set_style_bg_opa(eye, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(eye, 0, 0);
+  press_feedback(eye);
+  pw_eye_lbl = Lctr(eye, &lv_font_montserrat_24, C_TEXT, LV_SYMBOL_EYE_OPEN);
+  lv_obj_add_event_cb(eye, pw_eye_cb, LV_EVENT_CLICKED, nullptr);
+  keypad_btn(scr, 16, 182, "Cancel", pw_cancel_cb);
+  keypad_btn(scr, 168, 182, "Connect", pw_connect_cb);
   lv_obj_t *kb = lv_keyboard_create(scr);
   pw_kb = kb;
-  lv_obj_set_size(kb, 320, 238);
+  lv_obj_set_size(kb, 320, 210);
   /* The keyboard constructor leaves LV_ALIGN_BOTTOM_MID on
    * the object, which turns a later set_pos() into an OFFSET
    * from the bottom edge — the keyboard landed at y=484,
    * fully off-screen (host-render catch, 2026-12-09). Pin
    * the align to TOP_LEFT first, then place it. */
   lv_obj_set_align(kb, LV_ALIGN_TOP_LEFT);
-  lv_obj_set_pos(kb, 0, 242);
-  lv_keyboard_set_textarea(kb, pw_ta);
+  lv_obj_set_pos(kb, 0, 270);
+  lv_keyboard_set_map(kb, LV_KEYBOARD_MODE_TEXT_LOWER, pw_map_lc, pw_ctrl_letters);
+  lv_keyboard_set_map(kb, LV_KEYBOARD_MODE_TEXT_UPPER, pw_map_uc, pw_ctrl_letters);
+  lv_keyboard_set_map(kb, LV_KEYBOARD_MODE_SPECIAL, pw_map_num, pw_ctrl_syms);
+  lv_keyboard_set_map(kb, LV_KEYBOARD_MODE_USER_2, pw_map_sym, pw_ctrl_syms);
   lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_TEXT_LOWER);
+  lv_keyboard_set_popovers(kb, true);
+  lv_keyboard_set_textarea(kb, pw_ta);
+  /* our handler owns the page keys; the stock one would type
+   * "ABC" / "123" / "#+=" into the field */
+  lv_obj_remove_event_cb(kb, lv_keyboard_def_event_cb);
+  lv_obj_add_event_cb(kb, pw_kb_value_cb, LV_EVENT_VALUE_CHANGED, nullptr);
   style_keyboard(kb);
+  lv_obj_set_style_pad_all(kb, 4, LV_PART_MAIN);
+  lv_obj_set_style_pad_row(kb, 6, LV_PART_MAIN);
+  lv_obj_set_style_pad_column(kb, 3, LV_PART_MAIN);
+  lv_obj_set_style_text_font(kb, &lv_font_montserrat_24, LV_PART_ITEMS);
   lv_obj_add_event_cb(kb, pw_kb_event, LV_EVENT_ALL, nullptr);
 }
 
@@ -2599,8 +2778,8 @@ static void zip_kb_event(lv_event_t *e) {
  * phone-pad style; the keyboard's built-in handler turns
  * LV_SYMBOL_BACKSPACE into a delete and LV_SYMBOL_OK into
  * LV_EVENT_READY, which zip_kb_event routes to the same save
- * as the Save pill. The Wi-Fi password keyboard keeps the
- * full stock QWERTY maps — this map is the ZIP screen's own. */
+ * as the Save pill. The Wi-Fi password keyboard has its own
+ * phone-style maps (pw_map_*); this map is the ZIP screen's own. */
 static const char * const zip_kb_map[] = {
   "1", "2", "3", "\n",
   "4", "5", "6", "\n",
@@ -2633,8 +2812,8 @@ static void build_zip(void) {
    * blinking cursor; the caption above ("Weather for this
    * ZIP code") already says what the field is. style_keypad_ta
    * leaves the placeholder blank; nothing re-adds one here. */
-  keypad_btn(scr, 16, "Cancel", zip_cancel_cb);
-  keypad_btn(scr, 168, "Save", zip_save_cb);
+  keypad_btn(scr, 16, 182, "Cancel", zip_cancel_cb);
+  keypad_btn(scr, 168, 182, "Save", zip_save_cb);
   lv_obj_t *kb = lv_keyboard_create(scr);
   zip_kb = kb;
   lv_obj_set_size(kb, 320, 238);
@@ -2674,11 +2853,11 @@ static void build_settings(void) {
 
   lv_obj_t *tn = make_line_row(list, 54);
   name_cap(Llm(tn, 16, &font_body, C_TEXT, "Night mode"), 216);
-  make_toggle(tn, 240, 5, &tog_night, TG_NIGHT, "On");
+  make_toggle(tn, 240, 5, &S.night_mode, TG_NIGHT, "On");
 
   lv_obj_t *ts = make_line_row(list, 54);
   name_cap(Llm(ts, 16, &font_body, C_TEXT, "Touch sounds"), 216);
-  make_toggle(ts, 240, 5, &tog_snd, TG_SND, "Off");
+  make_toggle(ts, 240, 5, &S.snd_touch, TG_SND, "Off");
 
   lv_obj_t *rv = make_row(list, STACK_INFO_H);
   /* "Volume", the master volume (owner, 2026-12-09): a
@@ -2695,7 +2874,7 @@ static void build_settings(void) {
 
   lv_obj_t *tp2 = make_line_row(list, 54);
   name_cap(Llm(tp2, 16, &font_body, C_TEXT, "PIN lock"), 216);
-  make_toggle(tp2, 240, 5, &tog_pin, TG_PIN, "Off");
+  make_toggle(tp2, 240, 5, &S.pin_enabled, TG_PIN, "Off");
 
   lv_obj_t *rp = make_row(list, 54);
   Llm(rp, 16, &font_body, C_TEXT, "Change PIN");
@@ -3019,6 +3198,7 @@ bool build_all_screens(void) {
     {SCR_PIN, build_pin},           {SCR_VOICE, build_voice},
     {SCR_DOOR, build_door},
     {SCR_WIFIPW, build_wifipw},     {SCR_ZIP, build_zip},
+    {SCR_WIFINETS, build_wifinets},
   };
   for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
     steps[i].fn();
@@ -3066,14 +3246,8 @@ static void num_show(NumAnim *n, int target, bool snap) {
 
 /* ================= the DISPLAYED profile (owner rules,
  * 2026-12-09) =================
- * What the panel calls the active comfort profile is DERIVED,
- * never read from the stored selection: S.active_profile now
- * only records the last explicit pick (it persists, and
- * apply_profile() still writes it), but every display — the
- * main-screen profile name, the Comfort cards' marks, the
- * System screen's Comfort Setting pill and picker — computes
- * its value here, so the stored flag and the shown one can
- * never disagree. Derivation, in order:
+ * The active comfort profile is derived from the mode and live
+ * setpoints, not persisted as a separate selection. In order:
  *   (vacation on -> "Vacation"; the call sites keep that
  *    short-circuit, as before — it is not part of this value)
  *   mode is not Auto (Heat / Cool / Off)        -> Manual
@@ -3155,7 +3329,7 @@ void refresh_ui(bool force) {
     mix((tsl_ok && isfinite(luxv)) ? (long)lroundf(luxv) : -1L);
     mix(m); mix(eh); mix(ec); mix(S.fan_mode); mix(S.circ_min);
     mix(run_state + 1); mix(fan_running ? 1 : 0);
-    mix(S.active_profile); mix(S.profiles_on); mix(S.vac_on);
+    mix(S.profiles_on); mix(S.vac_on);
     mix(S.vac_days); mix(S.vac_h); mix(S.vac_c);
     mix(S.home_h); mix(S.home_c); mix(S.away_h); mix(S.away_c);
     mix(S.sleep_h); mix(S.sleep_c);
@@ -3177,15 +3351,28 @@ void refresh_ui(bool force) {
      * signature — otherwise the gate would sit on stale
      * labels until the 30 s age cap. Strings fold in as a
      * cheap character hash. */
-    mix(g_wifi_state); mix(g_scan_gen); mix(g_scan_count);
-    mix(g_wifi_rssi);
-    { const char *p; long h = 0;
-      for (p = g_wifi_ssid; *p; p++) h = h * 33 + (unsigned char)*p;
-      mix(h);
-      h = 0; for (p = g_wx_zip; *p; p++) h = h * 33 + (unsigned char)*p;
-      mix(h);
-      h = 0; for (p = g_wx.place; *p; p++) h = h * 33 + (unsigned char)*p;
-      mix(h); }
+    /* unsigned folding: the old signed `long h = h*33 + c`
+     * overflowed on long strings (UB) */
+    { auto mix_str = [&sig](const char *p) {
+        for (; *p; p++) sig = sig * 33UL + (unsigned char)*p;
+        sig = sig * 131UL + 1UL;   /* terminator: "ab"+"c" != "a"+"bc" */
+      };
+      if (act == g_scr[SCR_WIFI] || act == g_scr[SCR_WIFINETS] ||
+          act == g_scr[SCR_ABOUT] || act == g_scr[SCR_MENU]) {
+        mix(g_wifi_connected);
+        mix_str(g_wifi_ssid);
+      }
+      if (act == g_scr[SCR_WIFI]) {
+        mix(signal_level(g_wifi_rssi));
+        mix_str(g_wifi_err);
+      }
+      if (act == g_scr[SCR_WIFI] || act == g_scr[SCR_ABOUT]) mix_str(g_wifi_ip);
+      if (act == g_scr[SCR_WIFINETS]) {
+        mix(g_wifi_state);
+        mix(g_scan_gen);
+        mix(g_scan_failed);
+      }
+      mix_str(g_wx_zip); mix_str(g_wx.place); }
     mix(g_wx.has ? 1 : 0); mix((long)lroundf(g_wx.temp_f));
     mix(g_wx.code); mix(g_wx.hi_f); mix(g_wx.lo_f);
     g_age++;
@@ -3403,7 +3590,6 @@ void refresh_ui(bool force) {
     set_text_if(sch_day, buf);
     snprintf(buf, sizeof(buf), "Evening · 17:30–24:00 · %d° / %d°", S.eve_h, S.eve_c);
     set_text_if(sch_eve, buf);
-    /* "today" highlight needs a clock — kTimeValid is false, skipped. */
     {
       static const char *pn[3] = {"Day", "Evening", "Night"};
       int ph = (S.prof_edit == 0) ? S.day_h : (S.prof_edit == 1) ? S.eve_h : S.night_h;
@@ -3468,8 +3654,8 @@ void refresh_ui(bool force) {
   }
   if (act == g_scr[SCR_BRIGHTNESS] || act == g_scr[SCR_VOLUME] || act == g_scr[SCR_MENU]) {
     /* ---------- BRIGHTNESS / VOLUME ---------- */
+    set_hidden_if(lux_row, !tsl_ok);
     if (tsl_ok) { snprintf(buf, sizeof(buf), "Now: %.0f lx", luxv); set_text_if(lbl_lux_val, buf); }
-    else set_text_if(lbl_lux_val, "Light sensor not connected");
     /* rounded percent: bright_man is a float fraction and the
      * plain (int) cast shows 69 for a stored 70 (0.7f * 100 is
      * just under 70); the stepper label and the Settings value
@@ -3489,59 +3675,84 @@ void refresh_ui(bool force) {
         lv_slider_get_value(vol_slider) != S.vol_pct)
       lv_slider_set_value(vol_slider, S.vol_pct, LV_ANIM_OFF);
   }
-  if (act == g_scr[SCR_WIFI] || act == g_scr[SCR_ABOUT] || act == g_scr[SCR_MENU]) {
-    /* ---------- WI-FI / ABOUT (live radio state, net.cpp) ---------- */
-    int wst = g_wifi_state;
-    bool conn = (wst == WIFI_UI_CONNECTED || wst == WIFI_UI_CONNECTED_LIST);
-    /* Status is BINARY (owner, 2026-12-09): "Connected" or
-     * "Not connected", never a narration of the radio's
-     * intermediate states. A failed attempt still gets its
-     * plain-language error line below (PR #19 behavior); the
-     * Status row itself does not carry it. */
-    set_text_if(lbl_wifi_status, conn ? "Connected" : "Not connected");
-    set_text_if(lbl_wifi_ssid, conn ? g_wifi_ssid : "—");
-    if (conn) { snprintf(buf, sizeof(buf), "%d dBm", g_wifi_rssi); set_text_if(lbl_wifi_sig, buf); }
-    else set_text_if(lbl_wifi_sig, "—");
-    set_text_if(lbl_wifi_ip, conn ? g_wifi_ip : "—");
-    set_text_if(menu_val_wifi, conn ? g_wifi_ssid : "Not connected");
-    set_text_if(about_ip, conn ? g_wifi_ip : "—");
+  if (act == g_scr[SCR_MENU])
+    set_text_if(menu_val_wifi, g_wifi_connected ? g_wifi_ssid : "Not connected");
+  if (act == g_scr[SCR_ABOUT]) {
+    set_text_if(about_ip, g_wifi_connected ? g_wifi_ip : "—");
     set_text_if(about_ver, PANEL_FW_VERSION_TEXT);
-    {
-      uint32_t s = g_uptime_s;
-      if (s >= 86400) snprintf(buf, sizeof(buf), "%lu d %lu h", s / 86400, (s % 86400) / 3600);
-      else if (s >= 3600) snprintf(buf, sizeof(buf), "%lu h %lu min", s / 3600, (s % 3600) / 60);
-      else snprintf(buf, sizeof(buf), "%lu min", s / 60);
-      set_text_if(about_up, buf);
-    }
+    uint32_t s = g_uptime_s;
+    if (s >= 86400) snprintf(buf, sizeof(buf), "%lu d %lu h", s / 86400, (s % 86400) / 3600);
+    else if (s >= 3600) snprintf(buf, sizeof(buf), "%lu h %lu min", s / 3600, (s % 3600) / 60);
+    else snprintf(buf, sizeof(buf), "%lu min", s / 60);
+    set_text_if(about_up, buf);
   }
   if (act == g_scr[SCR_WIFI]) {
-    /* ---------- WI-FI screen dynamics (provisioning) ---------- */
-    int wst = g_wifi_state;
-    bool conn = (wst == WIFI_UI_CONNECTED || wst == WIFI_UI_CONNECTED_LIST);
-    /* No scan originates here anymore: the search starts on
-     * screen ENTRY (nav_load_now) or from the "Networks" row.
-     * A FAILED state is left alone so its error (and the
-     * user's place) survives until he acts. */
-    bool show_err = (wst == WIFI_UI_FAILED) && g_wifi_err[0] != 0;
+    const bool conn = g_wifi_connected;
+    set_text_if(lbl_wifi_status, conn ? "Connected" : "Not connected");
+    set_text_if(lbl_wifi_ssid, conn ? g_wifi_ssid : "—");
+    set_text_if(lbl_wifi_sig, conn ? "" : "—");
+    sig_bars_show(wifi_sig_bar, conn);
+    if (conn) sig_bars_set(wifi_sig_bar, signal_level(g_wifi_rssi));
+    set_text_if(lbl_wifi_ip, conn ? g_wifi_ip : "—");
+    bool show_err = g_wifi_err[0] != 0;
     set_hidden_if(wifi_err_lbl, !show_err);
     if (show_err) set_text_if(wifi_err_lbl, g_wifi_err);
     /* the action row always names the action (owner,
      * 2026-12-09: no state narration anywhere on this screen) */
-    set_text_if(wifi_act_val, conn ? "Change network" : "Scan again");
-    /* refill the result rows once per result set */
-    static int wifi_rows_gen = -1;
-    if (wifi_rows_gen != g_scan_gen) {
-      wifi_rows_gen = g_scan_gen;
-      for (int i = 0; i < g_scan_count && i < WIFI_SCAN_MAX; i++) {
-        set_text_if(wifi_row_ssid[i], g_scan[i].ssid);
-        snprintf(buf, sizeof(buf), "%d dBm · %s", g_scan[i].rssi,
-                 g_scan[i].secured ? "secured" : "open");
-        set_text_if(wifi_row_meta[i], buf);
+    set_text_if(wifi_act_val, conn ? "Change network" : "Choose a network");
+  }
+  if (act == g_scr[SCR_WIFINETS]) {
+    /* ---------- WI-FI network list ---------- */
+    int wst = g_wifi_state;
+    bool conn = g_wifi_connected;
+    /* refill the rows (and the W4 copy the taps read) once per
+     * result set; the previous list stays up while a rescan runs */
+    static uint32_t wifi_rows_gen = UINT32_MAX;
+    static bool wifi_rows_conn = false;
+    static char wifi_rows_ssid[33] = "";
+    uint32_t gen = g_scan_gen;
+    if (wifi_rows_gen != gen || wifi_rows_conn != conn ||
+        strcmp(wifi_rows_ssid, g_wifi_ssid) != 0) {
+      wifi_rows_gen = gen;
+      wifi_rows_conn = conn;
+      snprintf(wifi_rows_ssid, sizeof(wifi_rows_ssid), "%s", g_wifi_ssid);
+      int n = g_scan_count;
+      if (n < 0) n = 0;
+      if (n > WIFI_SCAN_MAX) n = WIFI_SCAN_MAX;
+      /* one row per SSID (mesh / multi-AP networks repeat it),
+       * keeping the strongest signal */
+      int m = 0;
+      for (int i = 0; i < n; i++) {
+        const ScanNet &sn = g_wifi_scan_list[i];
+        int k = 0;
+        while (k < m && strcmp(wifi_shown[k].ssid, sn.ssid) != 0) k++;
+        if (k == m) wifi_shown[m++] = sn;
+        else if (sn.rssi > wifi_shown[k].rssi) wifi_shown[k] = sn;
       }
+      n = m;
+      wifi_shown_count = n;
+      for (int i = 0; i < n; i++) {
+        set_text_if(wifi_row_ssid[i], wifi_shown[i].ssid);
+        bool cur = conn && strcmp(wifi_shown[i].ssid, g_wifi_ssid) == 0;
+        lv_color_t color = cur ? C_CYAN : C_TEXT;
+        if (!lv_color_eq(lv_obj_get_style_text_color(wifi_row_ssid[i], LV_PART_MAIN), color))
+          lv_obj_set_style_text_color(wifi_row_ssid[i], color, 0);
+        sig_bars_set(wifi_row_bar[i], signal_level(wifi_shown[i].rssi));
+      }
+      for (int i = 0; i < WIFI_SCAN_MAX; i++)
+        set_hidden_if(wifi_rows[i], i >= wifi_shown_count);
     }
-    bool show_list = g_scan_count > 0 && wst != WIFI_UI_CONNECTED;
-    for (int i = 0; i < WIFI_SCAN_MAX; i++)
-      set_hidden_if(wifi_rows[i], !(show_list && i < g_scan_count));
+    if (wst == WIFI_UI_SCANNING) {
+      set_text_if(wifi_scan_val, "Searching...");
+    } else if (g_scan_failed) {
+      set_text_if(wifi_scan_val, "Scan failed");
+    } else if (wifi_shown_count == 0) {
+      set_text_if(wifi_scan_val, "No networks found");
+    } else {
+      snprintf(buf, sizeof(buf), "%d network%s found", wifi_shown_count,
+               wifi_shown_count == 1 ? "" : "s");
+      set_text_if(wifi_scan_val, buf);
+    }
   }
   if (act == g_scr[SCR_WEATHER]) {
     /* ---------- WEATHER (Open-Meteo via net.cpp) ---------- */

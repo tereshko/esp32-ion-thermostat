@@ -8,21 +8,31 @@ everything else: the hardware as it actually is, the measurements, the
 PCB state, the readability research, the UI decisions that are not
 already written in the code, and the December 2026 SPI investigation.
 
-## 1. Bench board — the ESP32-S3 clone, and the flash that isn't
+## 1. Bench board — the ESP32-S3 clone, and the flash that is
 
 Board №1 (the bench board): a GlobalGo ESP32-S3 dev-board clone,
-MAC c4:9e:7e:3b:43:0c, marked **N16R8** (which claims 16 MB flash /
-8 MB PSRAM).
+MAC c4:9e:7e:3b:43:0c, marked **N16R8** (16 MB flash / 8 MB PSRAM).
 
-- **The real flash is 8 MB, proven by the bootloader** — the chip
-  reports 8 MB regardless of the N16R8 silkscreen. The PSRAM is an
-  honest 8 MB octal. `panel-fw/platformio.ini` therefore carries
-  `board_upload.flash_size = 8MB` with a custom partition table that
-  has no OTA slots; flashing a 16 MB layout would corrupt the FS.
+- **The flash really is 16 MB** (revised 2026-12-10, overturning
+  the 2026-12-07 conclusion): `esptool flash-id` reports Boya
+  0x68/0x4018, "Detected flash size: 16MB", and reads past 8 MB
+  return erased flash, not a wrap-around mirror. The 2026-12-07
+  boot loop ("partition 3 … exceeds flash chip size 0x800000") was
+  a config bug: only `board_build.flash_size` had been raised,
+  but the bootloader header size comes from
+  `board_upload.flash_size` (8 MB default for
+  esp32-s3-devkitc-1) — the header declared 8 MB, so the 16 MB
+  partition table failed verification. Rule: **all three keys
+  must agree** (`board_upload.flash_size`,
+  `board_build.flash_size`, partition table); verify with
+  `esptool image-info` or byte 3 at 0x0 (0x4f = 16 MB). The PSRAM
+  is an honest 8 MB octal. `panel-fw` runs the 16 MB layout
+  (`default_16MB.csv`); NVS did not move, settings survived.
 - Board №2 (same order) is **unverified** — assume nothing about it
-  until its bootloader says so.
-- A refund for the mislabelled flash was requested from the
-  AliExpress seller (2026-12-07).
+  until its flash-id says so.
+- A refund for the supposedly mislabelled flash was requested from
+  the AliExpress seller (2026-12-07) on the since-overturned
+  evidence.
 - Sourcing conclusion (2026-12-08, owner): when an honest board is
   bought, buy on provenance, not on spec-sheet numbers — the clone
   does its job; what failed was the label.
@@ -327,3 +337,31 @@ configuration (40 MHz, −Os); one traffic source was removed by design
 animation behaviour the owner approved as the motion reference
 (picker feel, transitions, list physics, rolling digits). Approved,
 not implemented — see `OPEN-ITEMS.md`.
+
+## 10. The `g_scan` ROM-symbol collision (2026-12-10) — naming rule
+
+The deterministic Wi-Fi scan panic (LoadStoreAlignment,
+`EXCVADDR 0x3fcea101`, identical across builds and heap states)
+was not heap exhaustion, brownout, weather concurrency, or stack
+size — all ruled out by bench tests. The scan-results array in
+`panel-fw/src/net.cpp` was named `g_scan`, and the ESP32-S3 ROM
+linker script pins `g_scan = 0x3fcef854` — the Wi-Fi driver's own
+scan state, referenced by `libnet80211.a`. A script assignment
+silently wins over a project definition: no linker error, no
+warning, `nm` showed `3fcef854 A g_scan`. Our array physically
+overlapped driver state; every finished scan wrote SSIDs over it
+and the driver wrote back into the array. Whatever touched the
+corruption first panicked, which is why the backtraces pointed at
+heap locks, `String`, printf and stack checks — symptoms, never
+the cause. Renaming to `g_wifi_scan_list` fixed it (31 scans,
+0 panics on the bench); full account in
+`FIRMWARE-REVIEW-2026-12-10.md`.
+
+**Rule:** a project global must never share a name with a symbol
+the ROM linker scripts pin to an address. This is enforced, not
+remembered: `panel-fw/tools/check_rom_symbols.py` runs as a
+PlatformIO `post:` extra script and fails the build on any clash
+between globals defined in `src/` and address symbols in the
+framework's `*.ld` files. When a crash's fault address and PC are
+bit-identical across builds with different memory layouts, suspect
+a deterministic aliasing bug like this before memory pressure.

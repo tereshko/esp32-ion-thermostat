@@ -15,9 +15,8 @@ written directly on LovyanGFX + LVGL.
 
 ## Hardware
 
-- ESP32-S3 dev board (module marked **N16R8**; the flash chip is
-  8 MB — bootloader-verified, see the flash-size note below —
-  with 8 MB octal PSRAM)
+- ESP32-S3 **N16R8** dev board (16 MB quad flash — verified by
+  esptool, see the flash-size note below — with 8 MB octal PSRAM)
 - ST7796 320x480 SPI display module (MSP3526 class), portrait,
   80 MHz SPI by design (currently set to 40 MHz — diagnostic, see
   the stack note below)
@@ -37,12 +36,19 @@ Pin map and wiring notes: see [`../docs/PANEL.md`](../docs/PANEL.md).
 - Nunito fonts (baked with lv_font_conv, `--no-compress`), Material
   Icons glyphs for icons
 
+The firmware builds from the checked-in bitmap fonts in [`src/fonts/`](src/fonts/).
+The Nunito and Material TTFs in [`tools/fonts/`](tools/fonts/) are retained
+for font regeneration only.
+
 Display output defaults to the **esp_lcd SPI DMA** path with an
 **asynchronous flush** (`PANEL_FLUSH_ASYNC 1` in `src/main.cpp`):
 two 20-line draw buffers let LVGL render the next strip while
 the previous one is still clocking out; setting the flag to `0`
-restores the serialized flush (each strip waits for its own DMA
-completion before LVGL may reuse the buffer). The SPI clock is
+restores the serialized flush. Neither path returns a DMA-owned buffer
+to LVGL without completion. A lost completion or ambiguous color
+submission logs the failure and restarts the panel; failure to set
+the address window before any color submission drops only that strip.
+The SPI clock is
 `PANEL_LCD_SPI_HZ` in `src/main.cpp`: the design value is
 **80 MHz** (owner's decision 2026-12-07, shipped since Build 1a),
 but the tree currently carries **40 MHz** as a diagnostic step in
@@ -73,22 +79,22 @@ see `include/lv_conf.h`).
 ## Build
 
 1. Install PlatformIO.
-2. Copy `include/secrets.h.example` to `include/secrets.h`. The
-   current build has no network features and consumes no secrets;
-   the file is reserved for the planned network build. `secrets.h`
-   is git-ignored — never commit real credentials.
-3. Build and flash over USB:
+2. Build and flash over USB (no credentials file is needed):
 
    ```
    pio run
    pio run -t upload
    ```
 
-The partition table is `default_8MB.csv`. Flash size note: the bench
-board's chip is 8 MB — bootloader-verified 2026-12-07 (a 16 MB
-partition table failed verification against flash chip size
-0x800000 and the board boot-looped). The module marking says
-N16R8 (16 MB) — trust the bootloader, not the marking.
+The partition table is `default_16MB.csv`. Flash size note
+(2026-12-10): esptool `flash-id` reports 16 MB (Boya 0x68/0x4018),
+and reads past 8 MB return erased flash rather than a mirror of
+the start. The 2026-12-07 boot loop ("partition 3 ... exceeds flash
+chip size 0x800000") came from raising only `board_build.flash_size`
+— the bootloader header takes its size from
+`board_upload.flash_size`, which defaulted to 8 MB. Keep all three
+keys (`board_upload.flash_size`, `board_build.flash_size`,
+`board_build.partitions`) in agreement.
 
 By design this build has **no OTA and no Home Assistant link**:
 flashing is by USB and all state lives on the panel (NVS).
@@ -101,6 +107,38 @@ namespace `netcfg`, and are never compiled in) and the
 enter the ZIP on the Weather screen and the panel shows the
 current conditions there and on the main screen, refreshed
 every 30 minutes while connected.
+
+Scan requests wait for the active connect or weather operation.
+Networks keeps the previous results on a scan error. Wi-Fi setup
+uses RAM-only driver storage, waits for disconnect without blocking on
+it in the UI loop, and retries the last working pair after an outage.
+Only a successful connection can change the stored credential blob.
+RSSI is sampled once per second; IP is updated on connection/IP events.
+A finished scan refreshes the visible list without waiting for the
+one-second UI refresh.
+
+Weather validates the expected JSON sections and rejects malformed or
+oversized bodies. Changing ZIP clears the old location's forecast.
+The fetch task is separate from the UI; HTTP timeouts are per phase
+or inactivity, not an absolute end-to-end deadline.
+
+Settings retain their NVS keys and are saved on the existing idle
+schedule, but only changed keys are written. A failed key stays dirty
+for retry; changing the filter counter alone no longer writes other
+settings. The obsolete `aprof` key is left untouched for rollback.
+
+## Validation
+
+Run the host tests with `sh tests/run.sh` from the repository root.
+To also test the weather parser, set `CJSON_SOURCE_DIR` to a host copy
+of cJSON v1.7.19 (the SDK version), containing `cJSON.c` and `cJSON.h`.
+
+On the panel, use `[perf]` for redraw/handler timing and `[hb]` for
+free bytes and largest free block by memory capability (internal, DMA,
+PSRAM). Repeated scans, failed connections, and screen navigation should
+not cause a persistent decline after the panel has warmed up. Compare
+the same scripted navigation on each build; PNG rendering checks layout,
+not latency or DMA timing.
 
 ## PIN
 

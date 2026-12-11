@@ -6,8 +6,8 @@
  *   1. Wi-Fi provisioning FROM THE PANEL SCREEN (owner rule,
  *      2026-12-05): scan on the Wi-Fi screen, pick a network,
  *      type the password on the panel keyboard. Credentials
- *      live ONLY in NVS (Preferences namespace "netcfg", keys
- *      "ssid" / "pass") and are never compiled in.
+ *      persist only as the "cred" blob in NVS namespace "netcfg".
+ *      The old "ssid" / "pass" keys are read for migration.
  *   2. Weather by ZIP code (NVS key "zip" in the same
  *      namespace) from Open-Meteo — free, no API key.
  *
@@ -16,8 +16,8 @@
  * housekeeping ticks). Nothing here touches LVGL; the UI reads
  * the plain globals below in refresh_ui() and issues commands
  * through the net_request_*() functions. Scans and connects
- * use the Arduino WiFi async APIs, so the UI never blocks on
- * the radio; the weather fetch's HTTPS GETs are blocking by
+ * use ESP-IDF scan events and Arduino STA status; switching
+ * networks waits for disconnect across loop passes. Weather GETs are blocking by
  * nature, so they run in a dedicated task on the other core
  * (see net.cpp) and only their results cross into the
  * globals below.
@@ -40,9 +40,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-/* ---------------- Wi-Fi UI state ----------------
- * One variable the whole UI reads. Transitions are driven by
- * net.cpp's state machine; the UI only requests actions. */
+/* ---------------- Wi-Fi UI state ---------------- */
 enum WifiUiState {
   WIFI_UI_IDLE = 0,     /* radio on, not connected, nothing listed */
   WIFI_UI_SCANNING,     /* an async scan is running */
@@ -54,9 +52,10 @@ enum WifiUiState {
   WIFI_UI_FAILED        /* last attempt failed; g_wifi_err says
                          * why, the scan list stays under it */
 };
-extern volatile int g_wifi_state;   /* WifiUiState */
+extern int g_wifi_state;            /* WifiUiState */
 
-/* Connected-network facts (valid while CONNECTED*). */
+/* Live link facts, independent of the current UI operation. */
+extern bool g_wifi_connected;
 extern char g_wifi_ssid[33];
 extern char g_wifi_ip[16];
 extern int  g_wifi_rssi;            /* dBm, 0 = unknown */
@@ -69,11 +68,17 @@ struct ScanNet {
   int  rssi;            /* dBm */
   bool secured;
 };
-extern ScanNet g_scan[WIFI_SCAN_MAX];
-extern volatile int g_scan_count;
+/* NOT "g_scan": the ESP32-S3 ROM linker script defines g_scan
+ * (the Wi-Fi driver's scan state), and the linker placed a global
+ * of that name on top of it — every finished scan overwrote the
+ * driver's state and crashed the panel (2026-12-10).
+ * tools/check_rom_symbols.py fails the build on such clashes. */
+extern ScanNet g_wifi_scan_list[WIFI_SCAN_MAX];
+extern int g_scan_count;
+extern bool g_scan_failed;
 /* Bumped whenever the result set is replaced, so refresh_ui
  * can refill the on-screen rows exactly once per new set. */
-extern volatile int g_scan_gen;
+extern uint32_t g_scan_gen;
 
 /* ---------------- weather ---------------- */
 struct WeatherData {
