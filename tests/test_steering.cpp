@@ -178,6 +178,80 @@ TEST(steer_off_reset_is_mode_aware) {
   }
 }
 
+TEST(steer_thresholds_defaults_match_old_law) {
+  // The parameterized overload with (0.7, 0.3) is exactly the
+  // original law at every boundary.
+  const float t = 73.0f;
+  auto next_p = [](int state, float sensor, float target) {
+    return steer_next_state(state, sensor, target, -1, -1, 71, 0.7f, 0.3f);
+  };
+  CHECK_EQ(next_p(kSteerIdle, t - 0.7f, t), kSteerHeat);
+  CHECK_EQ(next_p(kSteerIdle, t - 0.69f, t), kSteerIdle);
+  CHECK_EQ(next_p(kSteerIdle, t + 0.7f, t), kSteerCool);
+  CHECK_EQ(next_p(kSteerIdle, t + 0.69f, t), kSteerIdle);
+  CHECK_EQ(next_p(kSteerHeat, t - 0.3f, t), kSteerIdle);
+  CHECK_EQ(next_p(kSteerHeat, t - 0.31f, t), kSteerHeat);
+  CHECK_EQ(next_p(kSteerCool, t + 0.3f, t), kSteerIdle);
+  CHECK_EQ(next_p(kSteerCool, t + 0.31f, t), kSteerCool);
+  // And the no-threshold overload agrees with it everywhere.
+  CHECK_EQ(steer_next_state(kSteerIdle, t - 0.7f, t, -1, -1, 71),
+           next_p(kSteerIdle, t - 0.7f, t));
+  CHECK_EQ(steer_next_state(kSteerHeat, t - 0.3f, t, -1, -1, 71),
+           next_p(kSteerHeat, t - 0.3f, t));
+}
+
+TEST(steer_thresholds_anton_example) {
+  // Owner's example (2026-12-12): target 72, on 0.8, off 0.2 —
+  // the furnace starts at 71.2 and stops at 71.8; cool mirrors.
+  const float t = 72.0f;
+  auto next_p = [](int state, float sensor, float target) {
+    return steer_next_state(state, sensor, target, -1, -1, 71, 0.8f, 0.2f);
+  };
+  // Boundaries computed with the same float expressions the law
+  // compares against, so the edges are hit exactly.
+  CHECK_EQ(next_p(kSteerIdle, t - 0.8f, t), kSteerHeat);
+  CHECK_EQ(next_p(kSteerIdle, t - 0.8f + 0.01f, t), kSteerIdle);
+  CHECK_EQ(next_p(kSteerHeat, t - 0.2f, t), kSteerIdle);
+  CHECK_EQ(next_p(kSteerHeat, t - 0.2f - 0.01f, t), kSteerHeat);
+  CHECK_EQ(next_p(kSteerIdle, t + 0.8f, t), kSteerCool);
+  CHECK_EQ(next_p(kSteerIdle, t + 0.8f - 0.01f, t), kSteerIdle);
+  CHECK_EQ(next_p(kSteerCool, t + 0.2f, t), kSteerIdle);
+  CHECK_EQ(next_p(kSteerCool, t + 0.2f + 0.01f, t), kSteerCool);
+}
+
+TEST(steer_thresholds_sane) {
+  CHECK(steer_thresholds_sane(0.7f, 0.3f));
+  CHECK(steer_thresholds_sane(0.1f, 0.1f) == false);  // on must exceed off
+  CHECK(steer_thresholds_sane(0.8f, 0.2f));
+  CHECK(steer_thresholds_sane(1.5f, 1.0f));
+  CHECK(steer_thresholds_sane(0.3f, 0.7f) == false);  // inverted
+  CHECK(steer_thresholds_sane(0.5f, 0.5f) == false);  // equal: no hysteresis
+  CHECK(steer_thresholds_sane(0.0f, 0.3f) == false);  // below range
+  CHECK(steer_thresholds_sane(0.7f, 0.0f) == false);
+  CHECK(steer_thresholds_sane(1.6f, 0.3f) == false);  // above range
+  CHECK(steer_thresholds_sane(0.7f, 1.1f) == false);
+  CHECK(steer_thresholds_sane(-0.5f, -1.0f) == false);
+}
+
+TEST(steer_thresholds_invalid_fall_back_to_defaults) {
+  // An insane pair never inverts the hysteresis: the law runs
+  // on the 0.7 / 0.3 defaults instead.
+  const float t = 73.0f;
+  auto next_bad = [](int state, float sensor, float target, float on, float off) {
+    return steer_next_state(state, sensor, target, -1, -1, 71, on, off);
+  };
+  // Inverted (0.2 on / 0.5 off): behaves as 0.7 / 0.3.
+  CHECK_EQ(next_bad(kSteerIdle, t - 0.7f, t, 0.2f, 0.5f), kSteerHeat);
+  CHECK_EQ(next_bad(kSteerIdle, t - 0.69f, t, 0.2f, 0.5f), kSteerIdle);
+  CHECK_EQ(next_bad(kSteerHeat, t - 0.3f, t, 0.2f, 0.5f), kSteerIdle);
+  // Equal, zero, negative, out of range: same fallback.
+  CHECK_EQ(next_bad(kSteerIdle, t - 0.7f, t, 0.5f, 0.5f), kSteerHeat);
+  CHECK_EQ(next_bad(kSteerIdle, t - 0.7f, t, 0.0f, 0.0f), kSteerHeat);
+  CHECK_EQ(next_bad(kSteerIdle, t - 0.7f, t, -1.0f, -2.0f), kSteerHeat);
+  CHECK_EQ(next_bad(kSteerIdle, t - 0.7f, t, 5.0f, 0.3f), kSteerHeat);
+  CHECK_EQ(next_bad(kSteerIdle, t - 0.69f, t, 5.0f, 0.3f), kSteerIdle);
+}
+
 TEST(steer_off_reset_pair_always_respects_deadband) {
   const float targets[] = {50.0f, 60.0f, 68.0f, 72.0f, 80.0f, 90.0f, 98.0f, 99.0f};
   for (float t : targets) {

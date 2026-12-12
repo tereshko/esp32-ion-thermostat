@@ -546,6 +546,60 @@ number:
     set_action:
       - lambda: id(room_target).publish_state(x);
 
+  # Nursery steering hysteresis (owner, 2026-12-12): symmetric
+  # offsets from the target, shared by heat and cool (mirrored).
+  # Heat starts at target - on, stops at target - off; cool
+  # mirrors (+on / +off). Defaults 0.7 / 0.3 are the original
+  # D12 law — behaviour is unchanged until the owner moves a
+  # slider (his example: target 72, on 0.8, off 0.2 -> the
+  # furnace starts at 71.2 and stops at 71.8). The on offset
+  # must stay strictly above the off offset: a set that would
+  # invert the hysteresis is REJECTED with a warning and the
+  # number keeps its previous value (the core also falls back
+  # to the defaults for any insane pair it is handed, so the
+  # furnace can never chatter from a bad offset).
+  - platform: template
+    name: "Nursery On Offset °F"
+    id: nursery_on_offset
+    min_value: 0.1
+    max_value: 1.5
+    step: 0.1
+    initial_value: 0.7
+    optimistic: true
+    restore_value: true
+    mode: box
+    unit_of_measurement: "°F"
+    set_action:
+      - lambda: |-
+          if (x <= id(nursery_off_offset).state) {
+            ESP_LOGW("steering", "on offset %.1f rejected: must stay above off offset %.1f",
+                     x, id(nursery_off_offset).state);
+            id(nursery_on_offset).publish_state(id(nursery_on_offset).state);
+          } else {
+            id(nursery_on_offset).publish_state(x);
+          }
+
+  - platform: template
+    name: "Nursery Off Offset °F"
+    id: nursery_off_offset
+    min_value: 0.1
+    max_value: 1.0
+    step: 0.1
+    initial_value: 0.3
+    optimistic: true
+    restore_value: true
+    mode: box
+    unit_of_measurement: "°F"
+    set_action:
+      - lambda: |-
+          if (x >= id(nursery_on_offset).state) {
+            ESP_LOGW("steering", "off offset %.1f rejected: must stay below on offset %.1f",
+                     x, id(nursery_on_offset).state);
+            id(nursery_off_offset).publish_state(id(nursery_off_offset).state);
+          } else {
+            id(nursery_off_offset).publish_state(x);
+          }
+
   - platform: template
     name: "Anticipation %"
     id: anticipation_pct
@@ -812,14 +866,18 @@ interval:
 # the "Nursery Target" number. There is no second target:
 # the wall's table stores a pair, so the unused byte is
 # parked at the minimum legal separation and never pursued.
-#   HEAT: sensor <= target - 0.7 F -> call: wall heat byte
+#   HEAT: sensor <= target - on F -> call: wall heat byte
 #     = target + 1 (the furnace starts). Sensor >= target
-#     - 0.3 F -> stop: heat byte = target - 2; the furnace's
+#     - off F -> stop: heat byte = target - 2; the furnace's
 #     own blower tail (~2 min) carries the room the rest of
 #     the way, which is why the stop threshold sits below
 #     the target.
-#   COOL mirrors: call at target + 0.7 (cool byte = target
-#     - 1), stop at target + 0.3 (cool byte = target + 2).
+#   COOL mirrors: call at target + on (cool byte = target
+#     - 1), stop at target + off (cool byte = target + 2).
+#   "on" / "off" are the "Nursery On/Off Offset" HA numbers
+#   (defaults 0.7 / 0.3 — the original law; owner,
+#   2026-12-12). The core sanitizes them: an insane pair
+#   falls back to the defaults, never an inverted hysteresis.
 #   IDLE pair: heat = target - 2, cool = target + 2.
 # The pair is a pure function of (state, target); the state
 # (steer_state: 0 idle, 1 heat call, 2 cool call) is kept in
@@ -883,16 +941,19 @@ interval:
           // reached through the hub wrappers; the law is pinned
           // by the host unit tests (tests/, TESTING.md). Do not
           // re-implement the thresholds or the pair table here.
+          float on_off = id(nursery_on_offset).state;
+          float off_off = id(nursery_off_offset).state;
           int state = id(infinitesp_hub).steer_next_state(id(steer_state), t_s_f, target, comp, rpm,
-                                                          stored_heat);
+                                                          stored_heat, on_off, off_off);
           id(steer_state) = state;
           std::pair<int, int> steer_pr = id(infinitesp_hub).steer_pair(state, target);
           int ph = steer_pr.first;
           int pc = steer_pr.second;
           if (ph == stored_heat && pc == stored_cool) return;
           if (id(infinitesp_hub).write_activity_pair(4, (uint8_t) ph, (uint8_t) pc)) {
-            ESP_LOGI(TAG, "nursery law: T_s=%.1f F target=%.1f F state=%d -> pair heat %d cool %d",
-                     t_s_f, target, state, ph, pc);
+            ESP_LOGI(TAG,
+                     "nursery law: T_s=%.1f F target=%.1f F on=%.1f off=%.1f state=%d -> pair heat %d cool %d",
+                     t_s_f, target, on_off, off_off, state, ph, pc);
           } else {
             ESP_LOGW(TAG, "nursery law write refused by a hub guard");
           }

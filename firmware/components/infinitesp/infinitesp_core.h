@@ -289,14 +289,48 @@ inline bool rate_limit_ok(uint32_t last_write_ms, uint32_t now_ms, uint32_t min_
 // (lroundf) for the pair, thresholds compare against the raw
 // float target.
 //
-//   start heat: sensor <= target - 0.7   stop heat: sensor >= target - 0.3
-//   start cool: sensor >= target + 0.7   stop cool: sensor <= target + 0.3
+// The hysteresis thresholds are symmetric offsets from the
+// target, shared by heat and cool (mirrored), and adjustable
+// from Home Assistant (owner, 2026-12-12):
+//   start heat: sensor <= target - on_off   stop heat: sensor >= target - off_off
+//   start cool: sensor >= target + on_off   stop cool: sensor <= target + off_off
 // (The stop thresholds sit inside the target because the
 // equipment's own tail carries the room the rest of the way.)
+// Defaults on_off 0.7 / off_off 0.3 are the original law.
+// The on offset must stay strictly above the off offset: an
+// inverted pair (on <= off) would chatter the furnace, so an
+// insane pair is never applied — it falls back to the
+// defaults (see steer_sanitize_thresholds).
 // ------------------------------------------------------------
 constexpr int kSteerIdle = 0;
 constexpr int kSteerHeat = 1;
 constexpr int kSteerCool = 2;
+constexpr float kSteerOnOffsetDefault = 0.7f;
+constexpr float kSteerOffOffsetDefault = 0.3f;
+constexpr float kSteerOnOffsetMin = 0.1f;
+constexpr float kSteerOnOffsetMax = 1.5f;
+constexpr float kSteerOffOffsetMin = 0.1f;
+constexpr float kSteerOffOffsetMax = 1.0f;
+
+struct SteerThresholds {
+  float on_off{kSteerOnOffsetDefault};
+  float off_off{kSteerOffOffsetDefault};
+};
+
+// Sane = both offsets inside their HA ranges and the on offset
+// strictly above the off offset (the hysteresis must stay open).
+inline bool steer_thresholds_sane(float on_off, float off_off) {
+  return on_off >= kSteerOnOffsetMin && on_off <= kSteerOnOffsetMax &&
+         off_off >= kSteerOffOffsetMin && off_off <= kSteerOffOffsetMax && on_off > off_off;
+}
+
+// Never apply an insane pair: fall back to the original law's
+// thresholds instead of inverting the hysteresis.
+inline SteerThresholds steer_sanitize_thresholds(float on_off, float off_off) {
+  if (steer_thresholds_sane(on_off, off_off))
+    return {on_off, off_off};
+  return {kSteerOnOffsetDefault, kSteerOffOffsetDefault};
+}
 
 // Next call state. Adoption runs first: a call the equipment is
 // already running is adopted so the same stop thresholds govern
@@ -308,23 +342,33 @@ constexpr int kSteerCool = 2;
 //   compressor: -1 unknown, 0 off, 1 running
 //   blower_rpm: -1 unknown, otherwise >= 0
 //   stored_heat_f: the manual row's stored heat byte
+// The threshold parameters are sanitized (insane pairs fall
+// back to the 0.7 / 0.3 defaults); the no-threshold overload
+// below is exactly the original law.
 inline int steer_next_state(int state, float sensor_f, float target_f, int compressor,
-                            int blower_rpm, int stored_heat_f) {
+                            int blower_rpm, int stored_heat_f, float on_off, float off_off) {
+  SteerThresholds th = steer_sanitize_thresholds(on_off, off_off);
   int t_i = (int) lroundf(target_f);
-  if (compressor == 1 && state != kSteerCool && sensor_f > target_f + 0.3f)
+  if (compressor == 1 && state != kSteerCool && sensor_f > target_f + th.off_off)
     state = kSteerCool;
   else if (compressor == 0 && blower_rpm > 0 && state == kSteerIdle &&
-           sensor_f < target_f - 0.3f && stored_heat_f > t_i - 2)
+           sensor_f < target_f - th.off_off && stored_heat_f > t_i - 2)
     state = kSteerHeat;
-  if (state == kSteerHeat && sensor_f >= target_f - 0.3f)
+  if (state == kSteerHeat && sensor_f >= target_f - th.off_off)
     state = kSteerIdle;
-  else if (state == kSteerCool && sensor_f <= target_f + 0.3f)
+  else if (state == kSteerCool && sensor_f <= target_f + th.off_off)
     state = kSteerIdle;
-  else if (state == kSteerIdle && sensor_f <= target_f - 0.7f)
+  else if (state == kSteerIdle && sensor_f <= target_f - th.on_off)
     state = kSteerHeat;
-  else if (state == kSteerIdle && sensor_f >= target_f + 0.7f)
+  else if (state == kSteerIdle && sensor_f >= target_f + th.on_off)
     state = kSteerCool;
   return state;
+}
+
+inline int steer_next_state(int state, float sensor_f, float target_f, int compressor,
+                            int blower_rpm, int stored_heat_f) {
+  return steer_next_state(state, sensor_f, target_f, compressor, blower_rpm, stored_heat_f,
+                          kSteerOnOffsetDefault, kSteerOffOffsetDefault);
 }
 
 // The pair as a pure function of (state, target):

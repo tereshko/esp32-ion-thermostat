@@ -904,6 +904,13 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
     return infinitesp_core::steer_next_state(state, sensor_f, target_f, compressor, blower_rpm,
                                              stored_heat_f);
   }
+  // Parameterized thresholds (HA numbers; insane pairs fall back
+  // to the 0.7 / 0.3 defaults inside the core, never inverted).
+  int steer_next_state(int state, float sensor_f, float target_f, int compressor, int blower_rpm,
+                       int stored_heat_f, float on_off, float off_off) const {
+    return infinitesp_core::steer_next_state(state, sensor_f, target_f, compressor, blower_rpm,
+                                             stored_heat_f, on_off, off_off);
+  }
   std::pair<int, int> steer_pair(int state, float target_f) const {
     return infinitesp_core::steer_pair(state, target_f);
   }
