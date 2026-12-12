@@ -422,7 +422,23 @@ one-shot like the HA setpoint numbers: if a hub guard refuses
 and the refusal is logged; there is no retry, because after
 switch-off the manual numbers are the owner's again. The
 decision is `infinitesp_core::steer_off_reset`, pinned by
-`tests/test_steering.cpp`.
+`tests/test_steering.cpp`. Thresholds addendum (owner,
+2026-12-12): the 0.7 / 0.3 hysteresis offsets are now two HA
+numbers, "Nursery On Offset °F" and "Nursery Off Offset °F"
+(defaults 0.7 / 0.3 — the law above, unchanged until moved),
+symmetric and mirrored for heat and cool (heat starts at
+target − on, stops at target − off; cool mirrors). The
+owner's example: target 72, on 0.8, off 0.2 → the furnace
+starts at 71.2 and stops at 71.8. The on offset must stay
+strictly above the off offset: a set that would invert the
+hysteresis is rejected in the number's set_action with a
+warning (the number keeps its old value), and the pure core
+falls back to the 0.7 / 0.3 defaults for any insane pair it
+is handed (`steer_thresholds_sane` /
+`steer_sanitize_thresholds`, pinned by `tests/test_steering.cpp`),
+so the furnace can never chatter from a bad offset. The
+offsets ride into the 30 s tick through the hub wrappers; the
+switch-off reset is untouched.
 
 ---
 
