@@ -73,12 +73,23 @@ Entity ids the package expects on the node side (check at install):
   "Fan Control Enable", "Dead-man Return" (all default OFF).
 - Sensors: "Room 1 Temperature / Humidity / Battery",
   "Room 2 Temperature / Humidity / Battery" (both `atc_mithermometer`),
-  "Bus Reply Age", "WiFi Signal"; binary sensors "Bus Healthy" and
+  "Bus Reply Age", "WiFi Signal"; binary sensors "Bus Healthy",
+  "Burner Active" (furnace gas-heat state — 0306 [5..6] == 02 A8,
+  gated on the steady-state 0305 marker; `device_class: heat`,
+  published only when known — see `docs/HOW-IT-WORKS.md` §5) and
   "Device Status" (ESPHome status platform).
 - Hub-spawned telemetry (defined by the `infinitesp` component, not
   the YAML): furnace/ODU registers — blower RPM, airflow, stages,
   runtimes, ODU temperatures/pressures — and accessory-life sensors.
-  The two ids the HA package depends on are listed in the CHECK note
+  The furnace operating-state set the owner asked for (2026-12-12)
+  is: `sensor.diy_thermostat_idu_heat_stage` ("IDU Heat Stage",
+  0316 byte 0: 0/1/2), `sensor.diy_thermostat_blower_rpm`
+  ("Blower RPM", 0306 [1..2]), `sensor.diy_thermostat_airflow_cfm`
+  ("Airflow CFM", 0316 [4..5]) — all auto-spawned — plus the YAML
+  `binary_sensor.diy_thermostat_burner_active` ("Burner Active",
+  PR #35). Live HA uses the `korridor_diy_thermostat_*` prefix
+  for the same entities (see `docs/HOME-ASSISTANT.md` for the
+  mismatch). The two ids the HA package depends on are listed in the CHECK note
   above; the full spawn set is the component's entity reference.
   The package also hard-depends on three node **numbers** — verify
   these ids after pairing, exactly like the CHECK pair:

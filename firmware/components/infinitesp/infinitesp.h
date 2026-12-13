@@ -969,6 +969,19 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // binary sensor).
   int get_blower_rpm() const;
   int get_compressor_state() const;
+  // Furnace operating state (owner, 2026-12-13): the stage the
+  // furnace reports and whether gas is actually burning — the
+  // pure decoders live in infinitesp_core.h (idu_heat_stage /
+  // idu_burner_active) and these are the freshness-checked hub
+  // wrappers, same pattern as get_blower_rpm (a row older than
+  // EQUIP_STATE_MAX_AGE_MS reads as unknown, never as a frozen
+  // ON). get_idu_heat_stage: -1 unknown/stale, else 0 off, 1 low,
+  // 2 high (0316 byte 0 — the stage the furnace has accepted,
+  // not proof the burner is lit). get_burner_active: -1 unknown,
+  // 0 off, 1 burning (0306 [5..6] == 02 A8, gated on the
+  // steady-state 0305 marker — see the core's section comment).
+  int get_idu_heat_stage() const;
+  int get_burner_active() const;
   void set_zone_fan(uint8_t zone, uint8_t fan_mode);
   void set_zone_hold(uint8_t zone, uint16_t duration_minutes, const char *source);
   void set_system_mode(uint8_t mode);

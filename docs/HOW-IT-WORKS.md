@@ -121,6 +121,56 @@ proven live (§6). Two behaviours define the contract:
 - While manual *is* active, it survives mode switches (Off→Heat→Cool)
   untouched.
 
+**Furnace operating state — stage vs burner vs blower (2026-12-13).**
+Three different answers, three different tables; do not collapse them:
+
+- **Heat stage — 0316 byte 0 (low nibble), 0 off / 1 low / 2 high.**
+  The stage the furnace reports it is executing. It follows the
+  thermostat's 0305 demand byte [0] within one ~11 s poll
+  (observed 0–4 s) — it is the stage the furnace has *accepted*,
+  not proof the burner is lit: it already reads 1/2 during the
+  ~43–83 s ignition window while the burner is still off, and
+  reads 1 while the blower is stopped and CFM is 0. Byte [2] is
+  the cooling flag (0x02 while cooling). Airflow CFM is bytes
+  [4..5] (BE16); duct static pressure is [7..8] (BE16 / 65536 →
+  inH₂O). Exposed as the hub-spawned "IDU Heat Stage" sensor
+  (and "Airflow CFM").
+- **Burner (gas heat) active — 0306 bytes [5..6], 02 A8 burning /
+  00 C8 otherwise.** Corpus-wide the word takes exactly these
+  two values. In three independent heat calls it flips 00 → 02
+  at ignition — 61–83 s after the stage demand, at the same poll
+  the furnace's own CFM jumps to heat airflow and ~3 s before
+  the blower spins up — and back 2–4 s after the demand drops,
+  while the blower keeps its ~2 min rundown. It never reads 02
+  in fan-only, cool (even at 1760 CFM), idle, or rundown. The
+  last byte [9] is **not** the flame signal: it reads 0x18 in
+  cool at high CFM too (0x08 blower running, 0x10 high speed /
+  CFM) — it tracks the blower. **Demand gate:** after a system
+  power-up or recommissioning the furnace reports 02 A8 for
+  minutes with no demand and no blower — the power-up default
+  of the word — until ~7–8 s after the thermostat's first
+  steady-state command. The burner answer is therefore 0 while
+  the 0305 marker byte [11] is 0x00, and unknown until any 0305
+  has been captured. Exposed as the "Burner Active" binary
+  sensor (`device_class: heat`), published only when known.
+- **Blower — 0306 bytes [1..2] RPM (BE16), [3..4] CFM echo
+  (BE16).** Exposed as "Blower RPM" (and the 0316 "Airflow CFM"
+  above). The blower runs during the ignition window and the
+  rundown with the gas off — RPM/CFM alone cannot say the
+  burner is lit either.
+
+  Honest limit: the word's exact physical meaning *inside* the
+  furnace board (gas valve open vs flame proven vs
+  heat-exchanger state) is not proven — no Ion firmware decode
+  of 0306[5..6] and no service-manual statement was found. What
+  is proven is the observable: 02 A8 ⟺ the furnace is in its
+  burning state in steady operation. The sensor is named for
+  the observable ("Burner Active"), not for a mechanism; see
+  §12. Pure decoders: `infinitesp_core::idu_heat_stage` /
+  `idu_burner_active`; hub getters `get_idu_heat_stage()` /
+  `get_burner_active()`; pinned by `tests/test_furnace_state.cpp`
+  and the host scenario (idle / burning / commissioning).
+
 **Served tables.** Anything that replaces the thermostat must also
 *answer*: peers poll the thermostat's own tables. The served set and
 its sizes are the DIR-C directory's (EMULATOR-SPEC §4.1) — e.g. the
@@ -341,7 +391,8 @@ build's design and its intended behaviour.
 node build; `firmware/home-assistant.yaml` is its HA package.
 
 - Telemetry: full bus state into Home Assistant (demands, stages,
-  blower RPM, compressor state, outdoor temperature, bus health).
+  blower RPM, burner state, compressor state, outdoor temperature,
+  bus health).
 - Control: ten setpoint numbers (heat/cool × 5 activities) through the
   single guarded write-core of §6 — no climate component.
 - Sensor steering (nursery control, D12 in
@@ -386,12 +437,21 @@ profiles and the heartbeat/dead-man are configured off, decisions
 D10/D11 in `docs/STATUS-AND-PLAN.md`; setpoints are driven manually
 and by the nursery steering law, D12, whose offsets are HA numbers
 since PR #29). The node firmware version is a single constant
-(`kNodeFwVersion`, now 31) exposed in HA as a text sensor since
+(`kNodeFwVersion`, 31 at that point — 35 since PR #35, see the
+2026-12-13 update below) exposed in HA as a text sensor since
 PR #31 — but the live node has **not** been flashed with PR #23 /
 #29 / #31 yet; the owner plans the OTA flash the next day after
 2026-12-12. The repository also carries a second firmware, the wall
 panel (`panel-fw/`), which does not touch
 the bus yet: `docs/PANEL-HARDWARE-AND-DESIGN.md`.
+
+*Update (2026-12-13):* furnace operating-state telemetry (PR #35):
+the "Burner Active" binary sensor (0306 [5..6] == 02 A8, gated on
+the steady-state 0305 marker — §5) joins the already-spawned "IDU
+Heat Stage", "Blower RPM" and "Airflow CFM" sensors. The node
+firmware version is now 35 (`kNodeFwVersion`). The live node has
+**not** been flashed with any of PR #23 / #29 / #31 / #35 yet; the
+owner plans the OTA flash.
 
 ## 12. What is still unknown (data, not code)
 
@@ -411,6 +471,15 @@ the bus yet: `docs/PANEL-HARDWARE-AND-DESIGN.md`.
 - **Exact comm-fault timeout.** Bounded (>36 s, <2 min for call
   retention) but never measured to the second; one attended test
   with the thermostat unplugged under capture closes it.
+- **Burner word's internal meaning.** The 0306 [5..6] word is
+  proven as the furnace's heat-active state (three heat calls,
+  fan/cool/idle/rundown negatives, commissioning transient
+  handled — §5), but whether it tracks the gas valve, the flame
+  sensor, or the heat-exchanger state inside the furnace board
+  is not proven: no Ion firmware decode of 0306[5..6] and no
+  service-manual statement was found. The "Burner Active"
+  sensor is named for the observable, and the distinction is
+  load-bearing — it must never be described as flame sensing.
 
 ---
 

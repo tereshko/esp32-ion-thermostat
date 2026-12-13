@@ -269,10 +269,13 @@ void InfinitESPSensor::on_register_update(uint8_t device_addr, uint16_t register
   // IDU heat stage from register 0316 byte 0: 0 off, 1/2/3 low/med/hi.
   // Source-blind (gas burners on furnace gear, elements on fan-coil); the
   // heat_source text sensor carries the interpretation, this carries the fact.
+  // Decoded by the pure core (infinitesp_core::idu_heat_stage) so the
+  // offset lives in exactly one place — the hub getter and the host
+  // scenario use the same function.
   if (register_key == REG_IDU_CONFIG && sensor_type_ == "idu_heat_stage") {
     auto *data = parent_->get_register(device_addr, REG_IDU_CONFIG);
     if (data && !data->empty())
-      value = (float) ((*data)[0] & 0x0F);
+      value = (float) infinitesp_core::idu_heat_stage(*data);
   }
 
   // ODU (Outdoor Unit) passively snooped registers

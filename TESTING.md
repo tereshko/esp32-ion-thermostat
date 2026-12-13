@@ -42,10 +42,17 @@ rests on them, not the other way around.
   accepted LOW write and dropped only on an accepted AUTO
   restore (or when the byte no longer holds our Low) — a
   refused restore keeps ownership and retries next tick.
+- Furnace operating state: the 0316 heat-stage decode (0/1/2)
+  and the 0306 burner word (02 A8 = burning) gated on the
+  steady-state 0305 marker — including the commissioning
+  transient, where the same 02 A8 word must read as OFF.
 - CI compile gate (`.github/workflows/esphome-compile.yml`): the
   node firmware must compile on every push, dummy secrets.
 - Host-platform scenario (`tests/host/`): the whole production
   component, compiled unmodified for ESPHome's `host` platform,
   driven against a fake wall on a PTY — the 4605 mode write is
   checked byte-for-byte against the golden frame and its
-  post-write verification is observed end to end.
+  post-write verification is observed end to end; the fake wall
+  also plays the furnace (0305/0306/0316 rows per phase) and the
+  hub's burner/stage/blower read-back is verified idle, burning
+  and commissioning.

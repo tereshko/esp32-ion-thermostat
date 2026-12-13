@@ -31,7 +31,7 @@ namespace infinitesp_core {
 // text sensor and prints it in the boot log, so the build the
 // live node runs is visible in HA. Pinned by
 // tests/test_node_version.cpp.
-inline constexpr int kNodeFwVersion = 31;
+inline constexpr int kNodeFwVersion = 35;
 
 // ------------------------------------------------------------
 // Frame codec (ABCD bus).
@@ -246,6 +246,107 @@ inline uint8_t sysctrl_mode_to_emulator(uint8_t mode) {
   return mode;
 }
 inline uint8_t emulator_mode_to_sysctrl(uint8_t mode) { return sysctrl_mode_to_emulator(mode); }
+
+// ------------------------------------------------------------
+// Furnace operating state (IDU tables 0306 / 0316 / 0305).
+// What the wall can show about the furnace itself — which heat
+// stage it runs, whether gas is actually burning, and how fast
+// the blower turns — as pure decoders over the captured rows.
+// Proven from the live bus, 2026-12-13 (three independent heat
+// calls: coldstart segment 06 heat 75-79 F, phase3-validation3
+// 2026-11-03, 400a-test-20261030-141705; plus fan-only, cool,
+// idle and rundown as negatives). Pinned by
+// tests/test_furnace_state.cpp.
+//
+// 0316 (furnace config/status reply, 14 B, ~11 s poll):
+//   [0] heat stage the furnace reports (low nibble): 0 off,
+//     1 low, 2 high. It tracks the thermostat's 0305 demand
+//     byte [0] within one poll (observed 0-4 s) — it is the
+//     stage the furnace has accepted and is executing, NOT
+//     proof the burner is lit: it already reads 1/2 during the
+//     ~43-83 s ignition window while the burner is still off,
+//     and reads 1 while the blower is stopped and CFM is 0.
+//   [2] cooling flag (low bits 0x02 while cooling).
+//   [4..5] airflow CFM, BE16; [7..8] duct static pressure,
+//     BE16 / 65536 -> inH2O. (Decoded upstream; repeated here
+//     only so the stage/burner story names its sources.)
+// 0306 (furnace status reply, 10 B, ~3 s poll):
+//   [1..2] blower RPM, BE16; [3..4] airflow CFM echo, BE16.
+//   [5..6] the heat-active word: 02 A8 while the furnace is in
+//     its heat-burning state, 00 C8 otherwise. Corpus-wide it
+//     takes exactly these two values (453 x 02 A8, ~2570 x
+//     00 C8 over every trace file). In all three heat calls it
+//     flips 00 -> 02 at ignition — 61-83 s after the stage
+//     demand, at the same poll the furnace's own CFM jumps to
+//     heat airflow and ~3 s before the blower spins up — and
+//     back 2-4 s after the demand drops, while the blower
+//     keeps running its 2-minute rundown. It never reads 02 in
+//     fan-only, cool (even at 1760 CFM), idle, or rundown.
+//     The last byte [9] is NOT the flame signal: it reads 0x18
+//     in cool at high CFM too (0x08 blower running, 0x10 high
+//     speed/CFM, 0x04/0x02 transients) — it tracks the blower,
+//     not the gas.
+//   The word's exact physical meaning inside the furnace board
+//     (gas valve open vs flame proven vs heat-exchanger state)
+//     is NOT proven — no Ion firmware decode of 0306[5..6] and
+//     no service-manual statement was found. What is proven is
+//     the observable: 02 A8 ⟺ the furnace is in its burning
+//     state in steady operation. The sensor is therefore named
+//     for the observable ("Burner Active"), not for a mechanism.
+// 0305 (thermostat demand write, 12 B, ~10 s burst):
+//   [0] heat stage demand, [2] cool stage demand,
+//   [4..5] blower CFM command, [11] = 0x78 in steady state,
+//   0x00 in SystemInit/commissioning writes (verified on all
+//   677 deduplicated writes in the corpus).
+// The demand gate: after a system power-up or a thermostat
+// recommissioning the furnace reports 02 A8 for minutes with
+// NO burner (no demand, blower still) — the power-up default
+// of the word — until the thermostat's first steady-state
+// command, ~7-8 s after the first 0305 with [11] = 0x78. While
+// [11] is 0x00, or no 0305 has been captured yet, the word
+// cannot be trusted, so the burner answer is 0 (not burning)
+// in the first case and unknown in the second — never 1.
+// ------------------------------------------------------------
+constexpr size_t kIduStatusSize = 10;    // furnace 0306 reply
+constexpr size_t kIduConfigSize = 14;    // furnace 0316 reply
+constexpr size_t kIduDemandSize = 12;    // thermostat 0305 write
+constexpr uint8_t kIduDemandSteadyMarker = 0x78;  // 0305[11] in steady state
+
+// Heat stage the furnace reports (0316 byte 0, low nibble):
+// 0 off, 1 low, 2 high. Values above 2 pass through (the stock
+// sensor allows 3 = high on other families). -1 when the row is
+// missing or empty.
+inline int idu_heat_stage(const std::vector<uint8_t> &config0316) {
+  if (config0316.empty())
+    return -1;
+  return config0316[0] & 0x0F;
+}
+
+// Blower RPM and airflow CFM the furnace reports already have
+// hub decoders (infinitesp.h: idu_blower_rpm_ over 0306 [1..2],
+// idu_airflow_cfm_ over 0316 [4..5]) and HA sensors — this
+// section adds only the two decoders that did not exist: the
+// heat stage and the burner state.
+
+// Burner (gas heat) active: -1 unknown, 0 off, 1 burning.
+//   status0306: the furnace 0306 reply (10 B).
+//   demand0305: the thermostat 0305 write (12 B), or nullptr
+//     when no demand write has been captured yet.
+// The demand gate (see the section comment) is load-bearing:
+// without it the power-up default 02 A8 would read as a burner
+// that is not lit. A missing/short status row is unknown, never
+// a silent off — the hub's freshness gate turns a dead bus
+// into unknown the same way.
+inline int idu_burner_active(const std::vector<uint8_t> &status0306,
+                             const std::vector<uint8_t> *demand0305) {
+  if (status0306.size() < 7)
+    return -1;
+  if (demand0305 == nullptr || demand0305->size() < kIduDemandSize)
+    return -1;
+  if ((*demand0305)[11] != kIduDemandSteadyMarker)
+    return 0;
+  return (status0306[5] == 0x02 && status0306[6] == 0xA8) ? 1 : 0;
+}
 
 // ------------------------------------------------------------
 // Cache freshness policy.

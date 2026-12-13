@@ -348,6 +348,26 @@ binary_sensor:
     name: "Bus Healthy"
     id: bus_healthy_bs
 
+  # Furnace burner (gas heat) active — whether gas is actually
+  # burning, not just the blower blowing. Driven by publish_state
+  # from the 30 s interval at the bottom (no lambda here on
+  # purpose — the manual template pattern): the sensor stays
+  # unknown until the hub has fresh 0306 + 0305 rows, and a dead
+  # bus leaves it unknown, never a frozen ON. Source: hub
+  # get_burner_active() — furnace 0306 bytes [5..6] == 02 A8,
+  # gated on the steady-state 0305 marker (see
+  # infinitesp_core.h, idu_burner_active). The heat STAGE
+  # (0/1/2) and the blower (RPM, CFM) are already exposed by the
+  # hub's auto-spawned sensors — "IDU Heat Stage", "Blower RPM",
+  # "Airflow CFM" — so they are not duplicated here. Stage is
+  # what the furnace accepted; this sensor is whether the burner
+  # is lit: during the ~1 min ignition window the stage already
+  # reads 1/2 while this reads OFF.
+  - platform: template
+    name: "Burner Active"
+    id: burner_active_bs
+    device_class: heat
+
 # Node firmware version (owner, 2026-12-12): the build the live
 # node runs, visible in HA so "is the node on current firmware?"
 # is answered by an entity instead of by guessing. Single
@@ -1141,6 +1161,13 @@ interval:
     then:
       - lambda: |-
           id(bus_healthy_bs).publish_state(id(infinitesp_hub).bus_healthy());
+          // Burner Active: publish only a KNOWN value — the
+          // getter returns -1 while either source row (0306
+          // status, 0305 demand) is missing or stale, so the
+          // sensor stays unknown instead of flipping OFF on a
+          // dead bus or ON from a stale row.
+          int burner = id(infinitesp_hub).get_burner_active();
+          if (burner >= 0) id(burner_active_bs).publish_state(burner == 1);
           // HVAC Mode select mirror: show the mode the thermostat
           // actually serves (4605 byte 8), so wall-side flips land
           // here too. Publish-only — no path to the bus.

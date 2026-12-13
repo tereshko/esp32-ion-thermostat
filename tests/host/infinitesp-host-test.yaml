@@ -19,6 +19,9 @@
 #    calls write_activity_pair(4, ...) — the exact call the
 #    thermostat.yaml 30 s steering tick makes for the manual
 #    activity (scenario 2 in run_host_tests.py).
+#  - a 5 s interval logs the furnace operating state via the
+#    shim (scenario 3): burner/stage/blower as the hub's getters
+#    read them from the fake furnace rows the driver serves.
 # ============================================================
 
 esphome:
@@ -95,3 +98,12 @@ interval:
     then:
       - lambda: |-
           host_test::poll_pair_trigger(id(infinitesp_hub));
+  # Furnace operating state (scenario 3): log burner/stage/rpm
+  # every 5 s so the driver can verify the read-back against the
+  # fake furnace rows it serves (same 30 s cadence shape as the
+  # thermostat.yaml Burner Active publisher, shortened for the
+  # scenario).
+  - interval: 5s
+    then:
+      - lambda: |-
+          host_test::log_furnace_state(id(infinitesp_hub));
