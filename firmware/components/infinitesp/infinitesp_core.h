@@ -25,6 +25,14 @@
 
 namespace infinitesp_core {
 
+// Node firmware version, bumped per node PR (the node's
+// counterpart of PANEL_FW_BUILD for the panel). Single source
+// of truth: thermostat.yaml exposes it to Home Assistant as a
+// text sensor and prints it in the boot log, so the build the
+// live node runs is visible in HA. Pinned by
+// tests/test_node_version.cpp.
+inline constexpr int kNodeFwVersion = 31;
+
 // ------------------------------------------------------------
 // Frame codec (ABCD bus).
 // Wire layout: [dst, dst_bus, src, src_bus, len, pid, ext,

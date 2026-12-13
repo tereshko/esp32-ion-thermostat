@@ -72,6 +72,11 @@ substitutions:
 esphome:
   name: ${name}
   friendly_name: ${friendly_name}
+  on_boot:
+    priority: 600
+    then:
+      - lambda: |-
+          ESP_LOGI("node", "firmware node-fw build %d", infinitesp_core::kNodeFwVersion);
 
 esp32:
   board: esp32dev
@@ -342,6 +347,19 @@ binary_sensor:
   - platform: template
     name: "Bus Healthy"
     id: bus_healthy_bs
+
+# Node firmware version (owner, 2026-12-12): the build the live
+# node runs, visible in HA so "is the node on current firmware?"
+# is answered by an entity instead of by guessing. Single
+# constant in infinitesp_core.h (kNodeFwVersion, bumped per node
+# PR); the boot log prints the same string.
+text_sensor:
+  - platform: template
+    name: "Node Firmware Version"
+    id: node_fw_version
+    entity_category: diagnostic
+    lambda: |-
+      return std::string("node-fw build ") + std::to_string(infinitesp_core::kNodeFwVersion);
 
 # ============================================================
 # CONTROL SURFACE — profile setpoint numbers.

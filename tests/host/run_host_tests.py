@@ -22,8 +22,26 @@ Scenario (mode write, end to end):
      serves byte 8 = 1 and the component must log
      "4605 mode write verified" and never "VERIFY MISMATCH".
   5. Guard rail for the whole run: the component must not emit a
-     write to any other thermostat register (this build's wall
-     contract is 400A + 4605 only, and nothing here commands 400A).
+     write to any thermostat register other than 4605 and 400A.
+
+Scenario (steering pair write, end to end — the furnace's answer):
+  6. The wall serves the golden 400A comfort row (manual activity
+     4: heat 72 / cool 83, bytes 28/29) and the component caches it.
+  7. The driver drops a pair trigger file "74 77"; the test YAML's
+     interval calls hub.write_activity_pair(4, 74, 77) — the exact
+     call the thermostat.yaml 30 s steering tick makes for a heat
+     call at target 73 (pair = target+1 / target+4). The emitted
+     write frame must equal, byte for byte, the golden frame: full
+     35-byte RMW of the served row with ONLY bytes 28/29 changed.
+  8. The wall adopts the row — the emulated furnace's answer — and
+     the next 400A poll reply serves heat 74 / cool 77; the
+     component must log "400A write verified" (and never
+     "VERIFY MISMATCH", never a guard refusal). This is the
+     read-back proof the steering law's pair reached the wall and
+     stuck. The pure law itself (sensor -> state -> pair) is
+     pinned by tests/test_steering.cpp; together the two stages
+     cover the whole chain sensor -> law -> write-core -> bus ->
+     wall -> read-back.
 
 Exit code 0 = PASS. Real-time by design (the component's poll
 cadences are wall-clock): expect ~1-2 minutes.
@@ -50,6 +68,7 @@ ESPHOME = os.path.expanduser("~/workspace/.venv-esphome/bin/esphome")
 WORKDIR = "/tmp/infinitesp-host-test"
 PTY_LINK = "/tmp/infinitesp-uart-pty"
 TRIGGER = os.path.join(WORKDIR, "select_trigger")
+PAIR_TRIGGER = os.path.join(WORKDIR, "pair_trigger")
 
 ADDR_TSTAT = 0x20
 ADDR_SAM = 0x92
@@ -120,8 +139,10 @@ class FakeWall(threading.Thread):
         self.buf = bytearray()
         self.lock = threading.Lock()
         self.sysctrl_row = bytearray(SYSCTRL_ROW_INITIAL)
+        self.comfort_row = bytearray(COMFORT_ROW)
         self.writes = []            # every WRITE frame addressed to 0x20
         self.sysctrl_reads = 0      # 4605 reads seen from the SAM seat
+        self.comfort_reads = 0      # 400A reads seen from the SAM seat
         self.stop_flag = False
 
     def send(self, frame_bytes: bytes):
@@ -148,7 +169,10 @@ class FakeWall(threading.Thread):
             elif reg == 0x3B03:
                 self.reply(fr, ROW_3B03)
             elif reg == 0x400A:
-                self.reply(fr, COMFORT_ROW)
+                with self.lock:
+                    self.comfort_reads += 1
+                    data = bytes(self.comfort_row)
+                self.reply(fr, data)
             else:
                 # Absent table on real hardware: FUNC 0x15 code 0x04.
                 self.exception(fr)
@@ -158,6 +182,11 @@ class FakeWall(threading.Thread):
                 if fr.reg == 0x4605 and len(fr.payload) >= 3 + 35:
                     # The wall adopts the written row and serves it back.
                     self.sysctrl_row = bytearray(fr.payload[3:3 + 35])
+                elif fr.reg == 0x400A and len(fr.payload) >= 3 + 35:
+                    # Same for the comfort row: the emulated furnace
+                    # adopts the written pair and serves it back on
+                    # the next 400A poll (scenario 2 read-back).
+                    self.comfort_row = bytearray(fr.payload[3:3 + 35])
         # Reads from the 0x93 discovery seat and everything else:
         # the wall stays silent, as it does for a foreign poller.
 
@@ -264,6 +293,8 @@ def main():
     os.makedirs(WORKDIR, exist_ok=True)
     if os.path.exists(TRIGGER):
         os.unlink(TRIGGER)
+    if os.path.exists(PAIR_TRIGGER):
+        os.unlink(PAIR_TRIGGER)
 
     master, slave = pty.openpty()
     slave_name = os.ttyname(slave)
@@ -318,10 +349,63 @@ def main():
         check(not log.has("4605 write refused"),
               "no guard refused the mode write")
 
-        # 5. Wall contract: no writes to any other register.
-        other = [w for w in wall.writes if w.reg != 0x4605]
-        check(not other, "no writes to registers other than 4605 "
+        # 5. Wall contract: no writes to any register but 4605/400A.
+        other = [w for w in wall.writes if w.reg not in (0x4605, 0x400A)]
+        check(not other, "no writes to registers other than 4605/400A "
                          f"(saw: {[hex(w.reg) for w in other]})")
+
+        # 6. Steering pair write: wait until the component has
+        # polled 400A at least once, so the row cache is fresh and
+        # the write-core's guards can pass.
+        ok = wait_for(lambda: wall.comfort_reads >= 1, 90,
+                      "component 400A comfort poll")
+        check(ok, "component polls 400A and caches the golden row")
+        if not ok:
+            print(log.dump_tail())
+            return 1
+        time.sleep(1.0)  # let the reply land in the cache
+
+        # 7. Trigger the steering pair write (heat 74 / cool 77 —
+        # the pair the law writes for a heat call at target 73).
+        expected_pair = bytearray(COMFORT_ROW)
+        expected_pair[28] = 74
+        expected_pair[29] = 77
+        golden_pair = build_frame(ADDR_TSTAT, 0x01, ADDR_SAM, 0x01, FUNC_WRITE,
+                                  bytes([0x00, 0x40, 0x0A]) + bytes(expected_pair))
+        with open(PAIR_TRIGGER, "w") as f:
+            f.write("74 77\n")
+
+        ok = wait_for(lambda: any(w.reg == 0x400A for w in wall.writes), 30,
+                      "400A write frame on the bus")
+        check(ok, "steering pair write emits a 400A write frame")
+        pair_writes = [w for w in wall.writes if w.reg == 0x400A]
+        if pair_writes:
+            check(all(w.raw == golden_pair for w in pair_writes),
+                  "400A write frame is byte-identical to golden "
+                  "(full-row RMW, only bytes 28/29 changed, CRC valid)")
+            check(all(w.payload[3 + 28] == 74 and w.payload[3 + 29] == 77
+                      for w in pair_writes),
+                  "written manual pair is heat 74 / cool 77")
+
+        # 8. The wall now serves the adopted pair; the component
+        # must verify it against the next 400A reply.
+        ok = wait_for(lambda: log.has("400A write verified: thermostat "
+                                      "serves the queued row"), 100,
+                      "'400A write verified' log line")
+        check(ok, "component verifies the pair against the next 400A reply")
+        check(not log.has("400A write VERIFY MISMATCH"),
+              "no 400A VERIFY MISMATCH logged")
+        check(not log.has("400A write refused"),
+              "no guard refused the pair write")
+        with wall.lock:
+            adopted = bytes(wall.comfort_row)
+        check(adopted[28] == 74 and adopted[29] == 77,
+              "emulated wall serves back heat 74 / cool 77")
+
+        # Final wall contract over the whole run, both scenarios.
+        other = [w for w in wall.writes if w.reg not in (0x4605, 0x400A)]
+        check(not other, "no writes to registers other than 4605/400A "
+                         f"over the whole run (saw: {[hex(w.reg) for w in other]})")
     finally:
         proc.send_signal(signal.SIGTERM)
         try:

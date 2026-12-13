@@ -438,7 +438,12 @@ is handed (`steer_thresholds_sane` /
 `steer_sanitize_thresholds`, pinned by `tests/test_steering.cpp`),
 so the furnace can never chatter from a bad offset. The
 offsets ride into the 30 s tick through the hub wrappers; the
-switch-off reset is untouched.
+switch-off reset is untouched. Node version (owner, 2026-12-12):
+the node firmware build is a single constant
+(`infinitesp_core::kNodeFwVersion`, bumped per node PR, now 31),
+exposed in HA as a diagnostic text sensor "Node Firmware
+Version" and printed in the boot log (`firmware node-fw build
+31`), so the build the live node runs is visible in HA.
 
 ---
 
