@@ -46,6 +46,42 @@ in `firmware-history/`; the decision log is `STATUS-AND-PLAN.md`.
   circulation state is restored across reboots, +12 core tests.
   **The node has not been reflashed since** — both December fixes
   are in the tree, not yet on the wall.
+- 2026-12-10 — **PR #23** (merge `6411e60`): mode-aware setpoint
+  reset when nursery control is switched off (Heat: heat = target
+  only; Cool: cool = target only; otherwise target / target + 3),
+  one-shot, no retry. The owner's catch: after switch-off the
+  house had heated to the last tracking heat byte (74 at target
+  72). **Not flashed yet.**
+- 2026-12-12 — **PR #29** (merge `300b4ba`): the nursery
+  hysteresis offsets become two HA numbers — On Offset 0.1–1.5
+  (default 0.7), Off Offset 0.1–1.0 (default 0.3), symmetric and
+  mirrored for cool; a set that would invert the hysteresis is
+  rejected. Tests 70/834/0. **Not flashed yet.**
+- 2026-12-12 — **PR #30** (merge `e7a2f2e`, docs only):
+  `docs/HOME-ASSISTANT.md` + the Mushroom dashboard in the repo.
+  Found: live HA control entities use `korridor_diy_thermostat_*`
+  vs the repo-predicted `diy_thermostat_*`; the live nursery
+  target is `..._nursery_target_degf` vs slugified
+  `..._nursery_target_f`.
+- 2026-12-12 — **PR #31** (merge `7e29e80`): node firmware
+  version in HA — `kNodeFwVersion = 31`, text sensor
+  "node-fw build 31", bumped per node PR like `PANEL_FW_BUILD`;
+  host scenario: the fake wall adopts 400A rows and the steering
+  write verifies byte-identical. Tests 71/836/0. **Not flashed
+  yet — the owner plans the OTA flash the next day.**
+- 2026-12-12 03:47 — **no-heat incident (open diagnostic):**
+  nursery 71.6 °F, target 73 °F, Heat, control ON, pair stuck at
+  70/74; the furnace did not start. Code audit: no bug provable;
+  70/74 is the idle pair for target 72, so the law had not
+  written since the target moved. Suspects: BLE data older than
+  900 s, a hub-guard write refusal, old firmware on the node.
+  Detail: `OPEN-ITEMS.md`, `STATUS-AND-PLAN.md` addendum
+  2026-12-10 → 2026-12-12.
+
+> Note: PR #18–#28 (2026-12-06 → 2026-12-11: the knowledge-base
+> PR, Wi-Fi provisioning, panel builds 24–28) are not yet indexed
+> in this file — see `git log` and `PANEL-HARDWARE-AND-DESIGN.md`
+> until they are.
 
 ## December 2026 — the panel, PR by PR
 
@@ -105,6 +141,8 @@ rules are in `../panel-fw/README.md`).
   fan icon — the class of bug only a rendered frame catches.
 - Picker overlay guards and the Cancel-path cleanup landed with the
   review batches (PR #10, TODO B1/B6).
-- **Still open:** the About screen says "panel-fw 1.0" while the
-  boot banner says "build 1.2" — a cosmetic version mismatch,
-  recorded in `../TODO-REVIEW-2026-12-07.md` and `OPEN-ITEMS.md`.
+- ~~The About screen says "panel-fw 1.0" while the boot banner says
+  "build 1.2"~~ — **closed with build 24 (2026-12-10):** one
+  constant, `PANEL_FW_BUILD` in `panel-fw/include/version.h`,
+  drives both the boot banner and About; the build number is the
+  number of the PR that produced it.

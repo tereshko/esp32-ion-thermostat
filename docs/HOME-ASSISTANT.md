@@ -46,6 +46,7 @@ The live installation uses different IDs — see
 | `sensor.diy_thermostat_wifi_signal` | Node Wi-Fi signal (diagnostic). |
 | `sensor.diy_thermostat_home_fan_mode` / `away` / `sleep` / `wake` / `manual_fan_mode` | Mirror of the 400A fan byte per activity: 0 Auto, 1 Low, 2 Med, 3 High; −1 = row not cached yet. Read-only, update every 60 s. |
 | `sensor.diy_thermostat_bus_reply_age` | Age of the last bus reply, seconds (diagnostic); −1 = none yet. |
+| `text_sensor.diy_thermostat_node_firmware_version` | Node firmware version, e.g. `node-fw build 31` (PR #31; constant `kNodeFwVersion`, bumped per node PR). Diagnostic — proves which build the live node runs. Expected live ID: `text_sensor.korridor_diy_thermostat_node_firmware_version` (not yet confirmed in live HA: the node has not been flashed with PR #31 yet). |
 
 ### Binary sensors
 

@@ -33,6 +33,14 @@ what.
 - **F-10 — panel runtime statistics persistence.** Stats are
   runtime-only today; persisting them (NVS wear vs usefulness) is
   undecided. `../TODO-PANEL-2026-12-06.md`.
+- **Unified nursery steering (proposal, 2026-12-12).** The owner
+  proposed dropping the separate Nursery Target number: when
+  nursery control is ON, the manual heat/cool setpoints ARE the
+  targets (heat 72 → drive to 72 by the nursery sensor; cool 71
+  → hold 71), with the on/off offsets still applying around the
+  manual setpoint; when OFF, manual setpoints behave as today.
+  **Not decided — do not implement until he confirms.**
+  `STATUS-AND-PLAN.md` addendum 2026-12-10 → 2026-12-12.
 - **D2 — LVGL default theme off.** Saves flash/RAM but changes two
   visible deltas (scrollbar, switch styling); gated on the owner
   accepting both deltas.
@@ -69,6 +77,46 @@ what.
 - **4605 read retry in a clean session** — static analysis says the
   thermostat serves the table; the one live attempt met silence for
   node-side reasons (`WRITE-4605-SEMANTICS.md` §3.2).
+- **No-heat diagnostic (2026-12-12 03:47, OPEN).** HA: nursery
+  71.6 °F, target 73 °F, mode Heat, nursery control ON, manual
+  pair stuck at 70/74; wall photos: HEAT TO 70 at 03:50, then 72
+  at 03:53. The D12 law should have fired at 72.3 and did not.
+  Code audit found no provable bug — 70/74 is exactly the idle
+  pair for target 72, so the law had not written since the target
+  moved to 73. Ranked suspects: (1) Room 1 BLE data older than
+  the 900 s staleness gate (law stays silent, HA still shows the
+  last temperature); (2) steering write refused by a hub guard;
+  (3) node on old firmware (owner confirmed: not flashed).
+  Deciding checks: Room 1 last-updated time in HA (older than
+  15 min confirms suspect 1); node log lines `nursery law: …`,
+  `[W][steering]: sensor invalid … ble age …`, `nursery law
+  write refused by a hub guard`. Closes only when the owner
+  flashes (PR #29–#31) and confirms a heat call.
+  `STATUS-AND-PLAN.md` addendum 2026-12-10 → 2026-12-12.
+
+## In progress (agents working, 2026-12-12)
+
+Recorded so a cold reader knows what is being worked on and does
+not duplicate it. Outcomes are NOT recorded here until the work
+merges.
+
+- **Temperature-sensor picker in the panel firmware.** Owner's
+  decision 2026-12-12: new sensors attach with no new build, via
+  indirection — the panel scans BLE on screen, the owner taps to
+  select the nursery sensor, the choice persists in NVS. Panel
+  firmware only; the headless core node is not touched by this
+  change.
+- **Furnace stage / flame / blower telemetry in HA.** Owner's
+  question 2026-12-12: can HA show which heat stage runs and
+  whether gas is burning vs the blower only moving heated air?
+  Research in progress against the protocol map and captures; no
+  byte positions are claimed until proven.
+- **Test-coverage campaign.** Owner's max-effort order
+  2026-12-12 ("covered 100%"): a coordinator fans workers out
+  over node core, emulated-bus end-to-end, panel logic and
+  boundaries. Baseline: 71 tests / 836 checks / 0 failed.
+  Rules: tests append-only; a failing new test is a proven bug
+  to report, never a test to weaken or a fix to make silently.
 
 ## Node firmware — known, queued, deliberately untouched
 
@@ -207,9 +255,13 @@ what.
 
 ## Process state
 
-- The node carries two December fixes in the tree (crash `88c4068`,
-  fan ownership `b0cedd2`) that are **not flashed** — flashing waits
-  for the owner's word, as always.
+- The node carries December fixes in the tree (crash `88c4068`,
+  fan ownership `b0cedd2`, nursery switch-off reset PR #23,
+  nursery offsets PR #29, node version PR #31) that are **not
+  flashed** — the owner plans to flash by OTA (next day after
+  2026-12-12), as always on his word. Until then the live node
+  runs an older build; that is suspect 3 in the 2026-12-12
+  no-heat diagnostic above.
 - Failover (the node taking over if the Ion dies) is designed, not
   written: parameters in `STATUS-AND-PLAN.md` §7; the phase-7 shadow
   build does not exist yet.
