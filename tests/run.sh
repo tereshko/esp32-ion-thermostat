@@ -17,6 +17,7 @@ mkdir -p build
   test_comfort.cpp \
   test_sysctrl.cpp \
   test_steering.cpp \
+  test_node_version.cpp \
   test_cache.cpp \
   test_circulation.cpp \
   test_panel_wifi.cpp \

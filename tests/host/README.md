@@ -26,6 +26,16 @@ drives it end to end against a fake wall.
   path a Home Assistant select call takes. That file trigger
   (plus `host_test_shim.h`) is the only test seam, and it lives
   in the test YAML, not in the component.
+- Scenario 2 (steering pair write, the furnace's answer) uses a
+  second trigger file: the driver writes "74 77" and the test
+  YAML calls `write_activity_pair(4, 74, 77)` — the exact call
+  the `thermostat.yaml` 30 s steering tick makes for a heat call
+  at target 73. The fake wall adopts the 400A row and serves it
+  back on the next 400A poll; the component must log `400A write
+  verified`. The pure law (sensor -> state -> pair) is pinned by
+  `tests/test_steering.cpp`; together the two stages cover the
+  whole chain sensor -> law -> write-core -> bus -> wall ->
+  read-back.
 
 ## Scenario: 4605 mode write, end to end
 
@@ -41,7 +51,19 @@ drives it end to end against a fake wall.
    = 1 and the component must log `4605 mode write verified`
    (and never `VERIFY MISMATCH`, never a guard refusal).
 4. Contract check for the whole run: no write frame to any
-   thermostat register other than 4605.
+   thermostat register other than 4605 and 400A.
+
+## Scenario: 400A steering pair write, end to end
+
+5. The wall serves the golden 400A row (manual activity 4: heat
+   72 / cool 83, bytes 28/29) and the component caches it.
+6. The driver triggers the pair write "74 77" (the pair the law
+   writes for a heat call at target 73). The emitted frame must
+   be **byte-identical** to the golden frame: full 35-byte RMW
+   with only bytes 28/29 changed (72/83 → 74/77), valid CRC.
+7. The wall adopts the row; the next 400A poll reply serves heat
+   74 / cool 77 and the component must log `400A write verified`
+   (and never `VERIFY MISMATCH`, never a guard refusal).
 
 ## Spike findings (ESPHome host platform, 2026.10.0)
 
@@ -60,7 +82,8 @@ production changes**:
   SAM emulation, poll cadences) compiled and ran as-is.
   `millis()` on host is wall-clock, so the scenario is
   real-time: the first SYSCTRL poll lands at ~45 s and the
-  verification at the next one. A full run takes ~1 minute.
+  verification at the next one. A full run (both scenarios)
+  takes ~2-3 minutes.
 
 ## Run
 

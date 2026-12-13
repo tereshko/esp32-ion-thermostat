@@ -12,6 +12,7 @@
 // Assistant select call does in thermostat.yaml.
 #pragma once
 
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -21,6 +22,7 @@
 namespace host_test {
 
 static const char *const TRIGGER_PATH = "/tmp/infinitesp-host-test/select_trigger";
+static const char *const PAIR_TRIGGER_PATH = "/tmp/infinitesp-host-test/pair_trigger";
 
 inline void poll_trigger(esphome::select::Select *sel) {
   FILE *f = std::fopen(TRIGGER_PATH, "r");
@@ -40,6 +42,29 @@ inline void poll_trigger(esphome::select::Select *sel) {
   auto call = sel->make_call();
   call.set_option(option);
   call.perform();
+}
+
+// Steering pair write (scenario 2): the driver drops a file
+// "HEAT COOL" (e.g. "74 77") into PAIR_TRIGGER_PATH; this calls
+// hub->write_activity_pair(4, heat, cool) — the exact call the
+// thermostat.yaml 30 s steering tick makes for the manual
+// activity. Template on the hub type so this shim never needs
+// the production component's header.
+template <typename Hub>
+inline void poll_pair_trigger(Hub *hub) {
+  FILE *f = std::fopen(PAIR_TRIGGER_PATH, "r");
+  if (f == nullptr)
+    return;
+  char buf[32] = {0};
+  size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+  std::fclose(f);
+  std::remove(PAIR_TRIGGER_PATH);
+  if (n == 0)
+    return;
+  int heat = 0, cool = 0;
+  if (std::sscanf(buf, "%d %d", &heat, &cool) != 2)
+    return;
+  hub->write_activity_pair(4, (uint8_t) heat, (uint8_t) cool);
 }
 
 }  // namespace host_test

@@ -14,7 +14,11 @@
 #    "HVAC Mode" select (same options, same set_action body);
 #  - a 500 ms interval polls a trigger file via the shim in
 #    host_test_shim.h and performs the select call, which is
-#    exactly the path a Home Assistant select call takes.
+#    exactly the path a Home Assistant select call takes;
+#  - a second 500 ms interval polls a pair trigger file and
+#    calls write_activity_pair(4, ...) — the exact call the
+#    thermostat.yaml 30 s steering tick makes for the manual
+#    activity (scenario 2 in run_host_tests.py).
 # ============================================================
 
 esphome:
@@ -84,3 +88,10 @@ interval:
     then:
       - lambda: |-
           host_test::poll_trigger(id(hvac_mode_select));
+  # Steering pair write (scenario 2): a "HEAT COOL" file in the
+  # pair trigger path calls write_activity_pair(4, ...) — the
+  # exact call the thermostat.yaml steering tick makes.
+  - interval: 500ms
+    then:
+      - lambda: |-
+          host_test::poll_pair_trigger(id(infinitesp_hub));
