@@ -133,6 +133,10 @@ or AI — can go from zero to full context without asking anything:
 - **[`docs/ENTITY-INDEX.md`](docs/ENTITY-INDEX.md)** — the file-level
   index: core config, entity ids, helper/automation logic, what the
   node serves as a SAM, the console surface.
+- **[`docs/HOME-ASSISTANT.md`](docs/HOME-ASSISTANT.md)** — the HA side:
+  the node in Home Assistant, the full entity inventory, the Mushroom
+  dashboard (`home-assistant/ha-dashboard-mushroom.yaml`), and the
+  live-vs-repo entity ID mismatch.
 
 ## Repository layout
 
@@ -142,6 +146,9 @@ or AI — can go from zero to full context without asking anything:
   and build/operating notes (`firmware/README.md`). Copy
   `firmware/secrets.yaml.example` to `secrets.yaml` and fill in your own
   values; sensor MAC addresses in the configs are placeholders.
+- `home-assistant/` — the Mushroom dashboard
+  (`ha-dashboard-mushroom.yaml`); the HA side is documented in
+  `docs/HOME-ASSISTANT.md`.
 - `tools/capture.py` — the bus capture client used to record the JSONL
   traces the analysis is derived from.
 
