@@ -1,0 +1,507 @@
+// Nursery steering law (D12) — deep coverage, part 2.
+//
+// test_steering.cpp pins the default law, the 0.8/0.2 example,
+// the sanity predicate and the invalid-pair fallback. This file
+// covers what is left: off-by-one float edges, the threshold
+// range edges, parameterized adoption, switch-off reset at the
+// target clamps and for unknown modes, the deadband-exemption
+// contract, NaN/inf sensor behavior of the pure core, and
+// multi-tick sequences (full cycles, overshoot, rapid target
+// changes).
+//
+// What is NOT here, and why: the stale-sensor guard (> 900 s),
+// the unsynced-clock guard (now < 1700000000) and the > 120 s
+// stale-mode mapping to -1 live in the thermostat.yaml steering
+// lambda, not in the pure core — there is no host-testable
+// function for them. The core behavior they guard is pinned
+// below (NaN stickiness; steer_off_reset(-1) pair fallback).
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <utility>
+#include <vector>
+
+#include "framework.h"
+#include "infinitesp_core.h"
+
+using namespace infinitesp_core;
+
+// No equipment information: adoption can never fire.
+static int next2(int state, float sensor, float target) {
+  return steer_next_state(state, sensor, target, -1, -1, 71);
+}
+
+// Same, with explicit thresholds.
+static int next2p(int state, float sensor, float target, float on_off, float off_off) {
+  return steer_next_state(state, sensor, target, -1, -1, 71, on_off, off_off);
+}
+
+TEST(steer2_start_stop_off_by_one) {
+  // test_steering.cpp pins 0.69/0.70 (start) and 0.30/0.31
+  // (stop). The step just past each edge in the other
+  // direction: 0.71 is already a call, 0.29 is already stopped.
+  const float t = 73.0f;
+  CHECK_EQ(next2(kSteerIdle, t - 0.71f, t), kSteerHeat);
+  CHECK_EQ(next2(kSteerIdle, t + 0.71f, t), kSteerCool);
+  CHECK_EQ(next2(kSteerHeat, t - 0.29f, t), kSteerIdle);
+  CHECK_EQ(next2(kSteerCool, t + 0.29f, t), kSteerIdle);
+  // And the edges themselves, computed the way the law does.
+  CHECK_EQ(next2(kSteerIdle, t - 0.7f, t), kSteerHeat);
+  CHECK_EQ(next2(kSteerIdle, t + 0.7f, t), kSteerCool);
+  CHECK_EQ(next2(kSteerHeat, t - 0.3f, t), kSteerIdle);
+  CHECK_EQ(next2(kSteerCool, t + 0.3f, t), kSteerIdle);
+}
+
+TEST(steer2_threshold_range_edges) {
+  // steer_thresholds_sane at the exact range ends (the 0.1/0.1
+  // and 1.5/1.0 cases live in test_steering.cpp).
+  CHECK(steer_thresholds_sane(0.11f, 0.1f));   // smallest open hysteresis
+  CHECK(steer_thresholds_sane(0.2f, 0.1f));
+  CHECK(steer_thresholds_sane(1.5f, 0.1f));   // widest spread
+  CHECK(steer_thresholds_sane(1.5f, 0.99f));
+  CHECK(steer_thresholds_sane(1.5f, 1.01f) == false);  // off above its max
+  CHECK(steer_thresholds_sane(1.51f, 1.0f) == false);  // on above its max
+  CHECK(steer_thresholds_sane(0.1f, 0.09f) == false);  // off below its min
+  CHECK(steer_thresholds_sane(0.09f, 0.08f) == false);  // on below its min
+  CHECK(steer_thresholds_sane(0.7f, 1.0f) == false);   // in range, but on < off
+  CHECK(steer_thresholds_sane(1.0f, 1.0f) == false);   // equal, both in range
+  // Non-finite offsets are never sane: NaN/inf comparisons fail
+  // every bound, so they fall through to the defaults too.
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  CHECK(steer_thresholds_sane(nan, 0.3f) == false);
+  CHECK(steer_thresholds_sane(0.7f, nan) == false);
+  CHECK(steer_thresholds_sane(inf, 0.3f) == false);
+  CHECK(steer_thresholds_sane(0.7f, inf) == false);
+  CHECK(steer_thresholds_sane(-inf, 0.3f) == false);
+}
+
+TEST(steer2_sanitize_passthrough_and_fallback_values) {
+  // A sane pair survives sanitizing byte-for-byte, including
+  // the range edges; an insane pair comes back as exactly the
+  // 0.7 / 0.3 defaults.
+  SteerThresholds th;
+  th = steer_sanitize_thresholds(1.5f, 1.0f);
+  CHECK(th.on_off == 1.5f);
+  CHECK(th.off_off == 1.0f);
+  th = steer_sanitize_thresholds(0.11f, 0.1f);
+  CHECK(th.on_off == 0.11f);
+  CHECK(th.off_off == 0.1f);
+  th = steer_sanitize_thresholds(0.7f, 0.3f);
+  CHECK(th.on_off == 0.7f);
+  CHECK(th.off_off == 0.3f);
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  const float bad[][2] = {{0.1f, 0.1f}, {1.6f, 0.3f}, {0.7f, 1.1f}, {0.2f, 0.5f},
+                          {nan, 0.3f},  {0.7f, nan},  {inf, 0.3f}, {0.7f, inf}};
+  for (const auto &b : bad) {
+    th = steer_sanitize_thresholds(b[0], b[1]);
+    CHECK(th.on_off == kSteerOnOffsetDefault);
+    CHECK(th.off_off == kSteerOffOffsetDefault);
+  }
+}
+
+TEST(steer2_narrow_hysteresis_law) {
+  // Smallest useful hysteresis: on 0.2 / off 0.1. The law must
+  // follow the parameters, not the defaults.
+  const float t = 73.0f;
+  CHECK_EQ(next2p(kSteerIdle, t - 0.2f, t, 0.2f, 0.1f), kSteerHeat);
+  CHECK_EQ(next2p(kSteerIdle, t - 0.2f + 0.01f, t, 0.2f, 0.1f), kSteerIdle);
+  CHECK_EQ(next2p(kSteerHeat, t - 0.1f, t, 0.2f, 0.1f), kSteerIdle);
+  CHECK_EQ(next2p(kSteerHeat, t - 0.1f - 0.01f, t, 0.2f, 0.1f), kSteerHeat);
+  CHECK_EQ(next2p(kSteerIdle, t + 0.2f, t, 0.2f, 0.1f), kSteerCool);
+  CHECK_EQ(next2p(kSteerIdle, t + 0.2f - 0.01f, t, 0.2f, 0.1f), kSteerIdle);
+  CHECK_EQ(next2p(kSteerCool, t + 0.1f, t, 0.2f, 0.1f), kSteerIdle);
+  CHECK_EQ(next2p(kSteerCool, t + 0.1f + 0.01f, t, 0.2f, 0.1f), kSteerCool);
+  // With these thresholds the default edges are NOT edges: at
+  // 0.7 below target the call is long started, and at 0.3 below
+  // it a heat call is still running (its stop sits at 0.1).
+  CHECK_EQ(next2p(kSteerIdle, t - 0.7f, t, 0.2f, 0.1f), kSteerHeat);
+  CHECK_EQ(next2p(kSteerHeat, t - 0.3f, t, 0.2f, 0.1f), kSteerHeat);
+}
+
+TEST(steer2_wide_hysteresis_law) {
+  // Widest allowed hysteresis: on 1.5 / off 1.0.
+  const float t = 72.0f;
+  CHECK_EQ(next2p(kSteerIdle, t - 1.5f, t, 1.5f, 1.0f), kSteerHeat);
+  CHECK_EQ(next2p(kSteerIdle, t - 1.5f + 0.01f, t, 1.5f, 1.0f), kSteerIdle);
+  CHECK_EQ(next2p(kSteerHeat, t - 1.0f, t, 1.5f, 1.0f), kSteerIdle);
+  CHECK_EQ(next2p(kSteerHeat, t - 1.0f - 0.01f, t, 1.5f, 1.0f), kSteerHeat);
+  CHECK_EQ(next2p(kSteerIdle, t + 1.5f, t, 1.5f, 1.0f), kSteerCool);
+  CHECK_EQ(next2p(kSteerIdle, t + 1.5f - 0.01f, t, 1.5f, 1.0f), kSteerIdle);
+  CHECK_EQ(next2p(kSteerCool, t + 1.0f, t, 1.5f, 1.0f), kSteerIdle);
+  CHECK_EQ(next2p(kSteerCool, t + 1.0f + 0.01f, t, 1.5f, 1.0f), kSteerCool);
+  // The default 0.7 edge is inside the idle dead zone for
+  // starting (no new call), but it sits ABOVE the wide stop
+  // threshold (target - 1.0), so a running heat call stops
+  // there instead of riding on.
+  CHECK_EQ(next2p(kSteerIdle, t - 0.7f, t, 1.5f, 1.0f), kSteerIdle);
+  CHECK_EQ(next2p(kSteerHeat, t - 0.7f, t, 1.5f, 1.0f), kSteerIdle);
+}
+
+TEST(steer2_hysteresis_wobble_no_chatter) {
+  // With on 0.8 / off 0.2 the sensor can wobble around the stop
+  // threshold without re-triggering: once stopped, the room
+  // must fall all the way to the start threshold to call again.
+  const float t = 72.0f;
+  int state = kSteerIdle;
+  state = next2p(state, t - 0.8f, t, 0.8f, 0.2f);
+  CHECK_EQ(state, kSteerHeat);
+  state = next2p(state, t - 0.2f - 0.3f, t, 0.8f, 0.2f);  // 71.5: still calling
+  CHECK_EQ(state, kSteerHeat);
+  state = next2p(state, t - 0.2f + 0.1f, t, 0.8f, 0.2f);  // 71.9: stopped
+  CHECK_EQ(state, kSteerIdle);
+  state = next2p(state, t - 0.2f - 0.3f, t, 0.8f, 0.2f);  // 71.5 again: no re-call
+  CHECK_EQ(state, kSteerIdle);
+  state = next2p(state, t - 0.8f, t, 0.8f, 0.2f);         // 71.2: call again
+  CHECK_EQ(state, kSteerHeat);
+}
+
+TEST(steer2_full_cycle_walk) {
+  // Idle -> heat -> idle -> cool -> idle, one sensor reading
+  // per 30 s tick, state carried between ticks.
+  const float t = 73.0f;
+  int state = kSteerIdle;
+  state = next2(state, 73.0f, t);
+  CHECK_EQ(state, kSteerIdle);
+  state = next2(state, t - 0.7f, t);  // 72.3: heat starts
+  CHECK_EQ(state, kSteerHeat);
+  state = next2(state, 72.5f, t);     // warming, still calling
+  CHECK_EQ(state, kSteerHeat);
+  state = next2(state, t - 0.3f, t);  // 72.7: heat stops
+  CHECK_EQ(state, kSteerIdle);
+  state = next2(state, 73.0f, t);
+  CHECK_EQ(state, kSteerIdle);
+  state = next2(state, t + 0.7f, t);  // 73.7: cool starts
+  CHECK_EQ(state, kSteerCool);
+  state = next2(state, 73.5f, t);     // cooling, still calling
+  CHECK_EQ(state, kSteerCool);
+  state = next2(state, t + 0.3f, t);  // 73.3: cool stops
+  CHECK_EQ(state, kSteerIdle);
+  state = next2(state, 73.0f, t);
+  CHECK_EQ(state, kSteerIdle);
+}
+
+TEST(steer2_overshoot_never_jumps_side) {
+  // A heat call whose room overshoots far into cool territory
+  // stops to idle in one tick and only starts cooling on the
+  // NEXT tick; the mirror image for a cool call.
+  const float t = 73.0f;
+  int state = kSteerHeat;
+  state = next2(state, 78.0f, t);
+  CHECK_EQ(state, kSteerIdle);
+  state = next2(state, 78.0f, t);
+  CHECK_EQ(state, kSteerCool);
+  state = kSteerCool;
+  state = next2(state, 68.0f, t);
+  CHECK_EQ(state, kSteerIdle);
+  state = next2(state, 68.0f, t);
+  CHECK_EQ(state, kSteerHeat);
+}
+
+TEST(steer2_rapid_target_changes) {
+  // The target moves while a call is running. A call stops
+  // only when the sensor crosses the NEW stop threshold; the
+  // opposite side starts only on the tick after the stop.
+  const float t0 = 72.0f;
+  int state = kSteerIdle;
+  state = next2(state, 71.0f, t0);  // heat call at target 72
+  CHECK_EQ(state, kSteerHeat);
+  state = next2(state, 71.0f, 78.0f);  // target jumps up: still heating
+  CHECK_EQ(state, kSteerHeat);
+  state = next2(state, 77.7f, 78.0f);  // sensor reaches new stop: idle
+  CHECK_EQ(state, kSteerIdle);
+  state = next2(state, 77.7f, 65.0f);  // target drops below the room: cool
+  CHECK_EQ(state, kSteerCool);
+  state = next2(state, 77.7f, 72.0f);  // target back up: still cooling
+  CHECK_EQ(state, kSteerCool);
+  state = next2(state, 72.3f, 72.0f);  // sensor reaches cool stop: idle
+  CHECK_EQ(state, kSteerIdle);
+  state = next2(state, 71.0f, 72.0f);  // and the heat side starts again
+  CHECK_EQ(state, kSteerHeat);
+  // Target drop while heating stops the call in one tick, and
+  // the cool side picks it up on the next tick.
+  state = kSteerHeat;
+  state = next2(state, 71.0f, 70.0f);  // 71.0 >= 70 - 0.3: stop
+  CHECK_EQ(state, kSteerIdle);
+  state = next2(state, 71.0f, 70.0f);  // 71.0 >= 70 + 0.7: cool
+  CHECK_EQ(state, kSteerCool);
+}
+
+TEST(steer2_pair_target_extremes) {
+  std::pair<int, int> p;
+  // Absolute low edge: target 50.
+  p = steer_pair(kSteerIdle, 50.0f);
+  CHECK_EQ(p.first, 50);
+  CHECK_EQ(p.second, 53);
+  p = steer_pair(kSteerHeat, 50.0f);
+  CHECK_EQ(p.first, 51);
+  CHECK_EQ(p.second, 54);
+  p = steer_pair(kSteerCool, 50.0f);
+  CHECK_EQ(p.first, 50);
+  CHECK_EQ(p.second, 53);
+  // Absolute high edge: target 99.
+  p = steer_pair(kSteerIdle, 99.0f);
+  CHECK_EQ(p.first, 96);
+  CHECK_EQ(p.second, 99);
+  p = steer_pair(kSteerHeat, 99.0f);
+  CHECK_EQ(p.first, 96);
+  CHECK_EQ(p.second, 99);
+  p = steer_pair(kSteerCool, 99.0f);
+  CHECK_EQ(p.first, 95);
+  CHECK_EQ(p.second, 98);
+  // Mid-range spot check.
+  p = steer_pair(kSteerIdle, 85.0f);
+  CHECK_EQ(p.first, 83);
+  CHECK_EQ(p.second, 87);
+  p = steer_pair(kSteerHeat, 85.0f);
+  CHECK_EQ(p.first, 86);
+  CHECK_EQ(p.second, 89);
+  p = steer_pair(kSteerCool, 85.0f);
+  CHECK_EQ(p.first, 81);
+  CHECK_EQ(p.second, 84);
+  // Half-degree targets round away from zero for the pair.
+  p = steer_pair(kSteerIdle, 50.5f);  // lroundf -> 51
+  CHECK_EQ(p.first, 50);
+  CHECK_EQ(p.second, 53);
+  p = steer_pair(kSteerIdle, 98.5f);  // lroundf -> 99
+  CHECK_EQ(p.first, 96);
+  CHECK_EQ(p.second, 99);
+  // Every integer target in range: the pair always passes the
+  // deadband and stays inside 50..99, in every state.
+  for (int ti = 50; ti <= 99; ti++) {
+    for (int s : {kSteerIdle, kSteerHeat, kSteerCool}) {
+      p = steer_pair(s, (float) ti);
+      CHECK(comfort_pair_ok(p.first, p.second));
+      CHECK(p.first >= 50);
+      CHECK(p.second <= 99);
+    }
+  }
+}
+
+TEST(steer2_law_at_target_extremes) {
+  // The thresholds work at the clamped ends of the target range.
+  CHECK_EQ(next2(kSteerIdle, 49.3f, 50.0f), kSteerHeat);
+  CHECK_EQ(next2(kSteerIdle, 49.7f, 50.0f), kSteerIdle);
+  CHECK_EQ(next2(kSteerHeat, 49.7f, 50.0f), kSteerIdle);
+  CHECK_EQ(next2(kSteerIdle, 99.7f, 99.0f), kSteerCool);
+  CHECK_EQ(next2(kSteerIdle, 99.3f, 99.0f), kSteerIdle);
+  CHECK_EQ(next2(kSteerCool, 99.3f, 99.0f), kSteerIdle);
+}
+
+TEST(steer2_fractional_target_thresholds_vs_pair) {
+  // Thresholds compare against the RAW float target; the pair
+  // uses lroundf(target). At 72.5 the heat call starts at 71.8
+  // but the pair is built from 73.
+  const float t = 72.5f;
+  CHECK_EQ(next2(kSteerIdle, t - 0.7f, t), kSteerHeat);
+  CHECK_EQ(next2(kSteerIdle, t - 0.7f + 0.01f, t), kSteerIdle);
+  std::pair<int, int> p = steer_pair(kSteerHeat, t);
+  CHECK_EQ(p.first, 74);
+  CHECK_EQ(p.second, 77);
+  p = steer_pair(kSteerIdle, t);
+  CHECK_EQ(p.first, 71);
+  CHECK_EQ(p.second, 75);
+  // At 72.4 the pair is built from 72 and the start is at 71.7.
+  const float t2 = 72.4f;
+  CHECK_EQ(next2(kSteerIdle, t2 - 0.7f, t2), kSteerHeat);
+  p = steer_pair(kSteerHeat, t2);
+  CHECK_EQ(p.first, 73);
+  CHECK_EQ(p.second, 76);
+}
+
+TEST(steer2_adoption_parameterized_thresholds) {
+  // Adoption uses the OFF offset, not the on offset: with
+  // on 0.8 / off 0.2 a compressor adopts a cool call just above
+  // target + 0.2, and a blower adopts a heat call just below
+  // target - 0.2.
+  const float t = 72.0f;
+  auto np = [](int state, float sensor, float target, int comp, int rpm, int stored) {
+    return steer_next_state(state, sensor, target, comp, rpm, stored, 0.8f, 0.2f);
+  };
+  CHECK_EQ(np(kSteerIdle, t + 0.2f, t, 1, -1, 71), kSteerIdle);  // at the stop line: no adopt
+  CHECK_EQ(np(kSteerIdle, t + 0.2f + 0.01f, t, 1, -1, 71), kSteerCool);
+  CHECK_EQ(np(kSteerHeat, t + 0.2f + 0.01f, t, 1, -1, 71), kSteerCool);
+  CHECK_EQ(np(kSteerIdle, t - 0.2f, t, 0, 800, 74), kSteerIdle);  // at the stop line: no adopt
+  CHECK_EQ(np(kSteerIdle, t - 0.2f - 0.01f, t, 0, 800, 74), kSteerHeat);
+  // Stored-byte park moves with the ROUNDED target: at target
+  // 72.5 the park is lroundf(72.5) - 2 = 71, so stored 72
+  // adopts and stored 71 does not.
+  CHECK_EQ(np(kSteerIdle, 72.0f, 72.5f, 0, 800, 72), kSteerHeat);
+  CHECK_EQ(np(kSteerIdle, 72.0f, 72.5f, 0, 800, 71), kSteerIdle);
+}
+
+TEST(steer2_adoption_unknown_and_garbage_inputs) {
+  const float t = 73.0f;
+  // Heat adoption needs compressor EXACTLY 0: unknown (-1)
+  // with a turning blower adopts nothing.
+  CHECK_EQ(steer_next_state(kSteerIdle, t - 0.5f, t, -1, 800, 74), kSteerIdle);
+  // A negative rpm other than -1 is still "not turning".
+  CHECK_EQ(steer_next_state(kSteerIdle, t - 0.5f, t, 0, -2, 74), kSteerIdle);
+  // A negative stored byte (row not cached) is below any park.
+  CHECK_EQ(steer_next_state(kSteerIdle, t - 0.5f, t, 0, 800, -1), kSteerIdle);
+  // Compressor running but the sensor on the cold side: the
+  // cool branch cannot fire, and comp != 0 blocks heat too.
+  CHECK_EQ(steer_next_state(kSteerIdle, t - 0.5f, t, 1, 800, 74), kSteerIdle);
+  // An out-of-range compressor value adopts neither side.
+  CHECK_EQ(steer_next_state(kSteerIdle, t + 0.5f, t, 2, -1, 71), kSteerIdle);
+  CHECK_EQ(steer_next_state(kSteerIdle, t - 0.5f, t, 2, 800, 74), kSteerIdle);
+  // Adoption is idle-only: from heat, a turning blower with a
+  // high stored byte leaves the heat call running (it is below
+  // its stop threshold), it does not re-adopt it.
+  CHECK_EQ(steer_next_state(kSteerHeat, t - 0.5f, t, 0, 800, 74), kSteerHeat);
+}
+
+TEST(steer2_nan_and_inf_sensor_core_behavior) {
+  // The pure core has no sensor-validity guard: the yaml
+  // steering tick rejects NaN / stale / unsynced-clock readings
+  // BEFORE calling the law (thermostat.yaml, sensor validity
+  // step). Pinned here so a future core change cannot silently
+  // alter what happens if a NaN ever reaches the law: every
+  // comparison with NaN is false, so the state is sticky — a
+  // call in progress never stops, idle never starts one.
+  const float t = 73.0f;
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  CHECK_EQ(next2(kSteerIdle, nan, t), kSteerIdle);
+  CHECK_EQ(next2(kSteerHeat, nan, t), kSteerHeat);
+  CHECK_EQ(next2(kSteerCool, nan, t), kSteerCool);
+  CHECK_EQ(steer_next_state(kSteerIdle, nan, t, 1, 800, 74), kSteerIdle);
+  CHECK_EQ(steer_next_state(kSteerHeat, nan, t, 1, 800, 74), kSteerHeat);
+  // Infinities behave like readings far past the thresholds.
+  const float inf = std::numeric_limits<float>::infinity();
+  CHECK_EQ(next2(kSteerIdle, inf, t), kSteerCool);
+  CHECK_EQ(next2(kSteerIdle, -inf, t), kSteerHeat);
+  CHECK_EQ(next2(kSteerHeat, inf, t), kSteerIdle);
+  CHECK_EQ(next2(kSteerCool, -inf, t), kSteerIdle);
+}
+
+TEST(steer2_off_reset_unknown_modes) {
+  // Anything that is not Heat or Cool falls back to the pair —
+  // including mode values the 4605 encoding never produces
+  // (the caller maps a > 120 s stale polled mode to -1, and
+  // the wall can in principle report a value outside 0..4).
+  const int modes[] = {-1, -2, -120, 5, 6, 99, 255};
+  for (int m : modes) {
+    SteerOffReset r = steer_off_reset(m, 72.0f);
+    CHECK(r.write_heat);
+    CHECK_EQ(r.heat_f, 72);
+    CHECK(r.write_cool);
+    CHECK_EQ(r.cool_f, 75);
+  }
+}
+
+TEST(steer2_off_reset_target_clamps) {
+  // Targets outside 50..99 clamp before the reset is built;
+  // the pair clamp then keeps cool <= 99 by pulling heat down.
+  SteerOffReset r;
+  r = steer_off_reset(kModeAuto, 49.0f);
+  CHECK_EQ(r.heat_f, 50);
+  CHECK_EQ(r.cool_f, 53);
+  r = steer_off_reset(kModeAuto, 0.0f);
+  CHECK_EQ(r.heat_f, 50);
+  CHECK_EQ(r.cool_f, 53);
+  r = steer_off_reset(kModeAuto, -5.0f);
+  CHECK_EQ(r.heat_f, 50);
+  CHECK_EQ(r.cool_f, 53);
+  r = steer_off_reset(kModeAuto, 100.0f);
+  CHECK_EQ(r.heat_f, 96);
+  CHECK_EQ(r.cool_f, 99);
+  r = steer_off_reset(kModeAuto, 120.0f);
+  CHECK_EQ(r.heat_f, 96);
+  CHECK_EQ(r.cool_f, 99);
+  r = steer_off_reset(kModeAuto, 98.0f);
+  CHECK_EQ(r.heat_f, 96);
+  CHECK_EQ(r.cool_f, 99);
+  r = steer_off_reset(kModeAuto, 97.0f);
+  CHECK_EQ(r.heat_f, 96);
+  CHECK_EQ(r.cool_f, 99);
+  r = steer_off_reset(kModeAuto, 96.0f);
+  CHECK_EQ(r.heat_f, 96);
+  CHECK_EQ(r.cool_f, 99);
+  r = steer_off_reset(kModeAuto, 95.0f);
+  CHECK_EQ(r.heat_f, 95);
+  CHECK_EQ(r.cool_f, 98);
+  // Single-side writes clamp the same way, and never touch the
+  // other byte.
+  r = steer_off_reset(kModeHeat, 100.0f);
+  CHECK(r.write_heat);
+  CHECK_EQ(r.heat_f, 99);
+  CHECK(!r.write_cool);
+  CHECK_EQ(r.cool_f, -1);
+  r = steer_off_reset(kModeCool, 49.0f);
+  CHECK(!r.write_heat);
+  CHECK_EQ(r.heat_f, -1);
+  CHECK(r.write_cool);
+  CHECK_EQ(r.cool_f, 50);
+  // Fractional targets round (lroundf, halves away from zero).
+  r = steer_off_reset(kModeAuto, 72.4f);
+  CHECK_EQ(r.heat_f, 72);
+  CHECK_EQ(r.cool_f, 75);
+  r = steer_off_reset(kModeAuto, 72.5f);
+  CHECK_EQ(r.heat_f, 73);
+  CHECK_EQ(r.cool_f, 76);
+  r = steer_off_reset(kModeHeat, 72.5f);
+  CHECK_EQ(r.heat_f, 73);
+  r = steer_off_reset(kModeCool, 72.5f);
+  CHECK_EQ(r.cool_f, 73);
+}
+
+TEST(steer2_off_reset_pair_all_targets) {
+  // Every integer target in range, every pair mode: the reset
+  // pair always passes the deadband with exactly a 3 F gap and
+  // stays inside 50..99.
+  const int modes[] = {kModeAuto, kModeOff, kModeFanOnly, -1, 5};
+  for (int ti = 50; ti <= 99; ti++) {
+    for (int m : modes) {
+      SteerOffReset r = steer_off_reset(m, (float) ti);
+      CHECK(r.write_heat);
+      CHECK(r.write_cool);
+      CHECK(comfort_pair_ok(r.heat_f, r.cool_f));
+      CHECK_EQ(r.cool_f, r.heat_f + 3);
+      CHECK(r.heat_f >= 50);
+      CHECK(r.cool_f <= 99);
+    }
+  }
+}
+
+TEST(steer2_off_reset_single_side_needs_deadband_exemption) {
+  // The Heat/Cool reset writes ONE byte; the byte it does not
+  // touch may legitimately sit inside the 3 F gap — so the
+  // resulting pair FAILS comfort_pair_ok. That is exactly why
+  // the yaml reset passes deadband_exempt=true on the
+  // single-side writes: the pair guard must not be applied to
+  // a write the reset deliberately leaves one-sided.
+  std::vector<uint8_t> row(35, 0);
+  row[28] = 70;  // manual heat standing
+  row[29] = 73;  // manual cool standing
+  SteerOffReset r = steer_off_reset(kModeHeat, 72.0f);
+  CHECK(r.write_heat);
+  CHECK(!r.write_cool);
+  ComfortApplyResult applied = comfort_apply(row, kActivityManual, r.heat_f, -1, -1);
+  CHECK(applied.changed);
+  CHECK_EQ(comfort_heat_f(row, kActivityManual), 72);
+  CHECK_EQ(comfort_cool_f(row, kActivityManual), 73);
+  CHECK(comfort_pair_ok(comfort_heat_f(row, kActivityManual),
+                        comfort_cool_f(row, kActivityManual)) == false);
+  // Mirror image on the cool side.
+  row[28] = 71;
+  row[29] = 75;
+  r = steer_off_reset(kModeCool, 72.0f);
+  CHECK(!r.write_heat);
+  CHECK(r.write_cool);
+  applied = comfort_apply(row, kActivityManual, -1, r.cool_f, -1);
+  CHECK(applied.changed);
+  CHECK_EQ(comfort_heat_f(row, kActivityManual), 71);
+  CHECK_EQ(comfort_cool_f(row, kActivityManual), 72);
+  CHECK(comfort_pair_ok(comfort_heat_f(row, kActivityManual),
+                        comfort_cool_f(row, kActivityManual)) == false);
+  // The pair-mode reset on the same standing row lands a legal
+  // pair, so it needs no exemption.
+  row[28] = 70;
+  row[29] = 73;
+  r = steer_off_reset(kModeAuto, 72.0f);
+  applied = comfort_apply(row, kActivityManual, r.heat_f, r.cool_f, -1);
+  CHECK(applied.changed);
+  CHECK(comfort_pair_ok(comfort_heat_f(row, kActivityManual),
+                        comfort_cool_f(row, kActivityManual)));
+}
