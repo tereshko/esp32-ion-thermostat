@@ -1,0 +1,70 @@
+title: Термостат
+views:
+  - title: Дом
+    path: home
+    icon: mdi:thermostat
+    type: sections
+    max_columns: 2
+    sections:
+      - type: grid
+        cards:
+          - type: custom:mushroom-template-card
+            primary: >-
+              {{ states('sensor.diy_thermostat_room_1_temperature') | float(0) | round(1) }}°
+            secondary: >-
+              Детская · цель {{ states('number.korridor_diy_thermostat_nursery_target_degf') | float(0) | round(0) }}°
+            icon: mdi:baby-room
+            icon_color: >-
+              {% if is_state('switch.korridor_diy_thermostat_nursery_temperature_control', 'on') %}orange{% else %}grey{% endif %}
+            layout: horizontal
+          - type: custom:mushroom-template-card
+            primary: >-
+              {{ states('sensor.diy_thermostat_outdoor_temperature') | float(0) | round(1) }}°
+            secondary: Улица
+            icon: mdi:weather-partly-cloudy
+            layout: horizontal
+      - type: grid
+        title: Управление
+        cards:
+          - type: custom:mushroom-select-card
+            entity: select.korridor_diy_thermostat_hvac_mode
+            name: Режим
+            icon: mdi:thermostat
+          - type: custom:mushroom-number-card
+            entity: number.korridor_diy_thermostat_nursery_target_degf
+            name: Цель в детской
+            icon: mdi:baby-room
+            display_mode: slider
+          - type: custom:mushroom-entity-card
+            entity: switch.korridor_diy_thermostat_nursery_temperature_control
+            name: Держать по детской
+            icon: mdi:thermometer-check
+          - type: custom:mushroom-number-card
+            entity: number.korridor_diy_thermostat_manual_heat_setpoint
+            name: Тепло вручную
+            icon: mdi:fire
+            display_mode: slider
+          - type: custom:mushroom-number-card
+            entity: number.korridor_diy_thermostat_manual_cool_setpoint
+            name: Холод вручную
+            icon: mdi:snowflake
+            display_mode: slider
+      - type: grid
+        title: Комнаты
+        cards:
+          - type: custom:mushroom-chips-card
+            chips:
+              - type: entity
+                entity: sensor.diy_thermostat_room_1_temperature
+                icon: mdi:baby-room
+              - type: entity
+                entity: sensor.diy_thermostat_room_1_humidity
+              - type: entity
+                entity: sensor.korridor_diy_thermostat_room_2_temperature
+                icon: mdi:bed
+              - type: entity
+                entity: sensor.diy_thermostat_heat_source
+                icon: mdi:radiator
+              - type: entity
+                entity: binary_sensor.korridor_diy_thermostat_bus_healthy
+                icon: mdi:check-network

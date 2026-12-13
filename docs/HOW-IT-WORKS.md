@@ -366,8 +366,10 @@ node build; `firmware/home-assistant.yaml` is its HA package.
   filter reminder driven by real blower hours.
 
 File-level facts (core blocks, helper entity ids, scripts and
-automations, sensor platforms): `docs/ENTITY-INDEX.md`. The build
-history starts at `docs/firmware-history/PHASE1-2.md`.
+automations, sensor platforms): `docs/ENTITY-INDEX.md`. The HA side
+(dashboard, full entity inventory, live-vs-repo ID mismatch):
+`docs/HOME-ASSISTANT.md`. The build history starts at
+`docs/firmware-history/PHASE1-2.md`.
 
 *Update (2026-12-09):* the unified build described above is the one
 in service since 2026-11-30 (with the HA package **not** installed —
