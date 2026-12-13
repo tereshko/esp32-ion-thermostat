@@ -37,6 +37,94 @@ Four statements in the 2026-11-26 text below are superseded:
    PR-by-PR record is `HISTORY.md`; all open items are indexed in
    `OPEN-ITEMS.md`.
 
+## Addendum — 2026-12-10 → 2026-12-12
+
+- **PR #23 (merge `6411e60`, 2026-12-10) — mode-aware switch-off
+  reset for nursery control.** Turning the Nursery Temperature
+  Control switch off now writes the manual setpoint(s) back from
+  the nursery target once, mode-aware (Heat: heat = target only;
+  Cool: cool = target only; Auto/Off/Fan Only or unknown/stale
+  mode: pair target / target + 3). One-shot, no retry; single-side
+  writes are exempt from the write-core deadband guard only. Full
+  rule in the D12 addendum below. The live node has **not** been
+  flashed with it yet.
+- **PR #29 (merge `300b4ba`, 2026-12-12) — nursery hysteresis
+  offsets as HA numbers.** See the D12 thresholds addendum below
+  (defaults 0.7 / 0.3, unchanged behaviour until moved). The live
+  node has **not** been flashed with it yet.
+- **PR #30 (merge `e7a2f2e`, 2026-12-12) — Home Assistant
+  documentation.** `docs/HOME-ASSISTANT.md` + the Mushroom
+  dashboard (`home-assistant/ha-dashboard-mushroom.yaml`, copied
+  verbatim). It records a live-vs-repo entity-ID mismatch that
+  matters for every future HA edit: live control entities use the
+  `korridor_diy_thermostat_*` prefix (the repo YAML predicts
+  `diy_thermostat_*`), and the live nursery target is
+  `..._nursery_target_degf` (ESPHome 2026.10.0 slugifies the same
+  name to `..._nursery_target_f`); the HA package
+  (`firmware/home-assistant.yaml`) uses `diy_thermostat_*` and
+  needs adapting before install.
+- **PR #31 (merge `7e29e80`, 2026-12-12) — node firmware version
+  in HA.** Single constant `infinitesp_core::kNodeFwVersion`
+  (now 31), bumped per node PR — the node's counterpart of
+  `PANEL_FW_BUILD`. Exposed as a diagnostic text sensor "Node
+  Firmware Version" (`node-fw build 31`) and printed in the boot
+  log, so the build the live node runs is visible in HA. The
+  live node has **not** been flashed with it yet; the owner
+  plans to flash PR #29–#31 by OTA the next day.
+- **No-heat incident, 2026-12-12 03:47 (open diagnostic item).**
+  HA showed nursery 71.6 °F, target 73 °F, mode Heat, nursery
+  control ON, manual pair stuck at 70/74 — the furnace did not
+  start, although the D12 law should have fired (heat starts at
+  target − 0.7 = 72.3). Wall photos the same night: HEAT TO 70
+  at 03:50 (room 70), then HEAT TO 72 at 03:53 (room 71). Audit
+  of the firing path found **no code bug provable**: the law,
+  the tick, the switch gating and the write-core guards all
+  check out in the tree. The telling clue: 70/74 is exactly the
+  idle pair for target **72** — the law had not written since
+  the target moved to 73. Ranked suspects: (1) BLE sensor data
+  older than the 900 s staleness gate — the law then stays
+  silent while HA still shows the last temperature; (2) a
+  steering write refused by a hub guard (rate limit, stale row
+  cache, bus health); (3) the node running old firmware (the
+  owner confirmed he had not flashed). Deciding checks: the
+  Room 1 entity's last-updated time in HA (older than 15 min
+  confirms suspect 1 with no console needed), and the node log
+  lines `nursery law: …` / `[W][steering]: sensor invalid …
+  ble age …` / `nursery law write refused by a hub guard`.
+  Stays open in `OPEN-ITEMS.md` until the owner flashes and
+  confirms a heat call. Detail: `OPEN-ITEMS.md`.
+- **Unified nursery steering — PROPOSAL, awaiting the owner's
+  go (2026-12-12, not decided).** The owner proposed dropping
+  the separate Nursery Target number: when nursery control is
+  ON, the manual heat/cool setpoints ARE the targets (set heat
+  72 → the law drives the house to 72 by the nursery sensor;
+  set cool 71 → it holds 71); the on/off offsets still apply
+  around the manual setpoint. When control is OFF, manual
+  setpoints behave as today (wall manual). Recorded in
+  `OPEN-ITEMS.md`; do not implement until he confirms.
+- **Temperature-sensor architecture — DECIDED 2026-12-12: new
+  sensors attach with no new build; the work goes into the UI
+  panel firmware only.** The design is indirection: firmware
+  reads one stable source and the physical sensor behind it is
+  chosen at runtime. For the panel that means an on-screen BLE
+  scan → tap-to-select → stored in NVS (panel agent in
+  progress). The headless core node is **not** touched by this
+  change.
+- **Furnace stage / flame / blower telemetry in HA — open
+  question (2026-12-12).** The owner asked whether HA can show
+  which heat stage runs and whether gas is burning vs the
+  blower only moving already-heated air. Research in progress;
+  no byte positions are claimed until proven against captures.
+  Recorded in `OPEN-ITEMS.md`.
+- **Test-coverage campaign — in progress (owner's max-effort
+  order, 2026-12-12).** A coordinator is fanning workers out
+  over the whole tree (node core, emulated-bus end-to-end,
+  panel logic, boundaries). Baseline at campaign start:
+  **71 tests / 836 checks / 0 failed** (verified by a full
+  suite run 2026-12-12). Rules stand: tests are append-only; a
+  failing new test is a proven bug to report, never a test to
+  weaken or a fix to make silently.
+
 ### Panel decisions (D13+, December 2026)
 
 The node decisions D1–D12 stand below (§6). The panel added its own:

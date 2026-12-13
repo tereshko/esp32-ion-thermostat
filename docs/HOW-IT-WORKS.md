@@ -344,14 +344,23 @@ node build; `firmware/home-assistant.yaml` is its HA package.
   blower RPM, compressor state, outdoor temperature, bus health).
 - Control: ten setpoint numbers (heat/cool × 5 activities) through the
   single guarded write-core of §6 — no climate component.
-- Sensor steering: optional BLE room sensor feedback — the stored
-  manual bytes are nudged toward the room target (error = target −
-  sensor, step clamped to ±6 °F per 30 s tick, whole-degree steps of
-  round(error) — the loop settles within ±0.5 °F),
-  inert when the sensor is stale (>15 min) — no writes without fresh
-  data. (The phase-4 gradient form, which steered by the wall
-  reading, is superseded: this thermostat serves no wall temperature
-  to a SAM. See firmware-history/PHASE5 §3.)
+- Sensor steering (nursery control, D12 in
+  `docs/STATUS-AND-PLAN.md`): the owner's two-state on/off law on
+  the BLE nursery sensor, evaluated every 30 s. HEAT — sensor ≤
+  target − 0.7 °F starts a call (wall heat byte = target + 1);
+  sensor ≥ target − 0.3 °F stops it (heat byte = target − 2; the
+  furnace's ~2 min blower tail carries the room the rest of the
+  way). COOL mirrors (+0.7 / +0.3, bytes target − 1 / target + 2).
+  Idle pair = target − 2 / target + 2. The 0.7 / 0.3 offsets are
+  two HA numbers since PR #29 ("Nursery On/Off Offset °F",
+  defaults 0.7 / 0.3; a set that would invert the hysteresis is
+  rejected). Inert when the sensor is stale (>900 s) — no writes
+  without fresh data. Switching the control off writes the manual
+  setpoint(s) back from the target once, mode-aware (PR #23).
+  (The phase-4/phase-5 gradient form — manual bytes nudged toward
+  the room target, step clamped to ±6 °F per tick — is superseded
+  since 2026-12-01: this thermostat serves no wall temperature to
+  a SAM. See firmware-history/PHASE5 §3.)
 - Fan circulation with call credit: real heating/cooling fan minutes
   count toward the hourly circulation target; the node only tops up
   the remainder, and only under its ownership rules.
@@ -371,12 +380,17 @@ automations, sensor platforms): `docs/ENTITY-INDEX.md`. The HA side
 `docs/HOME-ASSISTANT.md`. The build history starts at
 `docs/firmware-history/PHASE1-2.md`.
 
-*Update (2026-12-09):* the unified build described above is the one
+*Update (2026-12-12):* the unified build described above is the one
 in service since 2026-11-30 (with the HA package **not** installed —
 profiles and the heartbeat/dead-man are configured off, decisions
 D10/D11 in `docs/STATUS-AND-PLAN.md`; setpoints are driven manually
-and by the nursery steering law, D12). The repository also carries a
-second firmware, the wall panel (`panel-fw/`), which does not touch
+and by the nursery steering law, D12, whose offsets are HA numbers
+since PR #29). The node firmware version is a single constant
+(`kNodeFwVersion`, now 31) exposed in HA as a text sensor since
+PR #31 — but the live node has **not** been flashed with PR #23 /
+#29 / #31 yet; the owner plans the OTA flash the next day after
+2026-12-12. The repository also carries a second firmware, the wall
+panel (`panel-fw/`), which does not touch
 the bus yet: `docs/PANEL-HARDWARE-AND-DESIGN.md`.
 
 ## 12. What is still unknown (data, not code)
