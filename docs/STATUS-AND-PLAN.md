@@ -110,12 +110,25 @@ Four statements in the 2026-11-26 text below are superseded:
   scan → tap-to-select → stored in NVS (panel agent in
   progress). The headless core node is **not** touched by this
   change.
-- **Furnace stage / flame / blower telemetry in HA — open
-  question (2026-12-12).** The owner asked whether HA can show
+- **Furnace stage / flame / blower telemetry in HA — RESOLVED
+  2026-12-13 (PR #35).** The owner asked whether HA can show
   which heat stage runs and whether gas is burning vs the
-  blower only moving already-heated air. Research in progress;
-  no byte positions are claimed until proven against captures.
-  Recorded in `OPEN-ITEMS.md`.
+  blower only moving already-heated air. Proven against
+  captures, three heat calls: heat stage is furnace 0316 byte
+  0 (0/1/2, already exposed as "IDU Heat Stage"); the burner
+  state is furnace 0306 bytes [5..6] (02 A8 burning, 00 C8
+  otherwise), gated on the steady-state 0305 marker [11] =
+  0x78 — the gate suppresses the power-up default word, which
+  reads 02 A8 for minutes after a power-up with no burner. New
+  entity "Burner Active" (`binary_sensor.diy_thermostat_burner_active`,
+  live `binary_sensor.korridor_diy_thermostat_burner_active`);
+  stage is the accepted stage, not flame proof — the two
+  disagree for ~1 min at ignition. Honest limit: whether the
+  02 A8 word tracks the gas valve, the flame sensor, or the
+  heat-exchanger state inside the board is not proven, so the
+  sensor is named for the observable. Detail:
+  `docs/HOW-IT-WORKS.md` §5/§12; decoders pinned by
+  `tests/test_furnace_state.cpp` and the host scenario.
 - **Test-coverage campaign — in progress (owner's max-effort
   order, 2026-12-12).** A coordinator is fanning workers out
   over the whole tree (node core, emulated-bus end-to-end,
@@ -124,6 +137,25 @@ Four statements in the 2026-11-26 text below are superseded:
   suite run 2026-12-12). Rules stand: tests are append-only; a
   failing new test is a proven bug to report, never a test to
   weaken or a fix to make silently.
+
+## Addendum — 2026-12-13
+
+- **PR #34 (merge `35231c4`, 2026-12-13) — panel BLE sensor
+  picker.** UI firmware only, node untouched, no
+  `PANEL_FW_BUILD` bump. Panel had no BLE/HA link; now an ATC1441
+  parser, NimBLE scan manager and a Settings → Sensors → "Room
+  sensors" picker (tap Nursery/Bedroom → tap a discovered sensor
+  → stored in NVS). Still owed: bench verification (real scan vs
+  Room 1/2, pick persistence, Wi-Fi+BLE coexistence, headroom);
+  the HA API client for HA-only sensors does not exist yet.
+- **PR #35 (2026-12-13) — furnace operating-state telemetry
+  for the headless node.** See the resolved item above: new
+  "Burner Active" binary sensor + the already-spawned "IDU Heat
+  Stage" / "Blower RPM" / "Airflow CFM" sensors named as the
+  answer set. `kNodeFwVersion` 31 → 35. Unit suite 238 tests /
+  18,519 checks / 0 failed; host scenario 21 checks passed
+  (idle / burning / commissioning). The live node has **not**
+  been flashed with it yet.
 
 ### Panel decisions (D13+, December 2026)
 

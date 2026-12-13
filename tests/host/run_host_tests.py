@@ -43,6 +43,28 @@ Scenario (steering pair write, end to end — the furnace's answer):
      cover the whole chain sensor -> law -> write-core -> bus ->
      wall -> read-back.
 
+Scenario (furnace operating state, end to end):
+  9. The wall also plays the furnace: every 2 s it emits the
+     thermostat<->furnace traffic the hub passively snoops — a
+     0305 demand write (0x20 -> 0x44), a 0306 status reply and a
+     0316 config reply (0x44 -> 0x20) — all rows golden vectors
+     from the real captures. The driver switches the furnace
+     script through three phases with a trigger file and checks
+     the hub's 5 s "FURNACE STATE" log line each time:
+       idle:          0305 steady idle, 0306 idle, 0316 stage 0
+                      -> burner=0 stage=0 rpm=0
+       burning:       0305 steady stage-2 heat, 0306 02 A8 at
+                      1304 RPM / 1617 CFM, 0316 stage 2
+                      -> burner=1 stage=2 rpm=1304
+       commissioning: 0305 [11]=0x00, 0306 02 A8 (the power-up
+                      default word), 0316 stage 0
+                      -> burner=0 stage=0 rpm=0 — the demand
+                      gate suppresses the false burner.
+     This is the read-back proof the stage/burner decodes work
+     on the wire, not just in the unit tests: the pure decoders
+     are pinned by tests/test_furnace_state.cpp; this stage
+     covers snooping -> store -> getter -> log.
+
 Exit code 0 = PASS. Real-time by design (the component's poll
 cadences are wall-clock): expect ~1-2 minutes.
 """
@@ -69,8 +91,10 @@ WORKDIR = "/tmp/infinitesp-host-test"
 PTY_LINK = "/tmp/infinitesp-uart-pty"
 TRIGGER = os.path.join(WORKDIR, "select_trigger")
 PAIR_TRIGGER = os.path.join(WORKDIR, "pair_trigger")
+FURNACE_TRIGGER = os.path.join(WORKDIR, "furnace_trigger")
 
 ADDR_TSTAT = 0x20
+ADDR_IDU = 0x44
 ADDR_SAM = 0x92
 FUNC_READ = 0x0B
 FUNC_REPLY = 0x06
@@ -90,6 +114,42 @@ COMFORT_ROW = bytes.fromhex(
 # captures (the diagnostic-seat replies carry zeroed rows there).
 ROW_3B02 = bytes(29)
 ROW_3B03 = bytes(150)
+
+# --- Golden furnace data (real captures; see traces/ in the dev
+# workspace). Each phase is (0305 demand write, 0306 status
+# reply, 0316 config reply) — the same rows pinned by
+# tests/test_furnace_state.cpp. ---
+# idle: segment 06 17:16 UTC — steady demand, blower stopped.
+FURNACE_IDLE = (
+    bytes.fromhex("000000000000000000000078"),
+    bytes.fromhex("010000000000C808CA00"),
+    bytes.fromhex("000000000000020000780100036B"))
+# burning: segment 06 17:20:49-56 UTC — stage-2 demand (CFM
+# 1617), 0306 word 02 A8 at 1304 RPM / 1617 CFM, 0316 stage 2.
+FURNACE_BURNING = (
+    bytes.fromhex("020000000651000000000078"),
+    bytes.fromhex("010518065102A808CA18"),
+    bytes.fromhex("02000000065102BB2E780100036B"))
+# commissioning: the power-up default — demand marker 0x00
+# (coldstart 1F write, 16:57:57 UTC), 0306 word 02 A8 with the
+# blower stopped (segment 06 17:19:52 row shape), 0316 stage 0.
+# A burner lit with the blower stopped is impossible, so the
+# 02 A8 word here is the default, not a burner — the demand
+# gate must read it as OFF.
+FURNACE_COMMISSIONING = (
+    bytes.fromhex("000000000000000000000000"),
+    bytes.fromhex("010000055802A808CA00"),
+    bytes.fromhex("000000000000020000780100036B"))
+FURNACE_PHASES = {
+    "idle": FURNACE_IDLE,
+    "burning": FURNACE_BURNING,
+    "commissioning": FURNACE_COMMISSIONING,
+}
+FURNACE_EXPECTED = {
+    "idle": "FURNACE STATE burner=0 stage=0 rpm=0",
+    "burning": "FURNACE STATE burner=1 stage=2 rpm=1304",
+    "commissioning": "FURNACE STATE burner=0 stage=0 rpm=0",
+}
 
 MODE_HEAT = 1
 
@@ -144,6 +204,47 @@ class FakeWall(threading.Thread):
         self.sysctrl_reads = 0      # 4605 reads seen from the SAM seat
         self.comfort_reads = 0      # 400A reads seen from the SAM seat
         self.stop_flag = False
+        # Furnace script (scenario 3): the wall plays the furnace
+        # too, emitting the thermostat<->furnace traffic the hub
+        # passively snoops. Starts idle; the driver switches the
+        # phase with the furnace trigger file.
+        self.furnace_phase = "idle"
+        self.next_furnace_emit = time.time() + 1.0
+
+    def _poll_furnace_trigger(self):
+        if not os.path.exists(FURNACE_TRIGGER):
+            return
+        try:
+            with open(FURNACE_TRIGGER) as f:
+                phase = f.read().strip()
+            os.unlink(FURNACE_TRIGGER)
+        except OSError:
+            return
+        if phase in FURNACE_PHASES:
+            with self.lock:
+                self.furnace_phase = phase
+
+    def _emit_furnace(self):
+        # One round of furnace traffic, as the real bus carries
+        # it: the thermostat's 0305 demand write (0x20 -> 0x44),
+        # then the furnace's 0306 status and 0316 config replies
+        # (0x44 -> 0x20). The hub never initiates these — it
+        # only snoops them — so the wall must generate them.
+        with self.lock:
+            demand, status, config = FURNACE_PHASES[self.furnace_phase]
+        self.send(build_frame(ADDR_IDU, 0x01, ADDR_TSTAT, 0x01, FUNC_WRITE,
+                              bytes([0x00, 0x03, 0x05]) + demand))
+        self.send(build_frame(ADDR_TSTAT, 0x01, ADDR_IDU, 0x01, FUNC_REPLY,
+                              bytes([0x00, 0x03, 0x06]) + status))
+        self.send(build_frame(ADDR_TSTAT, 0x01, ADDR_IDU, 0x01, FUNC_REPLY,
+                              bytes([0x00, 0x03, 0x16]) + config))
+
+    def _maybe_emit_furnace(self):
+        self._poll_furnace_trigger()
+        now = time.time()
+        if now >= self.next_furnace_emit:
+            self._emit_furnace()
+            self.next_furnace_emit = now + 2.0
 
     def send(self, frame_bytes: bytes):
         os.write(self.fd, frame_bytes)
@@ -192,6 +293,7 @@ class FakeWall(threading.Thread):
 
     def run(self):
         while not self.stop_flag:
+            self._maybe_emit_furnace()
             r, _, _ = select.select([self.fd], [], [], 0.2)
             if not r:
                 continue
@@ -245,6 +347,17 @@ class LogCollector(threading.Thread):
         with self.lock:
             return any(needle in ln for ln in self.lines)
 
+    def count(self, needle: str) -> int:
+        with self.lock:
+            return sum(1 for ln in self.lines if needle in ln)
+
+    def last_matching(self, needle: str):
+        with self.lock:
+            for ln in reversed(self.lines):
+                if needle in ln:
+                    return ln
+        return None
+
     def dump_tail(self, n=25):
         with self.lock:
             return "\n".join(self.lines[-n:])
@@ -295,6 +408,8 @@ def main():
         os.unlink(TRIGGER)
     if os.path.exists(PAIR_TRIGGER):
         os.unlink(PAIR_TRIGGER)
+    if os.path.exists(FURNACE_TRIGGER):
+        os.unlink(FURNACE_TRIGGER)
 
     master, slave = pty.openpty()
     slave_name = os.ttyname(slave)
@@ -401,6 +516,48 @@ def main():
             adopted = bytes(wall.comfort_row)
         check(adopted[28] == 74 and adopted[29] == 77,
               "emulated wall serves back heat 74 / cool 77")
+
+        # 9. Furnace operating state: the wall has played the
+        # idle furnace script since startup (0305 steady idle,
+        # 0306 idle, 0316 stage 0). The hub's 5 s log line must
+        # read burner=0 stage=0 rpm=0.
+        ok = wait_for(lambda: log.has(FURNACE_EXPECTED["idle"]), 40,
+                      "'FURNACE STATE burner=0 stage=0 rpm=0' (idle)")
+        check(ok, "idle furnace: burner=0 stage=0 rpm=0")
+
+        # Switch to the burning script and expect burner=1,
+        # stage=2, rpm=1304 — the stage-2 heat call.
+        with open(FURNACE_TRIGGER, "w") as f:
+            f.write("burning\n")
+        ok = wait_for(
+            lambda: (log.last_matching("FURNACE STATE") or "").find(
+                FURNACE_EXPECTED["burning"]) >= 0, 40,
+            "'FURNACE STATE burner=1 stage=2 rpm=1304' (burning)")
+        check(ok, "burning furnace: burner=1 stage=2 rpm=1304")
+        check(log.last_matching("FURNACE STATE") is not None and
+              FURNACE_EXPECTED["burning"] in log.last_matching("FURNACE STATE"),
+              "latest FURNACE STATE line is the burning one")
+
+        # Switch to the commissioning script: the furnace serves
+        # the 02 A8 word with a 0x00 demand marker (the power-up
+        # default). The demand gate must keep the burner OFF —
+        # the newest log line, not just any line, must read
+        # burner=0, because the idle phase already logged the
+        # same values.
+        before = log.count("FURNACE STATE")
+        with open(FURNACE_TRIGGER, "w") as f:
+            f.write("commissioning\n")
+        ok = wait_for(
+            lambda: (log.count("FURNACE STATE") > before and
+                     (log.last_matching("FURNACE STATE") or "").find(
+                         FURNACE_EXPECTED["commissioning"]) >= 0), 40,
+            "new 'FURNACE STATE burner=0 stage=0 rpm=0' "
+            "(commissioning)")
+        check(ok, "commissioning word suppressed: burner=0 stage=0 rpm=0")
+        with wall.lock:
+            served = FURNACE_PHASES[wall.furnace_phase]
+        check(served[1][5] == 0x02 and served[1][6] == 0xA8,
+              "wall was serving the 02 A8 word during commissioning")
 
         # Final wall contract over the whole run, both scenarios.
         other = [w for w in wall.writes if w.reg not in (0x4605, 0x400A)]

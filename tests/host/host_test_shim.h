@@ -18,6 +18,7 @@
 #include <string>
 
 #include "esphome/components/select/select.h"
+#include "esphome/core/log.h"
 
 namespace host_test {
 
@@ -65,6 +66,20 @@ inline void poll_pair_trigger(Hub *hub) {
   if (std::sscanf(buf, "%d %d", &heat, &cool) != 2)
     return;
   hub->write_activity_pair(4, (uint8_t) heat, (uint8_t) cool);
+}
+
+// Furnace operating state (scenario 3): read the hub's furnace
+// getters and log one line per call, so the driver can verify
+// the end-to-end chain — fake furnace rows on the bus ->
+// passive snooping -> core decode -> hub getter -> log. The
+// getters return -1 while either source row is missing/stale,
+// so a cold hub logs burner=-1 stage=-1 rpm=-1 until the wall's
+// furnace script has run once. Template on the hub type so this
+// shim never needs the production component's header.
+template <typename Hub>
+inline void log_furnace_state(Hub *hub) {
+  ESP_LOGI("HostTest", "FURNACE STATE burner=%d stage=%d rpm=%d",
+           hub->get_burner_active(), hub->get_idu_heat_stage(), hub->get_blower_rpm());
 }
 
 }  // namespace host_test

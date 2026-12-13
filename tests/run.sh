@@ -23,6 +23,7 @@ mkdir -p build
   test_modes2.cpp \
   test_regression.cpp \
   test_node_version.cpp \
+  test_furnace_state.cpp \
   test_cache.cpp \
   test_circulation.cpp \
   test_panel_wifi.cpp \

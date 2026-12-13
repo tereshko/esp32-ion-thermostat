@@ -106,11 +106,14 @@ merges.
   select the nursery sensor, the choice persists in NVS. Panel
   firmware only; the headless core node is not touched by this
   change.
-- **Furnace stage / flame / blower telemetry in HA.** Owner's
-  question 2026-12-12: can HA show which heat stage runs and
-  whether gas is burning vs the blower only moving heated air?
-  Research in progress against the protocol map and captures; no
-  byte positions are claimed until proven.
+- **Furnace stage / flame / blower telemetry in HA — CLOSED
+  2026-12-13 (PR #35).** Proven: stage = furnace 0316 byte 0
+  (0/1/2, "IDU Heat Stage"); burner = furnace 0306 [5..6]
+  02 A8, gated on steady 0305 [11] = 0x78 ("Burner Active");
+  blower = 0306 [1..2] RPM / 0316 [4..5] CFM. Stage is the
+  accepted stage, not flame proof; the 02 A8 word's internal
+  meaning (valve vs flame sensor) is not proven — see
+  `docs/HOW-IT-WORKS.md` §5/§12.
 - **Test-coverage campaign.** Owner's max-effort order
   2026-12-12 ("covered 100%"): a coordinator fans workers out
   over node core, emulated-bus end-to-end, panel logic and

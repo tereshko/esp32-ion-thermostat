@@ -3165,6 +3165,50 @@ int InfinitESPComponent::get_compressor_state() const {
   return -1;
 }
 
+int InfinitESPComponent::get_idu_heat_stage() const {
+  // Same source as the stock IDU Heat Stage sensor: furnace
+  // register 0316 byte 0, captured passively from the
+  // thermostat's own polls of the IDU. The pure decode is
+  // infinitesp_core::idu_heat_stage; this wrapper adds the
+  // freshness gate (a row older than EQUIP_STATE_MAX_AGE_MS
+  // reads as unknown, like get_blower_rpm).
+  for (const auto &dev : device_registers_) {
+    uint8_t addr = dev.first;
+    if (!is_idu_addr_(addr))
+      continue;
+    auto *data = get_register(addr, REG_IDU_CONFIG);
+    if (data && register_fresh_(addr, REG_IDU_CONFIG, EQUIP_STATE_MAX_AGE_MS))
+      return infinitesp_core::idu_heat_stage(*data);
+  }
+  return -1;
+}
+
+int InfinitESPComponent::get_burner_active() const {
+  // Furnace burner (gas heat) state, from the passively snooped
+  // 0306 status reply + the 0305 demand write. The pure decode
+  // is infinitesp_core::idu_burner_active (0306 [5..6] == 02 A8,
+  // gated on the steady-state 0305 marker [11] == 0x78, which
+  // rules out the power-up default word). Both rows must be
+  // fresh (EQUIP_STATE_MAX_AGE_MS) and must come from the SAME
+  // furnace address: a stale or missing row reads as unknown
+  // (-1), never as a frozen ON — the YAML publishes only known
+  // values, so a dead bus leaves the sensor unknown, not off.
+  for (const auto &dev : device_registers_) {
+    uint8_t addr = dev.first;
+    if (!is_idu_addr_(addr))
+      continue;
+    auto *status = get_register(addr, REG_IDU_STATUS);
+    auto *demand = get_register(addr, REG_IDU_AIRFLOW_CMD);
+    if (status == nullptr || demand == nullptr)
+      continue;
+    if (!register_fresh_(addr, REG_IDU_STATUS, EQUIP_STATE_MAX_AGE_MS) ||
+        !register_fresh_(addr, REG_IDU_AIRFLOW_CMD, EQUIP_STATE_MAX_AGE_MS))
+      continue;
+    return infinitesp_core::idu_burner_active(*status, demand);
+  }
+  return -1;
+}
+
 
 void InfinitESPComponent::set_zone_fan(uint8_t zone, uint8_t fan_mode) {
   if (!sam_enabled()) return;

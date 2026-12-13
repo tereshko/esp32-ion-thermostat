@@ -438,8 +438,18 @@ replays them as constants. [OBS]
 - Furnace `0306` (10 B): idle `010000000000C808CA00` (RPM [1..2] = 0).
   Fan-only: `010452048E00C808CA08` — RPM 1106, CFM echo 1166 at [4..5],
   last byte `08`. Heat: `010511065102A808CA18` — RPM 1297, CFM echo
-  1617, bytes [6..7] `02A8` (vs `C808` idle — gas-side state [INF]),
-  last byte `18`. Cool similar to fan with `18` at high CFM. [OBS]
+  1617, bytes [5..6] (0-based) `02A8` vs `00C8` idle — the furnace
+  heat-active word, proven 2026-12-13 (PR #35): it flips at
+  ignition, 61–83 s after the stage demand, and back 2–4 s after
+  the demand drops, while the blower keeps its ~2 min rundown; it
+  never reads 02 in fan-only, cool or idle. Gated on the
+  steady-state 0305 marker [11] = 0x78: after a power-up the word
+  reads 02 A8 for minutes with no burner, so while [11] is 0x00
+  (or no 0305 has been seen) it must read as OFF/unknown, never
+  ON. The last byte [9] tracks the blower, not the gas (it reads
+  `18` in cool at high CFM too). Full decode and honest limits:
+  `docs/HOW-IT-WORKS.md` §5/§12 and `infinitesp_core.h`
+  (`idu_burner_active`). [OBS]
 - ODU `061F` (81 B floats): a single constant payload in idle, heat,
   and fan-only (177 reads / 161 answers in segments 01/02/06 — reads without answers included; the
   except-3-frames detail stands);
