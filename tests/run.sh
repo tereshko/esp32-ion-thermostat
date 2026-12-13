@@ -17,6 +17,11 @@ mkdir -p build
   test_comfort.cpp \
   test_sysctrl.cpp \
   test_steering.cpp \
+  test_steering2.cpp \
+  test_write_guards.cpp \
+  test_emulated_bus.cpp \
+  test_modes2.cpp \
+  test_regression.cpp \
   test_node_version.cpp \
   test_cache.cpp \
   test_circulation.cpp \
@@ -33,4 +38,10 @@ if [ -n "${CJSON_SOURCE_DIR:-}" ]; then
   "$CXX" -std=c++17 -O1 -Wall -Wextra -I"$CJSON_SOURCE_DIR" \
     test_main.cpp test_panel_weather.cpp build/cJSON.o -o build/run_panel_weather
   ./build/run_panel_weather
+  # test_panel_logic2.cpp also needs cJSON (weather_parse.h) plus
+  # the panel headers, so it runs as its own gated binary.
+  "$CXX" -std=c++17 -O1 -Wall -Wextra -I../firmware/components/infinitesp \
+    -I. -I../panel-fw/src -I"$CJSON_SOURCE_DIR" \
+    test_main.cpp test_panel_logic2.cpp build/cJSON.o -o build/run_panel_logic2
+  ./build/run_panel_logic2
 fi
