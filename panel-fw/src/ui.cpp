@@ -9,6 +9,7 @@
 #include "fonts.h"
 #include "theme.h"
 #include "net.h"
+#include "ble_sensors.h"
 #include "clock_fmt.h"
 #include "temp_units.h"
 #include <time.h>
@@ -40,7 +41,7 @@ static const char *kScrName[SCR_COUNT] = {
   "main", "standby", "adjust", "menu", "system", "fan", "schedule",
   "profedit", "comfort", "sensors", "vacation", "reminders", "weather",
   "brightness", "volume", "wifi", "settings", "about", "stats", "pin",
-  "voice", "door", "wifipw", "zip", "wifinets", "time"
+  "voice", "door", "wifipw", "zip", "wifinets", "time", "blesens"
 };
 
 int eff_heat(void) { return S.vac_on ? S.vac_h : S.heat_sp; }
@@ -151,6 +152,9 @@ static void nav_load_now(int idx) {
    * exact. The request coalesces with a running scan or waits
    * for an active connect to finish. */
   if (idx == SCR_WIFINETS) net_request_scan();
+  /* BLE scan on picker entry, same rule as the Networks
+   * screen: the search starts when the user walks in. */
+  if (idx == SCR_BLESENS) ble_request_scan();
   /* Owner bug (2026-12-08): scroll position leaked between
    * screens — scroll General down, open Settings, and Settings
    * starts at the bottom. The screens are built once and kept;
@@ -1466,7 +1470,7 @@ static lv_obj_t *sch_night, *sch_day, *sch_eve, *sch_d[7];
 static lv_obj_t *pe_title, *pe_h_val, *pe_c_val;
 static lv_obj_t *com_t_home, *com_t_away, *com_t_sleep, *com_active, *com_cards[3], *com_chks[3];
 static lv_obj_t *vol_slider;
-static lv_obj_t *sen_v_wall, *sen_v_avg, *sen_chks[4];
+static lv_obj_t *sen_v_wall, *sen_v_avg, *sen_v_nur, *sen_v_bed, *sen_chks[4];
 static lv_obj_t *lbl_vac_days, *lbl_vac_h, *lbl_vac_c;
 static lv_obj_t *lbl_filter_val, *bar_filter, *lbl_wd_noheat, *lbl_wd_long, *lbl_alert_low, *lbl_alert_hum;
 static lv_obj_t *lbl_lux_val, *set_val_bright, *set_val_vol, *lbl_bright_val, *set_val_time;
@@ -2228,10 +2232,21 @@ static void build_comfort(void) {
   make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
 }
 
-/* ================= SENSORS ================= */
+/* ================= SENSORS =================
+ * Nursery / Bedroom rows show the picked BLE sensor's live
+ * temperature (ble_sensors.h); "no sensor" means nothing is
+ * picked for that room, "--" means picked but no packet in
+ * the last 10 minutes. Tapping a room still picks the
+ * reference source (the checkmark), as before — the BLE pick
+ * itself lives on the "Room sensors" row below, which opens
+ * the picker screen. */
 static void sensor_row_cb(lv_event_t *e) {
   S.ref_source = (int)(intptr_t)lv_event_get_user_data(e);
   refresh_ui(true);
+}
+static void sensor_ble_cb(lv_event_t *e) {
+  (void)e;
+  go(SCR_BLESENS);
 }
 static void build_sensors(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
@@ -2241,8 +2256,8 @@ static void build_sensors(void) {
   lv_obj_t *list = make_list(scr);
   struct R { const char *name; lv_obj_t **val; const char *init; };
   R rs[4] = {
-    {"Nursery", nullptr, "no sensor"},
-    {"Bedroom", nullptr, "no sensor"},
+    {"Nursery", &sen_v_nur, "no sensor"},
+    {"Bedroom", &sen_v_bed, "no sensor"},
     {"Thermostat (wall)", &sen_v_wall, "--"},
     {"Average of all", &sen_v_avg, "--"},
   };
@@ -2254,8 +2269,12 @@ static void build_sensors(void) {
     sen_chks[i] = row_chk(r, -12, i != 3);
     lv_obj_add_event_cb(r, sensor_row_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
   }
+  lv_obj_t *br = make_row(list, STACK_INFO_H);
+  stack_name(br, "Room sensors");
+  stack_value(br, "Pick a sensor");
+  lv_obj_add_event_cb(br, sensor_ble_cb, LV_EVENT_CLICKED, nullptr);
   Lfootnote(list,
-      "No room BLE sensors in this build — the main screen shows the wall (panel SHT40), whatever is picked.");
+      "Nursery and Bedroom follow the BLE sensor picked for that room. The main screen still shows the wall (panel SHT40).");
   make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
 }
 
@@ -2655,6 +2674,92 @@ static void build_wifinets(void) {
     lv_obj_set_hidden(r, true);
     lv_obj_add_event_cb(r, wifi_net_row_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
   }
+  make_bottom_bar(scr, 3);
+}
+
+/* ================= ROOM SENSORS (BLE picker) ====
+ * Same shape as the Wi-Fi list: a "Scan again" row carrying
+ * the search state, then one stacked row per found sensor
+ * (pool of BLE_DISCOVERED_MAX, refilled whenever ble_sensors
+ * bumps g_ble_gen). Above the list, two slot rows — Nursery
+ * and Bedroom — each naming the sensor picked for that room
+ * (or "none"); tapping a slot row arms it (checkmark), and
+ * tapping a found sensor gives it to the armed room and
+ * returns to the Sensors screen. "No sensor" clears the armed
+ * room. The picked MAC is the one ble_sensors persists in
+ * NVS, so the pick survives reboots and no build is needed
+ * to add a sensor: put it in the room, open this screen, tap
+ * it. The assigned sensor's MAC is drawn in the accent colour,
+ * the same mark the Wi-Fi list uses for the connected
+ * network. */
+static lv_obj_t *ble_slot_val[BLE_SLOT_COUNT], *ble_slot_chks[BLE_SLOT_COUNT];
+static lv_obj_t *ble_scan_val;
+static lv_obj_t *ble_none_chk;
+static lv_obj_t *ble_rows[BLE_DISCOVERED_MAX], *ble_row_mac[BLE_DISCOVERED_MAX],
+                *ble_row_val[BLE_DISCOVERED_MAX];
+static lv_obj_t *ble_row_bar[BLE_DISCOVERED_MAX][4];
+static BleDiscovered ble_shown[BLE_DISCOVERED_MAX];
+static int ble_shown_count = 0;
+static int ble_pick_slot = BLE_SLOT_NURSERY;
+
+static void ble_slot_cb(lv_event_t *e) {
+  ble_pick_slot = (int)(intptr_t)lv_event_get_user_data(e);
+  refresh_ui(true);
+}
+static void ble_rescan_cb(lv_event_t *e) {
+  (void)e;
+  ble_request_scan();
+}
+static void ble_none_cb(lv_event_t *e) {
+  (void)e;
+  ble_clear(ble_pick_slot);
+  refresh_ui(true);
+}
+static void ble_row_cb(lv_event_t *e) {
+  int i = (int)(intptr_t)lv_event_get_user_data(e);
+  if (i < 0 || i >= ble_shown_count) return;
+  ble_assign(ble_pick_slot, ble_shown[i].mac);
+  go_back_to(SCR_SENSORS);
+}
+static void build_blesens(void) {
+  lv_obj_t *scr = lv_obj_create(NULL);
+  g_scr[SCR_BLESENS] = scr;
+  style_screen_grad(scr);
+  make_menu_header(scr, "Room sensors", true);
+  lv_obj_t *list = make_list(scr);
+
+  static const char *slot_names[BLE_SLOT_COUNT] = {"Nursery", "Bedroom"};
+  for (int s = 0; s < BLE_SLOT_COUNT; s++) {
+    lv_obj_t *r = make_row(list, STACK_INFO_H);
+    stack_name(r, slot_names[s]);
+    ble_slot_val[s] = stack_value(r, "none");
+    ble_slot_chks[s] = row_chk(r, -12, s != BLE_SLOT_NURSERY);
+    lv_obj_add_event_cb(r, ble_slot_cb, LV_EVENT_CLICKED, (void *)(intptr_t)s);
+  }
+
+  lv_obj_t *ar = make_row(list, STACK_INFO_H);
+  stack_name(ar, "Scan again");
+  ble_scan_val = stack_value(ar, "Searching...");
+  lv_obj_add_event_cb(ar, ble_rescan_cb, LV_EVENT_CLICKED, nullptr);
+
+  lv_obj_t *nr = make_row(list, STACK_INFO_H);
+  stack_name(nr, "No sensor");
+  stack_value(nr, "Clear this room");
+  ble_none_chk = row_chk(nr, -12, true);
+  lv_obj_add_event_cb(nr, ble_none_cb, LV_EVENT_CLICKED, nullptr);
+
+  constexpr int row_h = STACK_INFO_H;
+  for (int i = 0; i < BLE_DISCOVERED_MAX; i++) {
+    lv_obj_t *r = make_row(list, row_h);
+    ble_row_mac[i] = stack_name(r, "");
+    ble_row_val[i] = stack_value(r, "");
+    sig_bars_make(r, LV_ALIGN_TOP_RIGHT, -16, (row_h - WIFI_SIGNAL_H) / 2, ble_row_bar[i]);
+    ble_rows[i] = r;
+    lv_obj_set_hidden(r, true);
+    lv_obj_add_event_cb(r, ble_row_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+  }
+  Lfootnote(list,
+      "Passive scan for ATC sensors (LYWSD03MMC). Tap a sensor to give it to the room above. A sensor silent for 10 minutes reads as no signal.");
   make_bottom_bar(scr, 3);
 }
 
@@ -3427,6 +3532,7 @@ bool build_all_screens(void) {
     {SCR_DOOR, build_door},
     {SCR_WIFIPW, build_wifipw},     {SCR_ZIP, build_zip},
     {SCR_WIFINETS, build_wifinets}, {SCR_TIME, build_time},
+    {SCR_BLESENS, build_blesens},
   };
   for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
     steps[i].fn();
@@ -3615,6 +3721,13 @@ void refresh_ui(bool force) {
         mix(g_wifi_state);
         mix(g_scan_gen);
         mix(g_scan_failed);
+      }
+      if (act == g_scr[SCR_SENSORS] || act == g_scr[SCR_BLESENS]) {
+        mix((long)g_ble_gen);
+        for (int s = 0; s < BLE_SLOT_COUNT; s++) {
+          float tc;
+          mix(ble_slot_temp_c(s, &tc, millis()) ? (long)lroundf(tc * 10.0f) : -9999L);
+        }
       }
       if (act == g_scr[SCR_TIME]) mix_str(g_wx_zip);
       mix_str(g_wx_zip); mix_str(g_wx.place); }
@@ -3932,16 +4045,98 @@ void refresh_ui(bool force) {
   }
   if (act == g_scr[SCR_SENSORS]) {
     /* ---------- SENSORS ---------- */
+    /* Wall (SHT40) and the average of every source that has
+     * a live reading; a picked BLE sensor that went silent
+     * reads "--" and drops out of the average. */
+    double sum_f = 0.0;
+    int n_f = 0;
     if (sht_ok) {
       fmt_meas_f(buf, sizeof(buf), (double)rtf, 1);
       set_text_if(sen_v_wall, buf);
-      set_text_if(sen_v_avg, buf);
+      sum_f += rtf;
+      n_f++;
     } else {
       set_text_if(sen_v_wall, "no signal");
+    }
+    lv_obj_t *slot_vals[BLE_SLOT_COUNT] = {sen_v_nur, sen_v_bed};
+    for (int s = 0; s < BLE_SLOT_COUNT; s++) {
+      if (!ble_slot_has(s)) {
+        set_text_if(slot_vals[s], "no sensor");
+      } else {
+        float tc;
+        if (ble_slot_temp_c(s, &tc, millis())) {
+          double tf = (double)tc * 9.0 / 5.0 + 32.0;
+          fmt_meas_f(buf, sizeof(buf), tf, 1);
+          set_text_if(slot_vals[s], buf);
+          sum_f += tf;
+          n_f++;
+        } else {
+          set_text_if(slot_vals[s], "--");
+        }
+      }
+    }
+    if (n_f > 0) {
+      fmt_meas_f(buf, sizeof(buf), sum_f / n_f, 1);
+      set_text_if(sen_v_avg, buf);
+    } else {
       set_text_if(sen_v_avg, "no signal");
     }
     for (int i = 0; i < 4; i++)
       set_hidden_if(sen_chks[i], S.ref_source != i);
+  }
+  if (act == g_scr[SCR_BLESENS]) {
+    /* ---------- ROOM SENSOR picker ---------- */
+    static uint32_t ble_rows_gen = UINT32_MAX;
+    uint32_t gen = g_ble_gen;
+    if (ble_rows_gen != gen) {
+      ble_rows_gen = gen;
+      int n = ble_discovered_count();
+      if (n > BLE_DISCOVERED_MAX) n = BLE_DISCOVERED_MAX;
+      for (int i = 0; i < n; i++) {
+        const BleDiscovered *d = ble_discovered_get(i);
+        if (d) ble_shown[i] = *d;
+      }
+      ble_shown_count = n;
+    }
+    for (int s = 0; s < BLE_SLOT_COUNT; s++) {
+      char mac_str[18];
+      set_text_if(ble_slot_val[s],
+                  ble_slot_mac_str(s, mac_str, sizeof(mac_str)) ? mac_str : "none");
+      set_hidden_if(ble_slot_chks[s], ble_pick_slot != s);
+    }
+    set_hidden_if(ble_none_chk, ble_slot_has(ble_pick_slot));
+    if (ble_scanning()) {
+      set_text_if(ble_scan_val, "Searching...");
+    } else if (ble_shown_count == 0) {
+      set_text_if(ble_scan_val, "No sensors found");
+    } else {
+      snprintf(buf, sizeof(buf), "%d sensor%s found", ble_shown_count,
+               ble_shown_count == 1 ? "" : "s");
+      set_text_if(ble_scan_val, buf);
+    }
+    for (int i = 0; i < BLE_DISCOVERED_MAX; i++) {
+      if (i >= ble_shown_count) {
+        set_hidden_if(ble_rows[i], true);
+        continue;
+      }
+      set_hidden_if(ble_rows[i], false);
+      char mac_str[18];
+      ble_mac_format(ble_shown[i].mac, mac_str, sizeof(mac_str));
+      set_text_if(ble_row_mac[i], mac_str);
+      double tf = (double)ble_shown[i].temp_c * 9.0 / 5.0 + 32.0;
+      char tb[16];
+      fmt_meas_f(tb, sizeof(tb), tf, 1);
+      snprintf(buf, sizeof(buf), "%s  %d%%", tb, (int)ble_shown[i].battery_pct);
+      set_text_if(ble_row_val[i], buf);
+      /* accent = this sensor feeds the armed room */
+      char armed_mac[18];
+      bool is_armed = ble_slot_mac_str(ble_pick_slot, armed_mac, sizeof(armed_mac)) &&
+                      strcmp(armed_mac, mac_str) == 0;
+      lv_color_t color = is_armed ? C_CYAN : C_TEXT;
+      if (!lv_color_eq(lv_obj_get_style_text_color(ble_row_mac[i], LV_PART_MAIN), color))
+        lv_obj_set_style_text_color(ble_row_mac[i], color, 0);
+      sig_bars_set(ble_row_bar[i], signal_level(ble_shown[i].rssi));
+    }
   }
   if (act == g_scr[SCR_VACATION]) {
     /* ---------- VACATION ---------- */

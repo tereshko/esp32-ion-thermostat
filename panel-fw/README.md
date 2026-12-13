@@ -132,6 +132,52 @@ schedule, but only changed keys are written. A failed key stays dirty
 for retry; changing the filter counter alone no longer writes other
 settings. The obsolete `aprof` key is left untouched for rollback.
 
+## Room BLE sensors
+
+The panel listens for the room sensors itself — no Home Assistant
+link, no new build to add one. The sensors are Xiaomi LYWSD03MMC
+running the ATC1441 custom firmware (the same sensors the headless
+node reads with ESPHome's `atc_mithermometer`).
+
+**Flow:** **Settings → Sensors → Room sensors**. The panel runs a
+5-second passive BLE scan on entry (and on "Scan again") and lists
+every ATC sensor it hears, strongest first, with its temperature
+and battery. Tap **Nursery** or **Bedroom** at the top to arm that
+room, then tap a sensor to give it to the room; **No sensor**
+clears the room. The pick is stored in NVS (`panel` namespace,
+keys `nur_mac` / `bed_mac`, MAC as `A4:C1:38:05:9F:8D`) and
+survives reboots. Buy a sensor, put it in the room, pick it on
+the screen — the firmware never changes.
+
+The Sensors screen shows the picked sensor's live temperature
+under Nursery / Bedroom ("no sensor" = nothing picked, "--" =
+picked but silent for 10 minutes) and the average of every
+source with a live reading. The main screen still shows the wall
+temperature (panel SHT40). A picked sensor is refreshed by a
+5-second passive scan every 60 seconds; with nothing picked the
+panel spends no radio time on BLE. Scans never start while a
+Wi-Fi scan or connect is in flight.
+
+**Format:** service data on UUID `0x181A`, exactly 13 bytes —
+MAC (6), temperature int16 little-endian / 10, humidity %,
+battery %, battery mV int16 LE, frame counter. The parser is
+`src/ble_atc.h` (pure C++, host-tested in
+`tests/test_panel_ble.cpp`); the scan manager is
+`src/ble_sensors.{h,cpp}`. The pvvx "Custom" 15-byte format and
+BTHome are not parsed — ESPHome's `atc_mithermometer` rejects
+those too, so a sensor the node cannot read the panel cannot
+read either.
+
+**For later:** the future panel steering law reads its input
+from `ble_nursery_temp_c()` in `ble_sensors.h` — the picked
+nursery sensor's temperature, or "no signal" when nothing is
+picked or the reading is stale. The headless node keeps its own
+BLE path untouched; if the panel ever needs a sensor that lives
+only in Home Assistant, the companion piece is an HA template
+sensor (`sensor.nursery_temperature`) repointed in the HA UI,
+which the panel would read over an HA API client that does not
+exist yet — that client is the missing piece, not the picker.
+
 ## Validation
 
 Run the host tests with `sh tests/run.sh` from the repository root.

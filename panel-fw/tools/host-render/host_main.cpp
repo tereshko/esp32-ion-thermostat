@@ -19,6 +19,7 @@
 
 #include "ui.h"
 #include "net.h"
+#include "ble_sensors.h"
 
 SerialClass Serial;
 EspClass ESP;
@@ -100,6 +101,64 @@ const char *wx_condition_text(int code) {
 void pin_code_save(const char *code) {
   if (code) std::strncpy(g_pin_code, code, sizeof(g_pin_code) - 1);
   g_pin_code[sizeof(g_pin_code) - 1] = '\0';
+}
+
+/* ---- ble stubs (harness only) ----
+ * The firmware's ble_sensors.cpp needs the radio; the harness
+ * defines the same API with canned data so the picker screen
+ * can be framed: two discovered ATC sensors (the owner's Room
+ * 1 / Room 2 MACs), Nursery picked, Bedroom empty. */
+uint32_t g_ble_gen = 1;
+namespace {
+BleDiscovered ble_stub_list[2] = {
+    {{0xA4, 0xC1, 0x38, 0x05, 0x9F, 0x8D}, 21.6f, 50, 92, -58, 1000},
+    {{0xA4, 0xC1, 0x38, 0x7E, 0x9D, 0xD2}, 19.4f, 48, 87, -71, 1000},
+};
+uint8_t ble_stub_slot_mac[BLE_SLOT_COUNT][6] = {{0xA4, 0xC1, 0x38, 0x05, 0x9F, 0x8D},
+                                                {0, 0, 0, 0, 0, 0}};
+bool ble_stub_slot_set[BLE_SLOT_COUNT] = {true, false};
+}  // namespace
+void ble_init(void) {}
+void ble_loop(uint32_t) {}
+void ble_request_scan(void) {}
+bool ble_scanning(void) { return false; }
+int ble_discovered_count(void) { return 2; }
+const BleDiscovered *ble_discovered_get(int i) {
+  if (i < 0 || i >= 2) return nullptr;
+  return &ble_stub_list[i];
+}
+bool ble_slot_has(int slot) {
+  return slot >= 0 && slot < BLE_SLOT_COUNT && ble_stub_slot_set[slot];
+}
+bool ble_slot_mac_str(int slot, char *buf, size_t n) {
+  if (!ble_slot_has(slot)) return false;
+  ble_mac_format(ble_stub_slot_mac[slot], buf, n);
+  return true;
+}
+void ble_assign(int slot, const uint8_t mac[6]) {
+  if (slot < 0 || slot >= BLE_SLOT_COUNT || !mac) return;
+  std::memcpy(ble_stub_slot_mac[slot], mac, 6);
+  ble_stub_slot_set[slot] = true;
+  g_ble_gen++;
+}
+void ble_clear(int slot) {
+  if (slot < 0 || slot >= BLE_SLOT_COUNT) return;
+  std::memset(ble_stub_slot_mac[slot], 0, 6);
+  ble_stub_slot_set[slot] = false;
+  g_ble_gen++;
+}
+bool ble_slot_temp_c(int slot, float *temp_c, uint32_t) {
+  if (!ble_slot_has(slot) || !temp_c) return false;
+  for (int i = 0; i < 2; i++) {
+    if (ble_mac_equal(ble_stub_list[i].mac, ble_stub_slot_mac[slot])) {
+      *temp_c = ble_stub_list[i].temp_c;
+      return true;
+    }
+  }
+  return false;
+}
+bool ble_nursery_temp_c(float *temp_c, uint32_t now_ms) {
+  return ble_slot_temp_c(BLE_SLOT_NURSERY, temp_c, now_ms);
 }
 
 static const auto kStart = std::chrono::steady_clock::now();
@@ -285,6 +344,9 @@ int main(int argc, char **argv) {
   g_wifi_rssi = connected.rssi;
   if (!render_screen(SCR_WIFI, out_dir + "/wifi_connected.png")) return 29;
   if (!render_screen(SCR_WIFINETS, out_dir + "/wifinets.png")) return 28;
+  /* Room sensor picker (2026-12-12): the stub scan found the
+   * two room sensors, Nursery is picked, Bedroom is empty. */
+  if (!render_screen(SCR_BLESENS, out_dir + "/blesens.png")) return 43;
   /* Clock frames (2026-12-11): standby invalid, then a fixed
    * 19:05 wall time in 12-hour (AM/PM group) and 24-hour, and
    * the Time settings screen in Auto and Manual. TZ is pinned
