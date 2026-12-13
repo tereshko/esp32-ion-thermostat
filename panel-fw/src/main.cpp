@@ -95,6 +95,7 @@
 #include <math.h>
 #include "ui.h"
 #include "net.h"
+#include "ble_sensors.h"
 #include "version.h"
 
 /* Bench 2026-12-10: screen navigation + Wi-Fi scan left only ~2.2 KB
@@ -1369,6 +1370,11 @@ void setup(void) {
   clock_set_source_auto(S.time_auto != 0);
   Serial.printf("[panel-fw][cp] net ready\n");
 
+  /* Room BLE sensors (2026-12-12): loads the picked Nursery /
+   * Bedroom sensor MACs from NVS and starts the BLE stack.
+   * Passive scans only; ble_loop() below paces them. */
+  ble_init();
+
 #if PANEL_FLUSH_ESP_LCD_DMA
   bl_ledc_init();                        /* GPIO11 PWM ready, duty 0 until panel init */
   ft6336_init();                         /* touch: raw FT6336 on Wire (SDA 8, SCL 9) */
@@ -1540,6 +1546,11 @@ void loop(void) {
    * connect polls plus the 30-minute fetch cadence. Runs
    * every pass; each pass does at most one short step. */
   net_loop();
+
+  /* BLE room sensors: merge scan results, pace refresh scans.
+   * Runs every pass; a scan only starts when the Wi-Fi radio
+   * is not scanning or connecting (see ble_sensors.cpp). */
+  ble_loop(now);
 
   static int last_wifi_state = WIFI_UI_IDLE;
   static bool last_link = false;

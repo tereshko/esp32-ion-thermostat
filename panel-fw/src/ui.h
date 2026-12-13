@@ -70,7 +70,10 @@ enum ScrIdx {
    * manual editor, shared ZIP row. Appended last so existing
    * screen indices (and the [hb] log's screen numbers) do not
    * move. */
-  SCR_TIME, SCR_COUNT
+  SCR_TIME,
+  /* Room BLE sensors (2026-12-12): scan list + slot picker.
+   * Appended last for the same reason. */
+  SCR_BLESENS, SCR_COUNT
 };
 extern lv_obj_t *g_scr[SCR_COUNT];
 
