@@ -120,7 +120,7 @@ Recorded so a cold reader knows what landed and what is still
 owed on it. Outcomes are NOT recorded here until the work
 merges.
 
-- **Combined node release (2026-12-15) — MERGED, not yet
+- **Combined node release (2026-12-15) — PR #46, not yet
   flashed.** F1–F5 core fixes, B7 nursery-sensor bounds
   (−10…50 °C, node part only), R1 steering-status sensor +
   per-exit logs + boot line, R2 readback-only repeats, R3

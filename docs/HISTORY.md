@@ -79,6 +79,20 @@ in `firmware-history/`; the decision log is `STATUS-AND-PLAN.md`.
   900 s, a hub-guard write refusal, old firmware on the node.
   Detail: `OPEN-ITEMS.md`, `STATUS-AND-PLAN.md` addendum
   2026-12-10 → 2026-12-12.
+- 2026-12-15 — **PR #46 (combined node release):** F1–F5 core
+  fixes, B7 nursery-sensor bounds (−10…50 °C, node part only),
+  R1 steering-status sensor + per-exit logs + boot line, R2
+  readback-only repeats, R3 dead-man vs steering exclusion, R4
+  glued-frame RMW validation, R6 `bus_jsonl.uart_id` config
+  guard, R7 log ring buffer + "Dump Log" button, R8 PTY/replay
+  shell tests. `kNodeFwVersion` 35 → 46, bumped once for the
+  whole bundle. Unit suite 327 tests / 35,374 checks / 0
+  failed; host scenario 31/31; R8 driver 29/29; ESPHome
+  2026.10.0 compile PASS (RAM 86.1%). The two F1 test
+  replacements (short/overlong rows refused) are spec changes
+  approved by the owner. **Not flashed yet — one OTA flash by
+  the owner after the merge; C1 closes only on a confirmed
+  live heat call after it.**
 
 > Note: PR #18–#28 (2026-12-06 → 2026-12-11: the knowledge-base
 > PR, Wi-Fi provisioning, panel builds 24–28) are not yet indexed

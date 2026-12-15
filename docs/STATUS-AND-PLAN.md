@@ -69,7 +69,7 @@ Four statements in the 2026-11-26 text below are superseded:
   needs adapting before install.
 - **PR #31 (merge `7e29e80`, 2026-12-12) — node firmware version
   in HA.** Single constant `infinitesp_core::kNodeFwVersion`
-  (now 31), bumped per node PR — the node's counterpart of
+  (now 46), bumped per node PR — the node's counterpart of
   `PANEL_FW_BUILD`. Exposed as a diagnostic text sensor "Node
   Firmware Version" (`node-fw build 31`) and printed in the boot
   log, so the build the live node runs is visible in HA. The
@@ -197,7 +197,7 @@ One release, one OTA flash (owner's order, 2026-12-15: "давай
 все вместе сделаем — все проверим тогда и разово зальем").
 Node firmware only — `panel-fw/` untouched, no `PANEL_FW_BUILD`
 bump, no HA package change. `kNodeFwVersion` bumped once, to
-the number of this release's PR. Verified end to end from the
+46 (this PR, #46). Verified end to end from the
 assembled tree: unit suite **327 tests / 35,374 checks / 0
 failed**, host scenario all checks passed, R8 replay driver
 29/29, ESPHome 2026.10.0 compile PASS. The live node has **not**
@@ -722,7 +722,7 @@ refreshes the cache. The validator is the pure core
 `sysctrl_row_valid_for_rmw`), pinned by
 `tests/test_rmw_validation.cpp`. Node version (owner, 2026-12-12):
 the node firmware build is a single constant
-(`infinitesp_core::kNodeFwVersion`, bumped per node PR, now 31),
+(`infinitesp_core::kNodeFwVersion`, bumped per node PR, now 46),
 exposed in HA as a diagnostic text sensor "Node Firmware
 Version" and printed in the boot log (`firmware node-fw build
 31`), so the build the live node runs is visible in HA.

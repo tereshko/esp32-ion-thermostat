@@ -492,7 +492,8 @@ firmware version is now 35 (`kNodeFwVersion`). The live node has
 **not** been flashed with any of PR #23 / #29 / #31 / #35 yet; the
 owner plans the OTA flash.
 
-*Update (2026-12-15):* the combined node release — core fixes
+*Update (2026-12-15):* the combined node release (PR #46,
+`kNodeFwVersion` 46) — core fixes
 F1–F5 (exact 35-byte rows, 64-bit clock, TX-time verdict,
 poll-miss exemption, REG? bus-busy gate), B7 nursery-sensor
 plausibility bounds (−10…50 °C, discard = law silent), steering
