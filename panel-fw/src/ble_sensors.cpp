@@ -8,8 +8,8 @@
  * the UI only raises a pending flag; ble_loop() starts the scan
  * when the radio allows. A scan already running coalesces.
  * Background refresh scans run only while at least one slot
- * has a sensor picked, every 60 s, so an unpicked panel never
- * spends radio time on BLE.
+ * has a sensor picked. The first refresh starts as soon as the
+ * radio is available, followed by a 60 s refresh cadence.
  */
 #include "ble_sensors.h"
 
@@ -199,6 +199,7 @@ void ble_init(void) {
   scan->setActiveScan(false);
   scan->setInterval(100);
   scan->setWindow(99);
+  s_last_refresh_ms = millis() - kRefreshMs;
   s_ble_ready = true;
   Serial.println("[ble] ready (ATC scan)");
 }
@@ -255,6 +256,7 @@ void ble_loop(uint32_t now_ms) {
   for (int slot = 0; slot < BLE_SLOT_COUNT; ++slot) any_picked |= ble_slot_has(slot);
   if (any_picked && !s_scanning && !s_scan_pending &&
       now_ms - s_last_refresh_ms >= kRefreshMs && wifi_radio_free()) {
+    s_last_refresh_ms = now_ms;
     start_scan(now_ms, false);
   }
 }
