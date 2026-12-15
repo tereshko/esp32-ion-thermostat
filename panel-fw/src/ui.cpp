@@ -43,7 +43,7 @@ static const char *kScrName[SCR_COUNT] = {
   "main", "standby", "adjust", "menu", "system", "fan", "schedule",
   "profedit", "comfort", "sensors", "vacation", "reminders", "weather",
   "brightness", "volume", "wifi", "settings", "about", "stats", "pin",
-  "voice", "door", "wifipw", "zip", "wifinets", "time", "blesens", "bleassign", "update"
+  "voice", "pin_settings", "wifipw", "zip", "wifinets", "time", "blesens", "bleassign", "update"
 };
 
 int eff_heat(void) { return S.vac_on ? S.vac_h : S.heat_sp; }
@@ -84,7 +84,7 @@ static int step_sp(int f, int dir, int lo, int hi) {
  *   go_back() the X button: pops the stack; empty stack = home.
  * Loading the main screen or any hub page is a root jump and
  * clears the stack, so X on a hub page goes home. Explicit home
- * transitions (PIN ok, door buttons) ride go(MAIN)
+ * transitions (such as PIN unlock) ride go(MAIN)
  * and inherit the clear.
  *
  * The decision and stack update happen immediately in the event
@@ -535,7 +535,7 @@ static void one_line(lv_obj_t *l, const lv_font_t *f) {
  * (readability pass 2026-12-08, research lever 5, bench rule
  * from the task): +1 px was tried here and the host-render
  * frames showed it pushing two previously-fitting names over
- * their cap ("Outdoor unit", "Doorbell volume"), because the
+ * their cap (for example, "Outdoor unit"), because the
  * capped zones have no slack to give. The +1 px spacing
  * therefore applies only where text wraps: captions,
  * footnotes and wrapped notes in Lwrap. */
@@ -3052,7 +3052,6 @@ static void build_zip(void) {
 }
 
 /* ================= SETTINGS ================= */
-static void pin_change_cb(lv_event_t *e);   /* PIN section below */
 static void units_cb(lv_event_t *e) {
   /* segment halves: 0 = °F (left), 1 = °C (right). Display
    * only — stored pairs stay F-native (temp_units.h). */
@@ -3070,10 +3069,6 @@ static void build_settings(void) {
   make_menu_header(scr, "Settings", true);
   lv_obj_t *list = g_settings_scroll_list = make_list(scr);
 
-  /* The panel's own settings live HERE, under the General
-   * list's Settings row (manual tree; flow audit 2026-12-04
-   * moved Brightness / Volume / Wi-Fi / Statistics / Voice /
-   * Doorbell / About out of the General list's Panel section). */
   lv_obj_t *rb = make_row(list, STACK_INFO_H);
   stack_name(rb, "Brightness");
   set_val_bright = stack_value(rb, "Auto");
@@ -3089,26 +3084,12 @@ static void build_settings(void) {
   make_toggle(ts, 240, 5, &S.snd_touch, TG_SND, "Off");
 
   lv_obj_t *rv = make_row(list, STACK_INFO_H);
-  /* "Volume", the master volume (owner, 2026-12-09): a
-   * "Doorbell volume" naming was considered and CANCELLED the
-   * same day — this row is the one volume for all panel
-   * sounds, so it carries the plain name. (The row still
-   * shows the legacy "Doorbell volume" text in builds before
-   * this one; the doorbell screen itself is a separate
-   * preview page and keeps its name.) */
   stack_name(rv, "Volume");
   set_val_vol = stack_value(rv, "70%");
   row_chev(rv);
   lv_obj_add_event_cb(rv, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_VOLUME);
 
-  lv_obj_t *tp2 = make_line_row(list, 54);
-  name_cap(Llm(tp2, 16, &font_body, C_TEXT, "PIN lock"), 216);
-  make_toggle(tp2, 240, 5, &S.pin_enabled, TG_PIN, "Off");
-
-  lv_obj_t *rp = make_row(list, 54);
-  Llm(rp, 16, &font_body, C_TEXT, "Change PIN");
-  row_chev(rp);
-  lv_obj_add_event_cb(rp, pin_change_cb, LV_EVENT_CLICKED, nullptr);
+  menu_row1(list, "PIN", SCR_PIN_SETTINGS);
 
   lv_obj_t *un = make_line_row(list, 64);
   name_cap(Llm(un, 16, &font_body, C_TEXT, "Units"), 140);
@@ -3128,12 +3109,10 @@ static void build_settings(void) {
 
   menu_row1(list, "Statistics", SCR_STATS);
   menu_row1(list, "Voice", SCR_VOICE);
-  menu_row1(list, "Doorbell", SCR_DOOR);
   menu_row1(list, "About", SCR_ABOUT);
   menu_row1(list, "Firmware update", SCR_UPDATE);
 
-  Lfootnote(list,
-      "With PIN on, after a minute idle the panel asks for the code before the main screen. Touch sounds come alive with the speaker.");
+  Lfootnote(list, "Touch sounds come alive with the speaker.");
   make_bottom_bar(scr, 3);
 }
 
@@ -3297,7 +3276,7 @@ static void build_stats(void) {
  * current code (change flow from Settings), 2 enter the new code,
  * 3 repeat the new code. The code itself lives in Preferences
  * under its own key (main.cpp), factory default 1234, and is
- * changed in Settings -> Change PIN.
+ * changed in Settings -> PIN -> Change PIN.
  *
  * Brute-force guard (F-14): five consecutive failures — a wrong
  * unlock code, or a wrong "current" code in the change flow —
@@ -3330,6 +3309,27 @@ static void pin_change_cb(lv_event_t *e) {
   refresh_ui(true);
   go(SCR_PIN);
 }
+
+static void build_pin_settings(void) {
+  lv_obj_t *scr = lv_obj_create(NULL);
+  g_scr[SCR_PIN_SETTINGS] = scr;
+  style_screen_grad(scr);
+  make_menu_header(scr, "PIN", true);
+  lv_obj_t *list = make_list(scr);
+
+  lv_obj_t *lock = make_line_row(list, 54);
+  name_cap(Llm(lock, 16, &font_body, C_TEXT, "PIN lock"), 216);
+  make_toggle(lock, 240, 5, &S.pin_enabled, TG_PIN, "Off");
+
+  lv_obj_t *change = make_row(list, 54);
+  Llm(change, 16, &font_body, C_TEXT, "Change PIN");
+  row_chev(change);
+  lv_obj_add_event_cb(change, pin_change_cb, LV_EVENT_CLICKED, nullptr);
+
+  Lfootnote(list, "With PIN lock on, the panel asks for the code after a minute of inactivity.");
+  make_bottom_bar(scr, 3);
+}
+
 static void pin_digit_cb(lv_event_t *e) {
   char d = (char)(intptr_t)lv_event_get_user_data(e);
   if (pin_lock_seconds() > 0) { refresh_ui(true); return; }
@@ -3373,7 +3373,7 @@ static void pin_digit_cb(lv_event_t *e) {
           S.pin_buf[0] = 0;
           S.pin_mode = 0;
           refresh_ui(true);
-          go_back();   /* return to Settings via the stack, do not push PIN (B1) */
+          go_back();   /* return to the PIN menu */
           return;
         }
         S.pin_note = 2;
@@ -3392,7 +3392,7 @@ static void pin_cancel_cb(lv_event_t *e) {
   S.pin_new[0] = 0;
   if (S.pin_mode != 0) {           /* abort the change flow */
     S.pin_mode = 0;
-    go_back();                     /* back to Settings, do not push PIN (B1) */
+    go_back();                     /* return to the PIN menu */
   } else {
     go_root(SCR_STANDBY);          /* unlock cancel: root exit, do not push PIN (B1 tail) */
   }
@@ -3481,34 +3481,6 @@ static void build_voice(void) {
    * about the microphone and the assistant only. */
 
   make_bottom_bar(scr, 2);
-}
-
-/* ================= DOORBELL (preview, as the YAML) ================= */
-static void build_door(void) {
-  lv_obj_t *scr = lv_obj_create(NULL);
-  g_scr[SCR_DOOR] = scr;
-  style_screen_grad(scr);
-  lv_obj_t *box = lv_obj_create(scr);
-  lv_obj_set_size(box, 288, 190); lv_obj_set_pos(box, 16, 20);
-  lv_obj_set_style_bg_color(box, lv_color_hex(PANEL_BG), 0);
-  lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
-  lv_obj_set_style_border_width(box, 0, 0);
-  lv_obj_set_style_radius(box, 12, 0);
-  lv_obj_set_style_pad_all(box, 0, 0);
-  lv_obj_set_scrollable(box, false);
-  L(box, 12, 158, &font_18, C_MUT, "Door camera · snapshot");
-  LctrW(scr, 0, 232, 320, &font_b24, C_TEXT, "Someone at the door");
-  LctrW(scr, 0, 268, 320, &font_18, C_MUT, "No live video: snapshot on ring only");
-  lv_obj_t *mute = mk_btn(scr);
-  lv_obj_set_size(mute, 120, 44); lv_obj_set_pos(mute, 28, 330);
-  style_pill(mute, C_CYAN_HEX);
-  Lctr(mute, &font_20, C_TEXT, "Mute");
-  lv_obj_add_event_cb(mute, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_MAIN);
-  lv_obj_t *main2 = mk_btn(scr);
-  lv_obj_set_size(main2, 132, 44); lv_obj_set_pos(main2, 164, 330);
-  style_pill(main2, C_CYAN_HEX);
-  Lctr(main2, &font_20, C_TEXT, "Main screen");
-  lv_obj_add_event_cb(main2, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_MAIN);
 }
 
 /* ================= STARTUP AND FIRMWARE UPDATE ================= */
@@ -3606,7 +3578,7 @@ bool build_all_screens(bool show_progress) {
     {SCR_WIFI, build_wifi},         {SCR_SETTINGS, build_settings},
     {SCR_ABOUT, build_about},       {SCR_STATS, build_stats},
     {SCR_PIN, build_pin},           {SCR_VOICE, build_voice},
-    {SCR_DOOR, build_door},
+    {SCR_PIN_SETTINGS, build_pin_settings},
     {SCR_WIFIPW, build_wifipw},     {SCR_ZIP, build_zip},
     {SCR_WIFINETS, build_wifinets}, {SCR_TIME, build_time},
     {SCR_BLESENS, build_blesens},   {SCR_BLEASSIGN, build_bleassign},
@@ -3901,6 +3873,7 @@ void refresh_ui(bool force) {
     else snprintf(buf, sizeof(buf), "--");
     set_text_if(lbl_main_wx, buf);
     set_text_if(lbl_main_prof, S.vac_on ? "Vacation" : prof_names[dprof]);
+    set_hidden_if(lbl_main_prof, m == 0 && !S.vac_on);
     set_text_if(lbl_main_room, ambient.room_name);
     set_hidden_if(lbl_main_room, !ambient.room_name[0]);
     {
@@ -4386,7 +4359,8 @@ void refresh_ui(bool force) {
       set_text_if(tm_ampm_val, pm ? "PM" : "AM");
     }
   }
-  if (act == g_scr[SCR_SCHEDULE] || act == g_scr[SCR_VACATION] || act == g_scr[SCR_SETTINGS] || act == g_scr[SCR_BRIGHTNESS]) {
+  if (act == g_scr[SCR_SCHEDULE] || act == g_scr[SCR_VACATION] ||
+      act == g_scr[SCR_SETTINGS] || act == g_scr[SCR_BRIGHTNESS] || act == g_scr[SCR_PIN_SETTINGS]) {
     /* ---------- TOGGLES (sync checked state + caption) ---------- */
     struct Tg { lv_obj_t *btn; lv_obj_t *lbl; int val; };
     Tg tgs[6] = {

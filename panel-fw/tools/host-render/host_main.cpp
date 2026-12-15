@@ -258,6 +258,57 @@ bool render_screen(int idx, const std::string &path) {
   return true;
 }
 
+lv_obj_t *visible_label(lv_obj_t *obj, const char *text) {
+  if (lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN)) return nullptr;
+  if (lv_obj_check_type(obj, &lv_label_class) && std::strcmp(lv_label_get_text(obj), text) == 0)
+    return obj;
+  for (uint32_t i = 0; i < lv_obj_get_child_count(obj); ++i) {
+    if (auto *label = visible_label(lv_obj_get_child(obj, i), text)) return label;
+  }
+  return nullptr;
+}
+
+bool click_label(const char *text) {
+  auto *label = visible_label(lv_screen_active(), text);
+  if (!label) return false;
+  lv_obj_send_event(lv_obj_get_parent(label), LV_EVENT_CLICKED, nullptr);
+  nav_pump();
+  lv_timer_handler();
+  return true;
+}
+
+bool enter_pin(const char *digits) {
+  for (; *digits; ++digits) {
+    const char digit[] = {*digits, '\0'};
+    if (!click_label(digit)) return false;
+  }
+  return true;
+}
+
+bool check_pin_menu() {
+  lv_screen_load(g_scr[SCR_SETTINGS]);
+  refresh_ui(true);
+  if (visible_label(lv_screen_active(), "PIN lock") ||
+      visible_label(lv_screen_active(), "Change PIN") ||
+      !click_label("PIN") || lv_screen_active() != g_scr[SCR_PIN_SETTINGS]) return false;
+
+  auto *off = visible_label(lv_screen_active(), "Off");
+  if (!off || !visible_label(lv_screen_active(), "PIN lock")) return false;
+  auto *toggle = lv_obj_get_parent(off);
+  lv_obj_send_event(toggle, LV_EVENT_RELEASED, nullptr);
+  if (!S.pin_enabled || !visible_label(lv_screen_active(), "On")) return false;
+  lv_obj_send_event(toggle, LV_EVENT_RELEASED, nullptr);
+  if (S.pin_enabled || !visible_label(lv_screen_active(), "Off")) return false;
+
+  if (!click_label("Change PIN") || lv_screen_active() != g_scr[SCR_PIN] ||
+      !visible_label(lv_screen_active(), "Current PIN") || !click_label("Cancel") ||
+      lv_screen_active() != g_scr[SCR_PIN_SETTINGS] || std::strcmp(g_pin_code, "1234") != 0)
+    return false;
+  return click_label("Change PIN") && lv_screen_active() == g_scr[SCR_PIN] &&
+         enter_pin("1234") && enter_pin("2468") && enter_pin("2468") &&
+         lv_screen_active() == g_scr[SCR_PIN_SETTINGS] && std::strcmp(g_pin_code, "2468") == 0;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -343,11 +394,10 @@ int main(int argc, char **argv) {
    * screens with headers, so every screen's title/control
    * ink can be measured — Schedule rides the shared menu
    * header, PIN has its own header (title centered in the
-   * zone left of Cancel, the documented exception), Door has
-   * no header at all. */
+   * zone left of Cancel, the documented exception). */
   if (!render_screen(SCR_SCHEDULE, out_dir + "/schedule.png")) return 25;
   if (!render_screen(SCR_PIN, out_dir + "/pin.png")) return 26;
-  if (!render_screen(SCR_DOOR, out_dir + "/door.png")) return 27;
+  if (!render_screen(SCR_PIN_SETTINGS, out_dir + "/pin_settings.png")) return 27;
   /* Show the same signal on both screens for comparison. */
   const ScanNet &connected = g_wifi_scan_list[0];
   g_wifi_state = WIFI_UI_CONNECTED_LIST;
@@ -434,5 +484,32 @@ int main(int argc, char **argv) {
   if (!render_screen(SCR_STANDBY, out_dir + "/standby_c.png")) return 40;
   if (!render_screen(SCR_WEATHER, out_dir + "/weather_c.png")) return 41;
   if (!render_screen(SCR_PROFEDIT, out_dir + "/profedit_c.png")) return 42;
+  if (visible_label(g_scr[SCR_SETTINGS], "Doorbell")) {
+    std::fprintf(stderr, "Doorbell must be absent from Settings\n");
+    return 49;
+  }
+  if (!check_pin_menu()) {
+    std::fprintf(stderr, "PIN menu navigation, toggle or PIN change failed\n");
+    return 50;
+  }
+  S.ui_mode = 0;
+  if (!render_screen(SCR_MAIN, out_dir + "/main_off.png") ||
+      !visible_label(g_scr[SCR_MAIN], "Off") || visible_label(g_scr[SCR_MAIN], "Manual")) {
+    std::fprintf(stderr, "Main screen must show Off without Manual\n");
+    return 51;
+  }
+  S.vac_on = 1;
+  refresh_ui(false);
+  if (!visible_label(g_scr[SCR_MAIN], "Vacation")) {
+    std::fprintf(stderr, "Vacation must remain visible when the mode is Off\n");
+    return 53;
+  }
+  S.vac_on = 0;
+  S.ui_mode = 1;
+  refresh_ui(false);
+  if (!visible_label(g_scr[SCR_MAIN], "Manual")) {
+    std::fprintf(stderr, "Manual must return when switching to Heat\n");
+    return 52;
+  }
   return 0;
 }

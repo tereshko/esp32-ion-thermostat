@@ -59,7 +59,7 @@ enum ScrIdx {
   SCR_SCHEDULE, SCR_PROFEDIT, SCR_COMFORT, SCR_SENSORS,
   SCR_VACATION, SCR_REMINDERS, SCR_WEATHER, SCR_BRIGHTNESS, SCR_VOLUME,
   SCR_WIFI, SCR_SETTINGS, SCR_ABOUT, SCR_STATS, SCR_PIN,
-  SCR_VOICE, SCR_DOOR,
+  SCR_VOICE, SCR_PIN_SETTINGS,
   /* Wi-Fi provisioning (2026-12-09): the password keypad and
    * the weather ZIP keypad. Sub-screens like the PIN screen:
    * back-chevron header, no bottom bar. SCR_WIFINETS

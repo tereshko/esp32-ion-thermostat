@@ -56,8 +56,9 @@
  *
  * Comfort coupling (owner, 2026-12-09): the DISPLAYED comfort
  * profile is DERIVED (see derived_profile() in ui.cpp) —
- * Vacation wins; a non-Auto mode shows Manual; in Auto the
- * live pair is matched against the stored profile pairs.
+ * Vacation wins. A non-Auto mode derives Manual, which Home
+ * hides when Off. In Auto the live pair is matched against the
+ * stored profile pairs.
  * Picking a profile loads its pair and forces Auto. Picking
  * "Manual" in the comfort picker is the one explicit way to
  * LEAVE a profile without changing temperatures: it sets the
