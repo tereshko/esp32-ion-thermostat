@@ -47,6 +47,14 @@ class BusJsonlComponent : public Component, public uart::UARTDevice,
   // Lambda returning epoch seconds (0 when unsynced); generated in main.cpp.
   void set_epoch_provider(std::function<time_t()> fn) { epoch_provider_ = std::move(fn); }
 
+  // R6 (upstream #60) second layer: the hub's RS-485 bus UART, handed over
+  // by codegen (bus_jsonl/__init__.py). If this tap's own UART parent is
+  // that same UART, setup() logs a fatal error and the tap stays inert:
+  // offer_frame() drops every frame and loop() neither transmits nor
+  // consumes RX bytes. The config-time FINAL_VALIDATE_SCHEMA is the
+  // primary guard and normally makes this unreachable.
+  void set_bus_uart(uart::UARTComponent *uart) { bus_uart_ = uart; }
+
   uint32_t get_dropped_lines() const { return dropped_lines_; }
 
  protected:
@@ -63,6 +71,11 @@ class BusJsonlComponent : public Component, public uart::UARTDevice,
   size_t queued_bytes_{0};
   uint32_t dropped_lines_{0};
   uint32_t last_drop_log_ms_{0};
+
+  // R6 second layer (see set_bus_uart): the hub's bus UART, and whether
+  // this tap shares it. Set once in setup(); when true the tap is inert.
+  uart::UARTComponent *bus_uart_{nullptr};
+  bool bus_uart_shared_{false};
 
   // Output-only service: discard anything a client sends (a stray
   // keystroke into nc, a tool's protocol probe) so the server's RX ring

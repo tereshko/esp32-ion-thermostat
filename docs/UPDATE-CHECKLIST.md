@@ -1,8 +1,9 @@
-# Update checklist — node flash + HA after the 2026-12-12/13 merges
+# Update checklist — node flash + HA after the 2026-12-12/13 merges and the 2026-12-15 combined node release
 
 What to do, in order, after PRs #29 (nursery offsets), #31 (node
 firmware version), #33 (tests), #34 (panel BLE picker), #35 (furnace
-telemetry) and #37 (docs) have merged. The device flash is Anton's
+telemetry), #37 (docs) and the combined node release (F1–F5, B7
+node, R1–R4, R6–R8) have merged. The device flash is Anton's
 job (OTA); this file is the HA side.
 
 ## 1. Flash the node (OTA)
@@ -10,9 +11,10 @@ job (OTA); this file is the HA side.
 1. ESPHome dashboard → device `diy-thermostat` → OTA update.
    Binary: the OTA build (`firmware.ota.bin`, ~1.33 MB).
 2. Wait for the node to come back online in HA (ESPHome integration,
-   native API port 6053). A reboot turns the nursery steering switch
-   **off** (`RESTORE_DEFAULT_OFF`) — turn it back on if steering
-   should run.
+   native API port 6053). A reboot restores the last saved switch
+   states from flash (`RESTORE_DEFAULT_OFF` defaults to OFF only
+   when nothing was ever saved) — a steering switch left ON comes
+   back ON, so check it is on rather than assuming it is off.
 
 ## 2. What HA discovers on its own
 
@@ -28,6 +30,12 @@ automatically:
   `sensor.korridor_diy_thermostat_idu_heat_stage`,
   `sensor.korridor_diy_thermostat_blower_rpm`,
   `sensor.korridor_diy_thermostat_airflow_cfm` (PR #35)
+- `text_sensor.korridor_diy_thermostat_steering_status` (R1) —
+  why the nursery law did / did not move the manual pair on the
+  last 30 s tick
+- `button.korridor_diy_thermostat_dump_log` (R7) — replays the
+  last ~200 `steering` / `InfinitESP` log lines to the ESPHome
+  log
 
 Check they exist: Settings → Devices & Services → ESPHome →
 DIY Thermostat → entities. The IDs above are the expected live IDs
@@ -56,7 +64,7 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
 ## 4. Verify after flashing
 
 1. **Version:** `text_sensor.korridor_diy_thermostat_node_firmware_version`
-   reads `node-fw build 35`. If it reads an older build, the flash
+   reads `node-fw build 46`. If it reads an older build, the flash
    did not land — do not trust the new entities yet.
 2. **Offsets move the law:** set nursery target 72, On Offset 0.8,
    Off Offset 0.2, steering on. Heat must start at 71.2 °F and stop
@@ -74,17 +82,28 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
    below target − 0.7 and a fresh Room 1 reading (last-updated in HA
    under 15 min), the law must write a heating pair and the wall
    HEAT TO must rise. If it does not, pull the node log (`steering` /
-   `InfinitESP` lines) — see `docs/OPEN-ITEMS.md`.
+   `InfinitESP` lines) — see `docs/OPEN-ITEMS.md`. The "Steering
+   Status" text sensor now answers the first question without a
+   console: it shows the reason on the last tick (`ok` / `off` /
+   `BLE stale N s` / `BLE out of range` / `clock unsynced` / `NaN` /
+   `row cache stale` / `write refused`). If the reason is not
+   enough, press "Dump Log" and read the replayed ring in the
+   ESPHome log.
+6. **Steering status values:** with steering on and a fresh Room 1
+   reading, the status reads `ok` while the law is driving, and
+   `off` with steering off. Turn steering off and on — the boot
+   line in the log must state the restored state
+   (`steering = ON/OFF (restore)`).
+7. **B7 discard:** a Room 1 reading outside −10…50 °C is discarded —
+   the status reads `BLE out of range` and the law writes nothing
+   (no pair change). Normal readings in range steer as before.
+8. **Readback behavior (R2):** a setpoint change goes out once; the
+   wall serves it on the next poll. A refused write logs
+   `VERIFY MISMATCH` once and repeats once (at most once per
+   45 s) — no blind retransmits in the log.
 
 ## 5. What is still pending — NOT in this update
 
-- **Core fixes F1–F5** (exact 35-byte rows, 64-bit clock, TX-time
-  verdict, poll-miss exemption, REG? bus-busy gate): under
-  verification, not merged. They come with their own PR and their
-  own flash — and will bump `kNodeFwVersion` past 35.
-- **Steering-status sensor (R1):** no text sensor explains yet why
-  steering silently exits (off / BLE stale / cache stale / refused).
-  Pending implementation.
 - **Unified steering** (manual setpoint is the target, no separate
   nursery target): proposal awaiting Anton's go — not implemented.
 - **Panel build 28** bench verdict and the panel BLE picker (PR #34)
@@ -92,3 +111,9 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
 - **HA package** (`firmware/home-assistant.yaml`): still not
   installed; its `diy_thermostat_*` IDs need adapting to the live
   `korridor_` prefix before install.
+- **B7 panel fallback** (onboard SHT40 + on-screen "sensor
+  unavailable"): on hold — the owner said 2026-12-15 "Пока панель
+  не трогай", he has local changes in his panel working copy.
+- **`sam_ascii` UART guard:** the same risk class as the R6
+  `bus_jsonl` guard (a tap on the bus UART), not guarded yet —
+  a follow-up, not in this release.

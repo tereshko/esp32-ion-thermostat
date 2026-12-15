@@ -8,24 +8,27 @@
 // store/freshness pair and test_circulation.cpp's FakeAdapter
 // composes the circulation machine. Guard order (header,
 // infinitesp.h): SAM on -> ranges -> row cached -> row cache
-// fresh (<= 90 s) -> equality no-op -> deadband on the resulting
-// pair -> bus-health gate (reply within 60 s) -> global rate
-// limit (10 s) -> queue ONE full-row func-0x0C RMW frame +
-// write-through cache (data only, never the stamp) + rate-limit
-// stamp. The sysctrl core mirrors it minus the setpoint-only
-// guards (no range, no deadband) and with its own rate-limit
-// stamp. The discovery holdoff (180 s after the last 0x1F
-// frame) is NOT a write guard: a write accepted during holdoff
-// is queued and its frame is only transmitted once the holdoff
-// expires (loop() drain is holdoff-gated).
+// fresh (<= 90 s) -> base-row validation (R4: setpoints 40-99,
+// fan 0-3, no embedded valid frame inside the row) -> equality
+// no-op -> deadband on the resulting pair -> bus-health gate
+// (reply within 60 s) -> global rate limit (10 s) -> queue ONE
+// full-row func-0x0C RMW frame + write-through cache (data only,
+// never the stamp) + rate-limit stamp. The sysctrl core mirrors
+// it minus the setpoint-only guards (no range, no deadband) and
+// with its own rate-limit stamp; its base-row validation checks
+// the mode byte 0-4 and the same glued-frame scan. The
+// discovery holdoff (180 s after the last 0x1F frame) is NOT a
+// write guard: a write accepted during holdoff is queued and its
+// frame is only transmitted once the holdoff expires (loop()
+// drain is holdoff-gated).
 //
-// Short-row behavior pinned here is the CURRENT behavior, not
-// the fixed one: sysctrl_with_mode refuses only rows of <= 8
-// bytes, so a 9..34-byte cached 4605 row is written short and
-// the wall zero-fills the uncovered fields (known P0 N1,
-// docs/FIRMWARE-REVIEW-2026-12-10.md, docs/WRITE-4605-SEMANTICS.md
-// §1). The fixed behavior is XFAIL in tests/known_bugs/; when
-// N1 is fixed these tests must move with it.
+// Short-row behavior (P0 N1 fixed, owner-approved): only the
+// exact 35-byte layout is written — a 9..34-byte cached 4605 row
+// used to go out short, and the wall then zero-filled the
+// uncovered fields (docs/FIRMWARE-REVIEW-2026-12-10.md,
+// docs/WRITE-4605-SEMANTICS.md §1). The fake below mirrors the
+// component's current guards, including the R4 base-row
+// validation step.
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -65,6 +68,8 @@ enum class WriteReason : int {
   kBusUnhealthy,   // no thermostat reply within 60 s
   kRateLimit,      // a write was queued less than 10 s ago
   kRange,          // activity / value / mode out of range
+  kBadRow,         // R4: cached base row failed validation (glued
+                   // frame, setpoint/fan/mode out of range)
 };
 
 struct WriteOutcome {
@@ -137,6 +142,10 @@ struct FakeWriteCore {
       return {false, WriteReason::kNoRow, false};
     if (!cache_is_fresh(comfort_has_stamp, now_ms, comfort_stamp, kCacheMaxAgeMs))
       return {false, WriteReason::kStaleCache, false};
+    // R4: the cached row IS the write — refuse a glued or
+    // out-of-range base row, do not repair it.
+    if (comfort_row_valid_for_rmw(comfort_row) != RowValidation::kOk)
+      return {false, WriteReason::kBadRow, false};
     std::vector<uint8_t> new_row = comfort_row;
     ComfortApplyResult applied = comfort_apply(new_row, activity, heat_f, cool_f, fan_mode);
     if (!applied.changed)
@@ -161,12 +170,16 @@ struct FakeWriteCore {
   WriteOutcome write_sysctrl(uint8_t mode, uint32_t now_ms) {
     if (mode > kModeFanOnly)
       return {false, WriteReason::kRange, false};
-    // CURRENT behavior (P0 N1): only rows too short to hold byte
-    // 8 are refused; a 9..34-byte row is written short.
-    if (sysctrl_row.size() <= kSysctrlModeOffset)
+    // N1 fixed: only the exact 35-byte layout is written; a short or
+    // long cached row is refused (the wall zero-fills short writes).
+    if (sysctrl_row.size() != kSysctrlRowSize)
       return {false, WriteReason::kNoRow, false};
     if (!cache_is_fresh(sysctrl_has_stamp, now_ms, sysctrl_stamp, kCacheMaxAgeMs))
       return {false, WriteReason::kStaleCache, false};
+    // R4: the cached row IS the write — refuse a glued base row
+    // or a mode byte outside 0-4, do not repair it.
+    if (sysctrl_row_valid_for_rmw(sysctrl_row) != RowValidation::kOk)
+      return {false, WriteReason::kBadRow, false};
     if (sysctrl_mode(sysctrl_row) == (int) mode)
       return {true, WriteReason::kNoop, false};
     if (!bus_ok(now_ms))
@@ -744,32 +757,27 @@ TEST(write_sysctrl_rmw_preserves_row_and_payload_shape) {
   CHECK_BYTES(c.sysctrl_row, std::vector<uint8_t>(want.begin() + 3, want.end()));
 }
 
-// ---- Short / empty 4605 rows: CURRENT behavior (P0 N1) ------
+// ---- Short / empty 4605 rows: refused (P0 N1 fixed, owner-approved) ------
 
-TEST(sysctrl_current_short_rows_9_to_34_are_written) {
-  // CURRENT behavior, not the fixed one: only rows too short to
-  // hold byte 8 are refused. A 9-byte row (or 17, or 34) is
-  // accepted and would go out short — the wall then zero-fills
-  // the fields the frame does not cover (WRITE-4605-SEMANTICS
-  // §1). Pin it so the fix, when it lands, is visible here.
+TEST(sysctrl_short_rows_9_to_34_are_refused) {
+  // N1 fixed: only the exact 35-byte row is written. A 9-byte (or
+  // 17, or 34) cached row used to go out short, and the wall then
+  // zero-fills the fields the frame does not cover
+  // (WRITE-4605-SEMANTICS §1).
   for (size_t len : {9u, 17u, 34u}) {
     std::vector<uint8_t> row = row4605();
     row.resize(len);
-    CHECK_EQ(sysctrl_mode(row), 3);  // the mode byte is readable
+    CHECK_EQ(sysctrl_mode(row), 3);  // the mode byte is still readable
     std::vector<uint8_t> copy = row;
-    CHECK(sysctrl_with_mode(copy, kModeHeat));
-    CHECK_EQ(copy[8], (uint8_t) kModeHeat);
-    CHECK_EQ(copy.size(), len);
-    for (size_t i = 0; i < len; i++)
-      if (i != 8)
-        CHECK_EQ(copy[i], row[i]);
-    // And the write-core accepts it too.
+    CHECK(!sysctrl_with_mode(copy, kModeHeat));
+    CHECK_BYTES(copy, row);  // refused: the row is left untouched
     FakeWriteCore c;
     c.receive_sysctrl_reply(row, 1000);
     WriteOutcome w = c.write_sysctrl(kModeHeat, 5000);
-    CHECK(w.ok);
-    CHECK(w.queued);
-    CHECK_EQ(c.queued[0].size(), 3u + len);  // short payload, as cached
+    CHECK(!w.ok);
+    CHECK(!w.queued);
+    CHECK_EQ(reason(w.reason), reason(WriteReason::kNoRow));
+    CHECK_EQ(c.queued.size(), 0u);
   }
 }
 
@@ -786,25 +794,26 @@ TEST(sysctrl_current_rows_up_to_8_bytes_refused) {
   }
 }
 
-TEST(comfort_current_overlong_row_accepted) {
-  // CURRENT behavior (P0 N1, 400A side): the usability check is
-  // a minimum length, so a 36-byte row is accepted and written
-  // back whole. The fixed behavior (exact 35) is XFAIL in
-  // tests/known_bugs/.
+TEST(comfort_overlong_row_is_refused) {
+  // N1 fixed (400A side, owner-approved): the usability check is
+  // the exact 35-byte layout, so a 36-byte row is unusable and is
+  // never read-modify-written back whole.
   std::vector<uint8_t> row = row400a();
   row.push_back(0x00);
-  CHECK(comfort_row_usable(row, kActivityManual));
-  CHECK_EQ(comfort_heat_f(row, kActivityManual), 71);
+  CHECK(!comfort_row_usable(row, kActivityManual));
+  CHECK_EQ(comfort_heat_f(row, kActivityManual), -1);
   std::vector<uint8_t> copy = row;
   ComfortApplyResult r = comfort_apply(copy, kActivityManual, 72, -1, -1);
-  CHECK(r.changed);
-  CHECK_EQ(copy.size(), 36u);
-  CHECK_EQ(copy[35], 0x00);  // the extra byte rides along untouched
+  CHECK(!r.changed);
+  CHECK_BYTES(copy, row);
   // A 34-byte row is unusable (the manual slot is incomplete).
   std::vector<uint8_t> short_row = row400a();
   short_row.pop_back();
   CHECK(!comfort_row_usable(short_row, kActivityManual));
   CHECK_EQ(comfort_heat_f(short_row, kActivityManual), -1);
+  // The exact layout still works.
+  CHECK(comfort_row_usable(row400a(), kActivityManual));
+  CHECK_EQ(comfort_heat_f(row400a(), kActivityManual), 71);
 }
 
 // ---- Fan ownership interplay with write refusals ------------

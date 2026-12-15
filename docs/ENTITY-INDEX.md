@@ -71,6 +71,10 @@ Entity ids the package expects on the node side (check at install):
   Mode" — they mirror the 400A fan bytes; not selects, not settable.
 - Switches: "Sensor Steering", "Fan Circulation",
   "Fan Control Enable", "Dead-man Return" (all default OFF).
+  `RESTORE_DEFAULT_OFF` restores the last saved state from flash
+  and defaults to OFF only when nothing was ever saved — a switch
+  left ON comes back ON (correction 2026-12-15, ESPHome 2026.10.0
+  source); it does not mean "stays off after every reboot".
 - Sensors: "Room 1 Temperature / Humidity / Battery",
   "Room 2 Temperature / Humidity / Battery" (both `atc_mithermometer`),
   "Bus Reply Age", "WiFi Signal"; binary sensors "Bus Healthy",
@@ -78,6 +82,18 @@ Entity ids the package expects on the node side (check at install):
   gated on the steady-state 0305 marker; `device_class: heat`,
   published only when known — see `docs/HOW-IT-WORKS.md` §5) and
   "Device Status" (ESPHome status platform).
+- Text sensors (diagnostic): "Steering Status"
+  (`text_sensor.diy_thermostat_steering_status`, R1) — why the
+  nursery law did / did not move the manual pair on the last 30 s
+  tick (`ok` / `off` / `NaN` / `clock unsynced` /
+  `BLE stale N s` / `BLE out of range` / `row cache stale` /
+  `write refused`); "Node Firmware Version"
+  (`text_sensor.diy_thermostat_node_firmware_version`, PR #31) —
+  `node-fw build N`.
+- Buttons (diagnostic): "Dump Log"
+  (`button.diy_thermostat_dump_log`, R7) — replays the last ~200
+  `steering` / `InfinitESP` log lines from the RAM ring buffer
+  to the ESPHome log, oldest first.
 - Hub-spawned telemetry (defined by the `infinitesp` component, not
   the YAML): furnace/ODU registers — blower RPM, airflow, stages,
   runtimes, ODU temperatures/pressures — and accessory-life sensors.

@@ -69,7 +69,7 @@ Four statements in the 2026-11-26 text below are superseded:
   needs adapting before install.
 - **PR #31 (merge `7e29e80`, 2026-12-12) — node firmware version
   in HA.** Single constant `infinitesp_core::kNodeFwVersion`
-  (now 31), bumped per node PR — the node's counterpart of
+  (now 46), bumped per node PR — the node's counterpart of
   `PANEL_FW_BUILD`. Exposed as a diagnostic text sensor "Node
   Firmware Version" (`node-fw build 31`) and printed in the boot
   log, so the build the live node runs is visible in HA. The
@@ -95,8 +95,20 @@ Four statements in the 2026-11-26 text below are superseded:
   confirms suspect 1 with no console needed), and the node log
   lines `nursery law: …` / `[W][steering]: sensor invalid …
   ble age …` / `nursery law write refused by a hub guard`.
-  Stays open in `OPEN-ITEMS.md` until the owner flashes and
-  confirms a heat call. Detail: `OPEN-ITEMS.md`.
+  Correction (2026-12-15, R1 — proven from ESPHome 2026.10.0
+  source): the "reboot turned steering off" hypothesis is
+  weaker than first assumed — `RESTORE_DEFAULT_OFF` restores
+  the last saved state from flash and defaults to OFF only when
+  nothing was ever saved, so a switch left ON comes back ON; it
+  does not mean "stays off after every reboot". The combined
+  release (2026-12-15) adds the deciding evidence instead of
+  another hypothesis: the "Steering Status" text sensor shows
+  the reason on the last tick, the boot log states
+  `steering = ON/OFF (restore)`, and the "Dump Log" button
+  replays the last ~200 `steering` / `InfinitESP` lines after
+  the fact. Stays open in `OPEN-ITEMS.md` until the owner
+  flashes the combined release and confirms a heat call.
+  Detail: `OPEN-ITEMS.md`.
 - **Unified nursery steering — PROPOSAL, awaiting the owner's
   go (2026-12-12, not decided).** The owner proposed dropping
   the separate Nursery Target number: when nursery control is
@@ -111,9 +123,9 @@ Four statements in the 2026-11-26 text below are superseded:
   panel firmware only.** The design is indirection: firmware
   reads one stable source and the physical sensor behind it is
   chosen at runtime. For the panel that means an on-screen BLE
-  scan → tap-to-select → stored in NVS (panel agent in
-  progress). The headless core node is **not** touched by this
-  change.
+  scan → tap-to-select → stored in NVS (implemented in PR #34;
+  bench verification owed). The headless core node is **not**
+  touched by this change.
 - **Furnace stage / flame / blower telemetry in HA — RESOLVED
   2026-12-13 (PR #35).** The owner asked whether HA can show
   which heat stage runs and whether gas is burning vs the
@@ -133,14 +145,17 @@ Four statements in the 2026-11-26 text below are superseded:
   sensor is named for the observable. Detail:
   `docs/HOW-IT-WORKS.md` §5/§12; decoders pinned by
   `tests/test_furnace_state.cpp` and the host scenario.
-- **Test-coverage campaign — in progress (owner's max-effort
-  order, 2026-12-12).** A coordinator is fanning workers out
-  over the whole tree (node core, emulated-bus end-to-end,
-  panel logic, boundaries). Baseline at campaign start:
+- **Test-coverage campaign — CLOSED 2026-12-13 (PR #33,
+  owner's max-effort order, 2026-12-12).** A coordinator fanned
+  workers out over the whole tree (node core, emulated-bus
+  end-to-end, panel logic, boundaries). Baseline at campaign start:
   **71 tests / 836 checks / 0 failed** (verified by a full
-  suite run 2026-12-12). Rules stand: tests are append-only; a
+  suite run 2026-12-12); merged at 218 tests / 18,437 checks /
+  0 failed. Rules stand: tests are append-only; a
   failing new test is a proven bug to report, never a test to
-  weaken or a fix to make silently.
+  weaken or a fix to make silently. The combined release
+  (2026-12-15) grows the suite to 327 tests / 35,374 checks /
+  0 failed (see the 2026-12-15 addendum below).
 
 ## Addendum — 2026-12-13
 
@@ -160,6 +175,120 @@ Four statements in the 2026-11-26 text below are superseded:
   18,519 checks / 0 failed; host scenario 21 checks passed
   (idle / burning / commissioning). The live node has **not**
   been flashed with it yet.
+- **R6 config guard (combined release, 2026-12-15; upstream
+  #60) — `bus_jsonl.uart_id` must not be the RS-485 bus UART.**
+  A JSONL tap on the bus UART would write JSON lines onto the
+  live bus and eat bus RX bytes. The guard is two layers:
+  (1) config time — `FINAL_VALIDATE_SCHEMA` in
+  `firmware/components/bus_jsonl/__init__.py` compares the tap's
+  `uart_id` against every `infinitesp` hub's `uart_id` and fails
+  validation with a plain-language error before any flash;
+  (2) boot time — codegen hands the tap the hub's bus UART
+  pointer (`InfinitESPComponent::get_bus_uart()`), and
+  `BusJsonlComponent::setup()` logs a fatal error and leaves the
+  tap inert (no TX, no RX drain) if the two UARTs are the same
+  object. The reference config keeps the tap on `jsonl_uart`
+  (port 2373) and the hub on `bus_uart`. Tests:
+  `tests/test_bus_jsonl_guard.py`.
+
+## Addendum — 2026-12-15 (combined node release)
+
+One release, one OTA flash (owner's order, 2026-12-15: "давай
+все вместе сделаем — все проверим тогда и разово зальем").
+Node firmware only — `panel-fw/` untouched, no `PANEL_FW_BUILD`
+bump, no HA package change. `kNodeFwVersion` bumped once, to
+46 (this PR, #46). Verified end to end from the
+assembled tree: unit suite **327 tests / 35,374 checks / 0
+failed**, host scenario all checks passed, R8 replay driver
+29/29, ESPHome 2026.10.0 compile PASS. The live node has **not**
+been flashed with it yet.
+
+- **F1–F5 core fixes (external review, registry C1–C27).**
+  F1: only exact 35-byte rows are written (short → refused,
+  long → refused). F2: 64-bit monotonic timestamps (the 32-bit
+  `millis()` stamps made stale rows look fresh after 49.7
+  days). F3: guards re-verdicted at TX (queue age ≤30 s, bus
+  health). F4: no 5-miss poll exemption — a base row is never
+  discarded for missed polls. F5: diagnostic `REG?` never
+  interrupts an in-progress poll or write. The two F1 test
+  replacements (short rows are now *refused*, overlong rows
+  *refused*) are spec changes, approved by the owner as part
+  of this package — not weakenings. Pinned by
+  `tests/test_core_fixes.cpp` and the `test_write_guards.cpp`
+  replacements.
+- **B7 node (owner's decision, 2026-12-15 — CLOSED):** BLE
+  readings outside −10…50 °C are discarded; the law stays
+  silent exactly as if there were no temperature. See the
+  plausibility addendum in §6 (D12). The panel fallback
+  (onboard SHT40 + on-screen "sensor unavailable") is ON HOLD —
+  the owner said 2026-12-15 "Пока панель не трогай", he has
+  local changes in his panel working copy. Do not implement
+  until he says so.
+- **R1 steering visibility:** diagnostic text sensor "Steering
+  Status" (`text_sensor.diy_thermostat_steering_status`, live
+  `korridor_…`) published from the 30 s tick on every exit
+  path — `ok` / `off` / `NaN` / `clock unsynced` /
+  `BLE stale N s` / `BLE out of range` / `row cache stale` /
+  `write refused` — a log line on every early return, and a
+  boot line `steering = ON/OFF (restore)` reading the actual
+  switch state (priority −100, runs last). Correction proven
+  from ESPHome 2026.10.0 source: `RESTORE_DEFAULT_OFF` restores
+  the last saved state from flash and defaults to OFF only when
+  nothing was ever saved — a switch left ON comes back ON.
+  The repo's old claim ("after any reboot every feature stays
+  off") is corrected in `firmware/thermostat.yaml` and
+  `docs/HOME-ASSISTANT.md`; the C1 "reboot turned steering off"
+  hypothesis is weaker than first assumed. Pinned by
+  `tests/test_steering2.cpp`.
+- **R2 readback repeats:** a 400A/4605 row write goes out
+  exactly once; it is repeated only when the next poll reply
+  does not contain the written bytes (VERIFY MISMATCH), at
+  most once per 45 s per row, and the verification compares
+  only the bytes the write changed. Fan-circulation ownership
+  and the dead-man "handled" flag settle only on a verified
+  read-back, never on a queued write. Pinned by
+  `tests/test_verify_repeat.cpp` and the host scenario.
+- **R3 dead-man vs steering:** while nursery steering is live
+  (switch on, sensor reading usable) the dead-man stands down
+  and does not write the baseline pair 68/78 — steering owns
+  the pair. Standing down does not spend the once-per-outage
+  shot, so a sensor that goes stale later still gets a rescue;
+  when steering is off or its sensor is unusable, the dead-man
+  writes as before. The rule is the pure-core decision
+  `infinitesp_core::deadman_may_write`, consulted by the 60 s
+  dead-man tick. Pinned by `tests/test_deadman_steering.cpp`
+  and the `regr_deadman_steering_*` model tests.
+- **R4 RMW validation:** see the validation addendum in §6
+  (D12). Pinned by `tests/test_rmw_validation.cpp`.
+- **R7 log ring buffer + "Dump log":** the last 200
+  `steering` / `InfinitESP` log lines sit in a fixed RAM ring
+  (200 × 120 bytes, worst case 24,008 bytes ≈ 23.4 KiB — RAM
+  86.0% at this release, up from 66.7%; the ring is the whole
+  delta). The diagnostic button "Dump Log"
+  (`button.diy_thermostat_dump_log`, live `korridor_…`)
+  replays the ring to the ESPHome log, oldest first. Lines
+  logged before `setup()` runs are not captured; the dump
+  never feeds itself. Pinned by `tests/test_log_ring.cpp`.
+  Live proof still owed: press the button on the flashed node
+  and read the dump in the console.
+- **R8 PTY/replay shell tests:** `tests/host/run_host_tests_r8.py`
+  + `tests/host/run_r8.sh` drive the unmodified component over
+  a PTY against the JSONL corpus: row writes go out exactly
+  once (no blind retransmit — phases A/B/C were rewritten at
+  assembly when R2 removed the 3× retransmit for row writes;
+  the repeat-on-mismatch half of R2 is pinned by the host
+  scenario, not here), ACK is a no-op for row writes, queue
+  order with no head-of-line block, 90 s cache gate, 645-frame
+  replay with no CRC failures. Not reachable on host: the 900 s
+  stale-BLE boundary and the unsynced-clock gate (both live in
+  YAML lambdas), millis wrap, and the deferred 10 s manual-row
+  write without a host trigger.
+- **Not in this release:** unified steering (proposal, awaiting
+  the owner's confirmation); security A1/R2 (owner-deferred);
+  the `sam_ascii` UART guard (same risk class as R6, not
+  guarded — a follow-up); the B7 panel fallback (on hold);
+  the HA package. C1 stays open until the owner flashes this
+  release and confirms a live heat call.
 
 ### Panel decisions (D13+, December 2026)
 
@@ -563,9 +692,37 @@ is handed (`steer_thresholds_sane` /
 `steer_sanitize_thresholds`, pinned by `tests/test_steering.cpp`),
 so the furnace can never chatter from a bad offset. The
 offsets ride into the 30 s tick through the hub wrappers; the
-switch-off reset is untouched. Node version (owner, 2026-12-12):
+switch-off reset is untouched. Plausibility addendum (owner,
+2026-12-15 — B7, CLOSED): a nursery sensor reading outside
+**−10…50 °C is discarded as invalid** (bounds inclusive:
+−10 and 50 accepted, −10.1 / 50.1 rejected). On discard the
+law stays silent exactly as if there were no temperature at
+all — no pair writes, same as a stale or NaN reading. The
+900 s staleness gate is unchanged. The gate is the pure-core
+validation `infinitesp_core::steer_sensor_reason` (reason
+enum: ok / off / NaN / clock unsynced / stale / out of range,
+precedence NaN > clock > stale > range), applied by the
+30 s tick before `steer_next_state` is ever called; the tick
+records the reason in the `steer_sensor_reason` global and
+logs `sensor invalid (… reason=BLE out of range) - no
+steering`, so the discard is visible to the R1
+steering-status text sensor instead of silence. Pinned by
+`tests/test_steering2.cpp` (`steer_b7_*`). RMW base-row
+validation addendum (2026-12-15 — R4, registry C19): before any
+full-row read-modify-write (400A comfort rows, 4605 SYSCTRL)
+the cached base row is validated, because the row IS the write
+— a corrupt base would go back to the wall whole. The row must
+be exactly 35 bytes, hold no embedded valid frame (a glued
+frame, upstream infinitesp #48), and keep every structured byte
+in range: comfort setpoints 40–99 °F (9–74 half-degrees °C on a
+Celsius bus), fan 0–3, SYSCTRL mode byte 0–4. A row that fails
+is refused with a log line, never repaired; the next poll
+refreshes the cache. The validator is the pure core
+(`infinitesp_core::comfort_row_valid_for_rmw` /
+`sysctrl_row_valid_for_rmw`), pinned by
+`tests/test_rmw_validation.cpp`. Node version (owner, 2026-12-12):
 the node firmware build is a single constant
-(`infinitesp_core::kNodeFwVersion`, bumped per node PR, now 31),
+(`infinitesp_core::kNodeFwVersion`, bumped per node PR, now 46),
 exposed in HA as a diagnostic text sensor "Node Firmware
 Version" and printed in the boot log (`firmware node-fw build
 31`), so the build the live node runs is visible in HA.

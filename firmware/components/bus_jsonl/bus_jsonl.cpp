@@ -4,6 +4,22 @@ namespace esphome {
 namespace bus_jsonl {
 
 void BusJsonlComponent::setup() {
+  // R6 second layer (upstream #60): refuse to run on the bus UART. The
+  // config-time FINAL_VALIDATE_SCHEMA normally rejects such a config
+  // before any flash; this catches a bypassed validation (hand-edited
+  // generated code). parent_ is this tap's own UART parent (UARTDevice);
+  // bus_uart_ is the hub's bus UART, handed over by codegen. When they
+  // are the same object, transmitting here would put JSON lines on the
+  // live RS-485 bus and reading here would eat bus RX bytes, so the tap
+  // stays inert instead: offer_frame() drops, loop() does nothing.
+  bus_uart_shared_ = (bus_uart_ != nullptr && bus_uart_ == parent_);
+  if (bus_uart_shared_) {
+    ESP_LOGE(TAG, "FATAL: bus_jsonl shares the RS-485 bus UART with the "
+                  "infinitesp hub; refusing to start the JSONL tap. Point "
+                  "bus_jsonl at a separate UART (e.g. a uart_tcp_server "
+                  "stream) instead.");
+    return;
+  }
   ESP_LOGI(TAG, "JSONL bus stream ready (queue %u lines / %u bytes, %s timestamps)",
            (unsigned) MAX_QUEUED_LINES, (unsigned) MAX_QUEUED_BYTES,
            epoch_provider_ ? "ISO8601" : "boot-ms");
@@ -26,6 +42,8 @@ void BusJsonlComponent::rebase_epoch_() {
 
 void BusJsonlComponent::offer_frame(uint32_t ms, uint8_t src, uint8_t dst, uint8_t func,
                                      uint16_t reg, const uint8_t *data, size_t len) {
+  if (bus_uart_shared_)
+    return;  // R6: tap shares the bus UART; stay inert, never enqueue.
   rebase_epoch_();
 
   char buf[LINE_BUF_MAX];
@@ -102,6 +120,8 @@ void BusJsonlComponent::offer_frame(uint32_t ms, uint8_t src, uint8_t dst, uint8
 }
 
 void BusJsonlComponent::loop() {
+  if (bus_uart_shared_)
+    return;  // R6: tap shares the bus UART; never transmit, never eat RX.
   // Output-only: consume and discard client input so the server's RX ring
   // drains instead of churning drop-oldest. One throttled log line per
   // minute explains the silence to anyone expecting a command prompt

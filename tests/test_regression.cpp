@@ -280,7 +280,13 @@ TEST(regr_writecore_write_through_does_not_extend_freshness) {
 // Baseline pair 68/78, safe band heat 60-72 / cool 74-85,
 // default limit 6 h (deadman_hours initial_value 6, range
 // 1-24 h), once per outage, re-arms when the heartbeat is
-// fresh again, never arms before the first heartbeat.
+// fresh again, never arms before the first heartbeat. R3 (owner,
+// 2026-12-15): while nursery steering is live (steering_on with
+// a usable sensor reading) the dead-man stands down WITHOUT
+// spending its once-per-outage shot; when the sensor is unusable
+// the law is silent and the dead-man may write. The fake calls
+// the real infinitesp_core::deadman_may_write, the same decision
+// the lambda consults — the model composes, it does not re-decide.
 // ------------------------------------------------------------
 struct FakeDeadman {
   bool automations{true};
@@ -291,6 +297,8 @@ struct FakeDeadman {
   int sh{68}, sc{78};  // manual pair; -1 = row not cached
   bool write_ok{true};
   int writes{0};
+  bool steering_on{false};
+  SteerSensorReason sensor{SteerSensorReason::kOk};
 
   // Returns true when the baseline pair was written this tick.
   bool tick(int now_ts) {
@@ -314,6 +322,10 @@ struct FakeDeadman {
       return false;  // row not cached yet
     if (sh >= 60 && sh <= 72 && sc >= 74 && sc <= 85)
       return false;  // inside the safe band: nothing stranded
+    // R3: steering owns the pair while it is live — standing
+    // down leaves fired clear, so the shot is not spent.
+    if (!deadman_may_write(steering_on, sensor))
+      return false;
     if (!write_ok)
       return false;  // refused by a hub guard: retry next tick
     sh = 68;
@@ -476,6 +488,69 @@ TEST(regr_deadman_row_not_cached_and_baseline_in_band) {
   // fired dead-man can never re-trigger on its own result.
   CHECK(68 >= 60 && 68 <= 72 && 78 >= 74 && 78 <= 85);
   CHECK(comfort_pair_ok(68, 78));
+}
+
+TEST(regr_deadman_steering_live_defers_without_spending_shot) {
+  // R3: steering on with a usable reading owns the pair — the
+  // dead-man stands down, and standing down must NOT spend the
+  // once-per-outage shot. The pair here (80/90) is outside the
+  // safe band, so without R3 this tick would fire.
+  const int now = 1800000000;
+  FakeDeadman d;
+  d.hb_epoch = now - 30000;
+  d.sh = 80;
+  d.sc = 90;
+  d.steering_on = true;
+  d.sensor = SteerSensorReason::kOk;
+  CHECK(!d.tick(now));
+  CHECK(!d.fired);  // NOT fired: the shot is still held
+  CHECK_EQ(d.writes, 0);
+  CHECK_EQ(d.sh, 80);  // pair untouched — steering still owns it
+  CHECK(!d.tick(now));  // still defers on the next tick too
+  CHECK(!d.fired);
+  // The sensor goes stale: the law falls silent, and the held
+  // shot fires on the very next tick — the rescue was deferred,
+  // not lost.
+  d.sensor = SteerSensorReason::kStale;
+  CHECK(d.tick(now));
+  CHECK(d.fired);
+  CHECK_EQ(d.writes, 1);
+  CHECK_EQ(d.sh, 68);
+  CHECK_EQ(d.sc, 78);
+}
+
+TEST(regr_deadman_steering_silent_sensor_still_rescues) {
+  // R3: steering on but the sensor unusable — the law is silent,
+  // so the dead-man must rescue a stranded pair immediately.
+  // Every non-ok reason: stale, NaN, out of range, unsynced clock.
+  const int now = 1800000000;
+  const SteerSensorReason silent[] = {SteerSensorReason::kStale, SteerSensorReason::kNan,
+                                      SteerSensorReason::kOutOfRange,
+                                      SteerSensorReason::kClockUnsynced};
+  for (auto reason : silent) {
+    FakeDeadman d;
+    d.hb_epoch = now - 30000;
+    d.sh = 80;
+    d.sc = 90;
+    d.steering_on = true;
+    d.sensor = reason;
+    CHECK(d.tick(now));
+    CHECK_EQ(d.writes, 1);
+  }
+}
+
+TEST(regr_deadman_steering_off_with_good_sensor_fires) {
+  // R3: steering off with a perfect reading still fires — it is
+  // the switch, not the reading, that hands the pair to the law.
+  const int now = 1800000000;
+  FakeDeadman d;
+  d.hb_epoch = now - 30000;
+  d.sh = 80;
+  d.sc = 90;
+  d.steering_on = false;
+  d.sensor = SteerSensorReason::kOk;
+  CHECK(d.tick(now));
+  CHECK_EQ(d.writes, 1);
 }
 
 // ------------------------------------------------------------

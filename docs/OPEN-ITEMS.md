@@ -25,11 +25,20 @@ what.
   resets them — protection against accidental presses, not against
   physical access). Whether boot should ask for the PIN is
   undecided. `../TODO-REVIEW-2026-12-07.md`.
-- **B7 — nursery sensor range check.** The steering law checks NaN
-  and staleness (900 s) but not plausibility; a sensor reporting
-  garbage in range would steer. Recommendation on file: accept
-  5–40 °C. Undecided. `../TODO-REVIEW-2026-12-07.md`,
-  `STATUS-AND-PLAN.md` D12.
+- **B7 — nursery sensor range check — CLOSED 2026-12-15
+  (owner's decision).** The steering law checked NaN and
+  staleness (900 s) but not plausibility; a sensor reporting
+  garbage in range would steer. Decision: accept −10…50 °C
+  (inclusive); a reading outside is discarded and the law
+  stays silent exactly as if there were no temperature at
+  all — no pair writes. Implemented in the pure core
+  (`infinitesp_core::steer_sensor_reason`, reason enum incl.
+  `kOutOfRange`, applied by the 30 s tick in
+  `firmware/thermostat.yaml`, reason recorded in the
+  `steer_sensor_reason` global for the R1 steering-status
+  text sensor), pinned by `tests/test_steering2.cpp`
+  (`steer_b7_*`); 900 s staleness gate unchanged.
+  `STATUS-AND-PLAN.md` D12 (plausibility addendum).
 - **F-10 — panel runtime statistics persistence.** Stats are
   runtime-only today; persisting them (NVS wear vs usefulness) is
   undecided. `../TODO-PANEL-2026-12-06.md`.
@@ -87,25 +96,51 @@ what.
   the 900 s staleness gate (law stays silent, HA still shows the
   last temperature); (2) steering write refused by a hub guard;
   (3) node on old firmware (owner confirmed: not flashed).
-  Deciding checks: Room 1 last-updated time in HA (older than
+  Correction (2026-12-15, R1 — proven from ESPHome 2026.10.0
+  source): the "reboot turned steering off" hypothesis is weaker
+  than first assumed — `RESTORE_DEFAULT_OFF` restores the last
+  saved state from flash and defaults to OFF only when nothing
+  was ever saved, so a switch left ON comes back ON. Deciding
+  checks: Room 1 last-updated time in HA (older than
   15 min confirms suspect 1); node log lines `nursery law: …`,
   `[W][steering]: sensor invalid … ble age …`, `nursery law
-  write refused by a hub guard`. Closes only when the owner
-  flashes (PR #29–#31) and confirms a heat call.
-  `STATUS-AND-PLAN.md` addendum 2026-12-10 → 2026-12-12.
+  write refused by a hub guard`. The combined node release
+  (2026-12-15) adds the deciding evidence: the "Steering Status"
+  text sensor (reason on the last tick), the boot line
+  `steering = ON/OFF (restore)`, and the "Dump Log" button for
+  the last ~200 `steering` / `InfinitESP` lines. Closes only
+  when the owner flashes the combined release and confirms a
+  heat call.
+  `STATUS-AND-PLAN.md` addendum 2026-12-10 → 2026-12-12, and
+  the 2026-12-15 combined-release addendum.
 
-## In progress (agents working, 2026-12-12)
+## Recently closed work (2026-12-12/13/15)
 
-Recorded so a cold reader knows what is being worked on and does
-not duplicate it. Outcomes are NOT recorded here until the work
+Recorded so a cold reader knows what landed and what is still
+owed on it. Outcomes are NOT recorded here until the work
 merges.
 
-- **Temperature-sensor picker in the panel firmware.** Owner's
-  decision 2026-12-12: new sensors attach with no new build, via
-  indirection — the panel scans BLE on screen, the owner taps to
-  select the nursery sensor, the choice persists in NVS. Panel
-  firmware only; the headless core node is not touched by this
-  change.
+- **Combined node release (2026-12-15) — PR #46, not yet
+  flashed.** F1–F5 core fixes, B7 nursery-sensor bounds
+  (−10…50 °C, node part only), R1 steering-status sensor +
+  per-exit logs + boot line, R2 readback-only repeats, R3
+  dead-man vs steering exclusion, R4 glued-frame RMW
+  validation, R6 `bus_jsonl.uart_id` config guard, R7 log ring
+  buffer + "Dump Log" button, R8 PTY/replay shell tests. Suite
+  327 tests / 35,374 checks / 0 failed; host scenario all
+  checks passed; R8 driver 29/29; ESPHome compile PASS. Panel
+  untouched. One OTA flash by the owner after the merge; C1
+  closes only when he confirms a live heat call after it.
+
+- **Temperature-sensor picker in the panel firmware — CLOSED
+  2026-12-13 (PR #34).** Owner's decision 2026-12-12: new sensors
+  attach with no new build, via indirection — the panel scans BLE
+  on screen, the owner taps to select the nursery sensor, the choice
+  persists in NVS. Panel firmware only; the headless core node is
+  not touched by this change. Bench verification owed: real scan
+  vs Room 1/2, pick persistence, Wi-Fi+BLE coexistence, `[hb]`
+  headroom; the HA API client for HA-only sensors does not exist
+  yet.
 - **Furnace stage / flame / blower telemetry in HA — CLOSED
   2026-12-13 (PR #35).** Proven: stage = furnace 0316 byte 0
   (0/1/2, "IDU Heat Stage"); burner = furnace 0306 [5..6]
@@ -114,12 +149,15 @@ merges.
   accepted stage, not flame proof; the 02 A8 word's internal
   meaning (valve vs flame sensor) is not proven — see
   `docs/HOW-IT-WORKS.md` §5/§12.
-- **Test-coverage campaign.** Owner's max-effort order
-  2026-12-12 ("covered 100%"): a coordinator fans workers out
-  over node core, emulated-bus end-to-end, panel logic and
-  boundaries. Baseline: 71 tests / 836 checks / 0 failed.
-  Rules: tests append-only; a failing new test is a proven bug
-  to report, never a test to weaken or a fix to make silently.
+- **Test-coverage campaign — CLOSED 2026-12-13 (PR #33).**
+  Owner's max-effort order 2026-12-12 ("covered 100%"): a
+  coordinator fanned workers out over node core, emulated-bus
+  end-to-end, panel logic and boundaries. Baseline: 71 tests /
+  836 checks / 0 failed. Merged at 218 tests / 18,437 checks /
+  0 failed. Rules: tests append-only; a failing new test is a
+  proven bug to report, never a test to weaken or a fix to make
+  silently. The combined node release (2026-12-15) grows the
+  suite to 327 tests / 35,374 checks / 0 failed.
 
 ## Next steps
 
@@ -254,10 +292,11 @@ merges.
   on the bench board: 31 scans, 0 panics, heap intact; connect,
   password save, weather and reboot auto-connect all clean.
   Remaining watch: `[hb]` heap over several 30-minute weather
-  cycles (leak check), and the review's open P0/P1 items
-  (bus-write contract N1/N2, panel W/D items) — see the review
-  doc; `tests/known_bugs/` holds XFAIL tests for the unfixed
-  findings.
+  cycles (leak check), and the review's open P0/P1 items —
+  the bus-write contract N1/N2 items are closed by the combined
+  node release (2026-12-15, F1–F5); the panel W/D items stay
+  open — see the review doc; `tests/known_bugs/` holds XFAIL
+  tests for the unfixed findings.
 - **Units °F/°C + Time toggles (build 28, 2026-12-11)** —
   Settings -> Units is a working °F/°C segmented choice (persisted,
   default °F). Storage stays °F-native; conversion is display-only
@@ -295,11 +334,13 @@ merges.
 
 - The node carries December fixes in the tree (crash `88c4068`,
   fan ownership `b0cedd2`, nursery switch-off reset PR #23,
-  nursery offsets PR #29, node version PR #31) that are **not
-  flashed** — the owner plans to flash by OTA (next day after
-  2026-12-12), as always on his word. Until then the live node
-  runs an older build; that is suspect 3 in the 2026-12-12
-  no-heat diagnostic above.
+  nursery offsets PR #29, node version PR #31, furnace
+  telemetry PR #35, and the combined node release of
+  2026-12-15: F1–F5, B7 node, R1–R4, R6–R8) that are **not
+  flashed** — the owner plans to flash by OTA (one flash for
+  the whole combined release), as always on his word. Until
+  then the live node runs an older build; that is suspect 3 in
+  the 2026-12-12 no-heat diagnostic above.
 - Failover (the node taking over if the Ion dies) is designed, not
   written: parameters in `STATUS-AND-PLAN.md` §7; the phase-7 shadow
   build does not exist yet.

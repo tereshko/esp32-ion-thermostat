@@ -94,3 +94,41 @@ bash tests/host/run.sh
 Needs the ESPHome venv used for the node builds
 (`~/workspace/.venv-esphome`) and a host C++ toolchain for the
 first build. Exit code 0 = PASS.
+
+## R8 scenarios (run_host_tests_r8.py, `bash tests/host/run_r8.sh`)
+
+Loop()/queue behaviour on the wire, same build, no YAML/shim
+change (reuses the select + pair trigger files):
+
+- **A — send once, no blind retransmit (R2):** a 4605 mode
+  write with the wall silent goes out exactly once,
+  byte-identical, and stays the only frame 12 s later.
+- **B — ACK is a no-op for row writes (R2):** a bare `[00]`
+  REPLY after the first send leaves exactly one frame; there
+  is no retransmit to cancel.
+- **C — queue ordering:** a 4605 write and a 400A pair write
+  queued back-to-back both go out promptly (first sends within
+  2 s) and stay at one send each.
+- **D — stale-cache boundary:** with 400A replies suppressed
+  the row cache ages past 90 s and a pair write is refused
+  with "comfort row cache older than 90 s" and no frame;
+  once replies resume the same pair goes out and verifies.
+  This is the host-testable equivalent of the steering law's
+  900 s BLE gate — not the gate itself (see below).
+- **E — long-run replay:** a 60 s slice of the real
+  2026-10-30 capture (`r8_replay_slice.jsonl`, 645
+  thermostat↔furnace/ODU frames at original timing) is
+  injected while a pair write is issued; the write verifies,
+  no write targets any register but 4605/400A, and the queue
+  drains to silence afterwards.
+
+Explicitly NOT covered on host: the steering law's 900 s
+stale-BLE boundary and the unsynced-clock gate live in
+`firmware/thermostat.yaml` lambdas, not in the component and
+not in the host YAML (no steering tick, no BLE sensor, no
+SNTP — only the always-synced host clock); re-implementing
+the law in the harness would test the copy, not production.
+millis() wrap (49.7 days) is unreachable on host — host
+millis() is wall-clock and the corpus spans ~30 min at most.
+The deferred 10 s manual-row write has no host-YAML trigger.
+Runtime ~6 minutes.

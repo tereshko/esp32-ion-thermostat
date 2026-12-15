@@ -18,7 +18,11 @@ mkdir -p build
   test_sysctrl.cpp \
   test_steering.cpp \
   test_steering2.cpp \
+  test_deadman_steering.cpp \
   test_write_guards.cpp \
+  test_core_fixes.cpp \
+  test_rmw_validation.cpp \
+  test_log_ring.cpp \
   test_emulated_bus.cpp \
   test_modes2.cpp \
   test_regression.cpp \
@@ -26,6 +30,7 @@ mkdir -p build
   test_furnace_state.cpp \
   test_cache.cpp \
   test_circulation.cpp \
+  test_verify_repeat.cpp \
   test_panel_wifi.cpp \
   test_panel_clock.cpp \
   test_panel_units.cpp \
@@ -55,6 +60,10 @@ mkdir -p build
   test_main.cpp test_panel_reset.cpp ../panel-fw/src/panel_reset.cpp \
   -o build/run_panel_reset
 ./build/run_panel_reset
+
+# R6 (upstream #60) config guard: stdlib-only (falls back to stubs when
+# the ESPHome package is absent), so it runs here with plain python3.
+python3 -m unittest -v test_bus_jsonl_guard
 
 # Optional: use the same cJSON release as the ESP32 SDK.
 if [ -n "${CJSON_SOURCE_DIR:-}" ]; then

@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -504,4 +505,139 @@ TEST(steer2_off_reset_single_side_needs_deadband_exemption) {
   CHECK(applied.changed);
   CHECK(comfort_pair_ok(comfort_heat_f(row, kActivityManual),
                         comfort_cool_f(row, kActivityManual)));
+}
+
+// B7 (owner, 2026-12-15): BLE plausibility bounds -10..50 C.
+// A reading outside the range is DISCARDED — the steering law
+// stays silent exactly as if there were no temperature at all
+// (same as stale/NaN input). The gate lives in the pure core
+// (steer_sensor_reason), applied by the thermostat.yaml steering
+// lambda before steer_next_state is ever called; the lambda
+// records the reason in the steer_sensor_reason global for the
+// R1 steering-status text sensor. The 900 s staleness gate and
+// the unsynced-clock guard are unchanged (pinned below).
+
+// Fresh reading, synced clock: only plausibility can fail.
+static SteerSensorReason reason_b7(float t_c) {
+  return steer_sensor_reason(t_c, 0, 1750000000);
+}
+
+TEST(steer_b7_bounds_accepted) {
+  // Inclusive bounds: -10 and 50 are accepted.
+  CHECK(steer_sensor_plausible_c(-10.0f));
+  CHECK(steer_sensor_plausible_c(50.0f));
+  CHECK(steer_sensor_plausible_c(22.5f));
+  CHECK(steer_sensor_plausible_c(0.0f));
+  CHECK_EQ(reason_b7(-10.0f), SteerSensorReason::kOk);
+  CHECK_EQ(reason_b7(50.0f), SteerSensorReason::kOk);
+  CHECK_EQ(reason_b7(22.5f), SteerSensorReason::kOk);
+}
+
+TEST(steer_b7_bounds_rejected) {
+  // Just outside the bounds, and the B7 report's examples.
+  CHECK(!steer_sensor_plausible_c(-10.1f));
+  CHECK(!steer_sensor_plausible_c(50.1f));
+  CHECK(!steer_sensor_plausible_c(-15.0f));
+  CHECK(!steer_sensor_plausible_c(-40.0f));
+  CHECK(!steer_sensor_plausible_c(55.0f));
+  CHECK_EQ(reason_b7(-10.1f), SteerSensorReason::kOutOfRange);
+  CHECK_EQ(reason_b7(50.1f), SteerSensorReason::kOutOfRange);
+  CHECK_EQ(reason_b7(-15.0f), SteerSensorReason::kOutOfRange);
+  CHECK_EQ(reason_b7(-40.0f), SteerSensorReason::kOutOfRange);
+  CHECK_EQ(reason_b7(55.0f), SteerSensorReason::kOutOfRange);
+  // Why the gate exists: without it the law would act on the
+  // garbage — a -40 C reading is -40 F, far below any target,
+  // so the ungated law calls heat. The gate keeps the lambda
+  // from ever handing it to the law.
+  CHECK_EQ(next2(kSteerIdle, -40.0f, 72.0f), kSteerHeat);
+}
+
+TEST(steer_b7_nonfinite_inputs) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  CHECK(!steer_sensor_plausible_c(nan));
+  CHECK(!steer_sensor_plausible_c(inf));
+  CHECK(!steer_sensor_plausible_c(-inf));
+  // NaN is its own reason, not out-of-range: the log line and
+  // the status sensor tell the two faults apart.
+  CHECK_EQ(reason_b7(nan), SteerSensorReason::kNan);
+  CHECK_EQ(reason_b7(inf), SteerSensorReason::kOutOfRange);
+  CHECK_EQ(reason_b7(-inf), SteerSensorReason::kOutOfRange);
+}
+
+TEST(steer_b7_stale_and_clock_gates_unchanged) {
+  // The 900 s gate is untouched: 900 s old is fresh, 901 s is stale.
+  CHECK_EQ(steer_sensor_reason(22.5f, 900, 1750000000), SteerSensorReason::kOk);
+  CHECK_EQ(steer_sensor_reason(22.5f, 901, 1750000000), SteerSensorReason::kStale);
+  // The unsynced-clock guard is untouched: the epoch boundary
+  // itself is already synced.
+  CHECK_EQ(steer_sensor_reason(22.5f, 0, 1699999999), SteerSensorReason::kClockUnsynced);
+  CHECK_EQ(steer_sensor_reason(22.5f, 0, 1700000000), SteerSensorReason::kOk);
+  // Precedence when several faults apply: NaN > clock > stale >
+  // out of range. A stale garbage reading reports stale, not
+  // out of range; a NaN stale reading reports NaN.
+  CHECK_EQ(steer_sensor_reason(-40.0f, 901, 1750000000), SteerSensorReason::kStale);
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  CHECK_EQ(steer_sensor_reason(nan, 901, 1750000000), SteerSensorReason::kNan);
+  CHECK_EQ(steer_sensor_reason(-40.0f, 0, 1699999999), SteerSensorReason::kClockUnsynced);
+}
+
+TEST(steer_b7_reason_names) {
+  // Names for the log line and the R1 steering-status text
+  // sensor; every reason has a distinct name, and the B7
+  // discard reads "BLE out of range".
+  CHECK(std::string(steer_sensor_reason_name(SteerSensorReason::kOk)) == "ok");
+  CHECK(std::string(steer_sensor_reason_name(SteerSensorReason::kOff)) == "off");
+  CHECK(std::string(steer_sensor_reason_name(SteerSensorReason::kNan)) == "BLE NaN");
+  CHECK(std::string(steer_sensor_reason_name(SteerSensorReason::kClockUnsynced)) ==
+        "clock unsynced");
+  CHECK(std::string(steer_sensor_reason_name(SteerSensorReason::kStale)) == "BLE stale");
+  CHECK(std::string(steer_sensor_reason_name(SteerSensorReason::kOutOfRange)) ==
+        "BLE out of range");
+}
+
+TEST(steer_r1_reason_values_stable) {
+  // R1 extends the enum (B7's 0-5) with the two silences B7 does
+  // not cover. The YAML global steer_sensor_reason stores the raw
+  // int, so the old values must never move: a renumber would
+  // silently reinterpret a stale reason. Pin all eight.
+  CHECK_EQ((int) SteerSensorReason::kOk, 0);
+  CHECK_EQ((int) SteerSensorReason::kOff, 1);
+  CHECK_EQ((int) SteerSensorReason::kNan, 2);
+  CHECK_EQ((int) SteerSensorReason::kClockUnsynced, 3);
+  CHECK_EQ((int) SteerSensorReason::kStale, 4);
+  CHECK_EQ((int) SteerSensorReason::kOutOfRange, 5);
+  CHECK_EQ((int) SteerSensorReason::kRowCacheStale, 6);
+  CHECK_EQ((int) SteerSensorReason::kWriteRefused, 7);
+}
+
+TEST(steer_r1_reason_names_new) {
+  // The two new reasons have distinct log names; the B7 names
+  // are pinned by steer_b7_reason_names above and unchanged.
+  CHECK(std::string(steer_sensor_reason_name(SteerSensorReason::kRowCacheStale)) ==
+        "row cache stale");
+  CHECK(std::string(steer_sensor_reason_name(SteerSensorReason::kWriteRefused)) ==
+        "write refused");
+}
+
+TEST(steer_r1_status_text) {
+  // The steering-status text sensor shows the reason as text
+  // (R1): the same names as steer_sensor_reason_name(), except
+  // a stale BLE reading carries its age — the C1 diagnosis
+  // ("silent for minutes or for hours?") is answered by the
+  // entity itself — and NaN shows as plain "NaN".
+  CHECK(steer_status_text(SteerSensorReason::kOk, 0) == "ok");
+  CHECK(steer_status_text(SteerSensorReason::kOff, 0) == "off");
+  CHECK(steer_status_text(SteerSensorReason::kNan, 0) == "NaN");
+  CHECK(steer_status_text(SteerSensorReason::kClockUnsynced, 0) == "clock unsynced");
+  CHECK(steer_status_text(SteerSensorReason::kStale, 912) == "BLE stale 912 s");
+  CHECK(steer_status_text(SteerSensorReason::kStale, 0) == "BLE stale 0 s");
+  CHECK(steer_status_text(SteerSensorReason::kOutOfRange, 0) == "BLE out of range");
+  CHECK(steer_status_text(SteerSensorReason::kRowCacheStale, 0) == "row cache stale");
+  CHECK(steer_status_text(SteerSensorReason::kWriteRefused, 0) == "write refused");
+  // The age is only ever shown for a stale reading: a refused
+  // write on a 500 s-old sensor reading still says exactly
+  // "write refused", never "write refused 500 s".
+  CHECK(steer_status_text(SteerSensorReason::kWriteRefused, 500) == "write refused");
+  CHECK(steer_status_text(SteerSensorReason::kOk, 500) == "ok");
 }

@@ -65,8 +65,28 @@ Scenario (furnace operating state, end to end):
      are pinned by tests/test_furnace_state.cpp; this stage
      covers snooping -> store -> getter -> log.
 
+Scenario (read-back repeat, end to end — R2):
+  10. The driver switches the wall to REFUSE 400A writes: it
+      records them but keeps serving the old row (74/77). A
+      fresh pair write (75/78) must go out EXACTLY once — no
+      frame may appear after the first until the next 400A
+      reply proves the write did not land (the old code sent
+      two blind retransmits at +4 s / +8 s). That reply must
+      log "400A write VERIFY MISMATCH", and only then may a
+      repeat frame appear — the same golden frame, at most one
+      per 45 s. The driver flips the wall back to adopting the
+      moment it sees a repeat; once a repeat lands, the next
+      reply must log "400A write verified" and no further 400A
+      frame may appear for 15 s: a verified write is never
+      repeated. The 4605 mode write from scenario 1 must also
+      still be exactly one frame. The pure repeat decision
+      (masked comparison, 45 s throttle, stale-OK rule) is
+      pinned by tests/test_verify_repeat.cpp; this stage covers
+      the component wiring — single send, mismatch-triggered
+      repeat, no repeat after verification.
+
 Exit code 0 = PASS. Real-time by design (the component's poll
-cadences are wall-clock): expect ~1-2 minutes.
+cadences are wall-clock): expect ~3-5 minutes.
 """
 
 import os
@@ -92,6 +112,7 @@ PTY_LINK = "/tmp/infinitesp-uart-pty"
 TRIGGER = os.path.join(WORKDIR, "select_trigger")
 PAIR_TRIGGER = os.path.join(WORKDIR, "pair_trigger")
 FURNACE_TRIGGER = os.path.join(WORKDIR, "furnace_trigger")
+ADOPT_TRIGGER = os.path.join(WORKDIR, "adopt_trigger")
 
 ADDR_TSTAT = 0x20
 ADDR_IDU = 0x44
@@ -204,6 +225,10 @@ class FakeWall(threading.Thread):
         self.sysctrl_reads = 0      # 4605 reads seen from the SAM seat
         self.comfort_reads = 0      # 400A reads seen from the SAM seat
         self.stop_flag = False
+        # R2 scenario: whether the wall adopts 400A writes. The
+        # driver switches this off with the adopt trigger file to
+        # prove the component repeats only on a VERIFY MISMATCH.
+        self.adopt_comfort = True
         # Furnace script (scenario 3): the wall plays the furnace
         # too, emitting the thermostat<->furnace traffic the hub
         # passively snoops. Starts idle; the driver switches the
@@ -239,8 +264,24 @@ class FakeWall(threading.Thread):
         self.send(build_frame(ADDR_TSTAT, 0x01, ADDR_IDU, 0x01, FUNC_REPLY,
                               bytes([0x00, 0x03, 0x16]) + config))
 
+    def _poll_adopt_trigger(self):
+        # R2 scenario: "off" stops the wall adopting 400A writes
+        # (it still records them); "on" resumes adoption.
+        if not os.path.exists(ADOPT_TRIGGER):
+            return
+        try:
+            with open(ADOPT_TRIGGER) as f:
+                mode = f.read().strip()
+            os.unlink(ADOPT_TRIGGER)
+        except OSError:
+            return
+        if mode in ("off", "on"):
+            with self.lock:
+                self.adopt_comfort = (mode == "on")
+
     def _maybe_emit_furnace(self):
         self._poll_furnace_trigger()
+        self._poll_adopt_trigger()
         now = time.time()
         if now >= self.next_furnace_emit:
             self._emit_furnace()
@@ -286,8 +327,12 @@ class FakeWall(threading.Thread):
                 elif fr.reg == 0x400A and len(fr.payload) >= 3 + 35:
                     # Same for the comfort row: the emulated furnace
                     # adopts the written pair and serves it back on
-                    # the next 400A poll (scenario 2 read-back).
-                    self.comfort_row = bytearray(fr.payload[3:3 + 35])
+                    # the next 400A poll (scenario 2 read-back) —
+                    # unless the R2 scenario switched adoption off,
+                    # in which case the write is recorded but the
+                    # old row keeps being served (VERIFY MISMATCH).
+                    if self.adopt_comfort:
+                        self.comfort_row = bytearray(fr.payload[3:3 + 35])
         # Reads from the 0x93 discovery seat and everything else:
         # the wall stays silent, as it does for a foreign poller.
 
@@ -362,6 +407,10 @@ class LogCollector(threading.Thread):
         with self.lock:
             return "\n".join(self.lines[-n:])
 
+    def snapshot(self):
+        with self.lock:
+            return list(self.lines)
+
 
 def wait_for(cond, timeout, what):
     deadline = time.time() + timeout
@@ -410,6 +459,8 @@ def main():
         os.unlink(PAIR_TRIGGER)
     if os.path.exists(FURNACE_TRIGGER):
         os.unlink(FURNACE_TRIGGER)
+    if os.path.exists(ADOPT_TRIGGER):
+        os.unlink(ADOPT_TRIGGER)
 
     master, slave = pty.openpty()
     slave_name = os.ttyname(slave)
@@ -558,6 +609,101 @@ def main():
             served = FURNACE_PHASES[wall.furnace_phase]
         check(served[1][5] == 0x02 and served[1][6] == 0xA8,
               "wall was serving the 02 A8 word during commissioning")
+
+        # 10. R2 read-back repeat: refuse 400A writes, then issue
+        # a fresh pair write (75/78 — the wall still serves the
+        # scenario-2 pair 74/77, so the write must go out).
+        with open(ADOPT_TRIGGER, "w") as f:
+            f.write("off\n")
+        time.sleep(1.0)  # let the wall pick the trigger up
+        expected_r2 = bytearray(COMFORT_ROW)
+        expected_r2[28] = 75
+        expected_r2[29] = 78
+        golden_r2 = build_frame(ADDR_TSTAT, 0x01, ADDR_SAM, 0x01, FUNC_WRITE,
+                                bytes([0x00, 0x40, 0x0A]) + bytes(expected_r2))
+        with wall.lock:
+            r2_base = len([w for w in wall.writes if w.reg == 0x400A])
+        log_mark = len(log.snapshot())  # R2 log slice starts here
+        with open(PAIR_TRIGGER, "w") as f:
+            f.write("75 78\n")
+
+        ok = wait_for(lambda: len([w for w in wall.writes if w.reg == 0x400A]) > r2_base,
+                      30, "R2 pair write frame on the bus")
+        check(ok, "R2 pair write emits a 400A write frame")
+        if not ok:
+            print(log.dump_tail())
+            return 1
+
+        # Sent once: no second 400A frame may appear before the
+        # first 400A reply proves the write did not land. The old
+        # code sent two blind retransmits at +4 s / +8 s. The
+        # proof is read off the component's own ordered log: the
+        # repeat is queued only after the mismatch line is
+        # emitted, so every "TX WRITE 400A" before that line is
+        # a send the read-back did not trigger. The waits below
+        # are scoped to the R2 log slice (log_mark): scenario 2
+        # already logged a "400A write verified" line, and an
+        # unscoped wait would match that stale line and check
+        # the wall before the repeat has even landed.
+        def r2_log_has(needle):
+            return any(needle in ln for ln in log.snapshot()[log_mark:])
+        ok = wait_for(lambda: r2_log_has("400A write VERIFY MISMATCH"), 120,
+                      "'400A write VERIFY MISMATCH' log line")
+        check(ok, "refused write logs VERIFY MISMATCH on the next 400A reply")
+        r2_lines = log.snapshot()[log_mark:]
+        mismatch_at = next((i for i, ln in enumerate(r2_lines)
+                            if "400A write VERIFY MISMATCH" in ln), None)
+        if mismatch_at is None:
+            check(False, "mismatch log line present in the R2 log slice")
+        else:
+            tx_before = sum(1 for ln in r2_lines[:mismatch_at] if "TX WRITE 400A" in ln)
+            check(tx_before == 1,
+                  "write was sent exactly once before the mismatch "
+                  f"(saw {tx_before} TX WRITE 400A lines, no blind retransmit)")
+        def r2_frames():
+            with wall.lock:
+                return [w for w in wall.writes if w.reg == 0x400A][r2_base:]
+        if r2_frames():
+            check(all(w.raw == golden_r2 for w in r2_frames()),
+                  "R2 write frame is byte-identical to golden "
+                  "(full-row RMW, only bytes 28/29 changed)")
+
+        # Repeated only on mismatch: a repeat frame must appear
+        # after the mismatch log.
+        ok = wait_for(lambda: len(r2_frames()) >= 2, 60,
+                      "400A repeat frame after VERIFY MISMATCH")
+        check(ok, "component repeats the write after VERIFY MISMATCH")
+        if len(r2_frames()) >= 2:
+            check(all(w.raw == golden_r2 for w in r2_frames()),
+                  "repeat frame is byte-identical to golden")
+        # Flip the wall back to adopting the moment a repeat is
+        # seen: the repeat already on the wire was sent while the
+        # wall refused, so it does not land — a later repeat (or
+        # the throttled retry) is the one that must stick.
+        with open(ADOPT_TRIGGER, "w") as f:
+            f.write("on\n")
+
+        # Never on verified read-back: once the wall serves the
+        # pair, the component must verify and then stay silent.
+        ok = wait_for(lambda: r2_log_has("400A write verified: thermostat "
+                                         "serves the queued row"), 180,
+                      "'400A write verified' log line after the repeat lands")
+        check(ok, "component verifies the repeat against the next 400A reply")
+        with wall.lock:
+            adopted_r2 = bytes(wall.comfort_row)
+        check(adopted_r2[28] == 75 and adopted_r2[29] == 78,
+              "emulated wall serves back heat 75 / cool 78")
+        n_after_verified = len(r2_frames())
+        time.sleep(15)  # quiet window: a verified write is never repeated
+        check(len(r2_frames()) == n_after_verified,
+              "no further 400A write after verification "
+              f"(saw {len(r2_frames()) - n_after_verified} more)")
+
+        # The 4605 mode write from scenario 1 was also sent once.
+        with wall.lock:
+            mode_frames = [w for w in wall.writes if w.reg == 0x4605]
+        check(len(mode_frames) == 1,
+              "4605 mode write was sent exactly once (no blind repeats)")
 
         # Final wall contract over the whole run, both scenarios.
         other = [w for w in wall.writes if w.reg not in (0x4605, 0x400A)]

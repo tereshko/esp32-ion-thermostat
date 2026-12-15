@@ -4,7 +4,10 @@
 // the wall the restore to AUTO; ownership is the only record
 // of whose LOW is on the byte. These tests pin the rule the
 // 2026-12-07 review bug violated: ownership is dropped ONLY
-// when the restore write was accepted or the byte no longer
+// when the restore write was verified on the poll read-back
+// (R2 — the thermostat.yaml adapter passes write_result=1 to
+// the machine only once the wall serves the byte; a merely
+// queued write never settles ownership) or the byte no longer
 // holds our Low — a refused restore keeps ownership and the
 // next tick retries, instead of stranding the wall on Low
 // forever.

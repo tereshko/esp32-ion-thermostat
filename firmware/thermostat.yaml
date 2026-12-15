@@ -73,10 +73,24 @@ esphome:
   name: ${name}
   friendly_name: ${friendly_name}
   on_boot:
-    priority: 600
-    then:
-      - lambda: |-
-          ESP_LOGI("node", "firmware node-fw build %d", infinitesp_core::kNodeFwVersion);
+    - priority: 600
+      then:
+        - lambda: |-
+            ESP_LOGI("node", "firmware node-fw build %d", infinitesp_core::kNodeFwVersion);
+    # R1 (2026-12-15): state the steering restore state on every
+    # boot, so the C1 question ("was steering on or off after the
+    # reboot?") is answered by one log line instead of by guessing
+    # from a stale HA state. Priority -100 runs last, after the
+    # switches have restored: RESTORE_DEFAULT_OFF restores the
+    # last saved state from flash and defaults to OFF only when
+    # nothing was ever saved (ESPHome 2026.10.0 switch.cpp), so
+    # a switch left ON comes back ON — the line reads the actual
+    # state rather than assuming OFF.
+    - priority: -100
+      then:
+        - lambda: |-
+            ESP_LOGI("steering", "steering = %s (restore)",
+                     id(steering_switch).state ? "ON" : "OFF");
 
 esp32:
   board: esp32dev
@@ -131,6 +145,21 @@ globals:
     type: int
     restore_value: false
     initial_value: '0'
+  # Steering sensor-input reason (D12 + B7 + R1): why the law
+  # stayed silent on the last tick — 0 ok, 1 off, 2 NaN, 3 clock
+  # unsynced, 4 stale, 5 out of range (see
+  # infinitesp_core::SteerSensorReason), 6 row cache stale (the
+  # 400A manual row is not cached yet, or its cache is older
+  # than the 90 s write ceiling, so the law has no write base),
+  # 7 write refused (the row cache was fresh but the hub
+  # write-core refused the law's write). RAM only; updated every
+  # tick by the steering lambda so it never shows a stale
+  # reason. Read by the steering-status text sensor below, which
+  # publishes the same reason as text for Home Assistant.
+  - id: steer_sensor_reason
+    type: int
+    restore_value: false
+    initial_value: '0'
   # Fan-circulation ownership: WE put the manual fan byte to
   # LOW and owe the wall the restore to AUTO. Persisted —
   # deliberately unlike the RAM-only state around it — so a
@@ -141,6 +170,23 @@ globals:
     type: bool
     restore_value: true
     initial_value: 'false'
+  # Fan-circulation write awaiting its read-back (R2, RAM only):
+  # a queued fan write settles ownership ONLY once the wall
+  # serves the written byte — a queued write is not proof. While
+  # this is non-zero the tick does nothing else: 0 none, 1 start
+  # (LOW) awaiting read-back, 2 stop (AUTO) awaiting read-back.
+  # The written byte rides in circ_pending_fan (1 LOW, 0 AUTO).
+  # RAM only on purpose: after a reboot the persisted
+  # fan_we_set_it flag (above) already decides what the byte is
+  # owed, and a stale pending action must not survive the boot.
+  - id: circ_pending_action
+    type: int
+    restore_value: false
+    initial_value: '0'
+  - id: circ_pending_fan
+    type: int
+    restore_value: false
+    initial_value: '-1'
   - id: steer_episode_active
     type: bool
     restore_value: false
@@ -380,6 +426,28 @@ text_sensor:
     entity_category: diagnostic
     lambda: |-
       return std::string("node-fw build ") + std::to_string(infinitesp_core::kNodeFwVersion);
+
+  # Steering status (R1, 2026-12-15): why the nursery law did /
+  # did not move the manual pair on the last 30 s tick. Before
+  # R1 the law was silent on every early return, so the 2026-12-12
+  # 03:47 no-heat (C1) could not be diagnosed from HA at all —
+  # the pair just sat there with no record of why. The 30 s
+  # steering tick publishes this entity from the reason it
+  # recorded (see the steer_sensor_reason global): ok, off,
+  # BLE stale N s, BLE out of range, clock unsynced, NaN, row
+  # cache stale, write refused. The lambda below derives the
+  # same string from the same globals, so the entity also has a
+  # value before the first tick and on the template's own update.
+  # Entity: text_sensor.diy_thermostat_steering_status
+  # (live HA: text_sensor.korridor_diy_thermostat_steering_status).
+  - platform: template
+    name: "Steering Status"
+    id: steering_status
+    entity_category: diagnostic
+    lambda: |-
+      return infinitesp_core::steer_status_text(
+          (infinitesp_core::SteerSensorReason) id(steer_sensor_reason),
+          (int) id(sntp_time).now().timestamp - id(ble_last_seen_epoch));
 
 # ============================================================
 # CONTROL SURFACE — profile setpoint numbers.
@@ -754,8 +822,10 @@ select:
 # one exception the switches themselves never touch the bus:
 # turning Nursery Temperature Control OFF writes the switch-off
 # reset pair (see its turn_off_action). All are
-# RESTORE_DEFAULT_OFF: after any reboot every feature stays off
-# until the author turns it on.
+# RESTORE_DEFAULT_OFF: that restores the last saved state from
+# flash — a switch left ON comes back ON — and defaults to OFF
+# only when nothing was ever saved (ESPHome 2026.10.0
+# switch.cpp). It does NOT mean "stays off after every reboot".
 # "Fan Control Enable" is the first-test gate for the
 # 400A fan byte (byte 30 has never been write-tested live):
 # fan circulation can write ONLY while this switch AND the
@@ -852,6 +922,26 @@ switch:
       - lambda: id(deadman_switch).publish_state(false);
 
 # ============================================================
+# LOG RING — "Dump Log" button (R7, 2026-12-15). The node keeps
+# the last 200 `steering` / `InfinitESP` log lines in a RAM ring
+# (firmware/components/infinitesp/log_ring.h, ~23.4 KiB worst
+# case, no SD/Flash); pressing this button replays them to the
+# ESPHome log, oldest first, so a silent steering exit — like the
+# 2026-12-12 03:47 no-heat — can be read after the fact instead
+# of being gone by morning. The ring taps the same log path the
+# steering lambda already writes through, so the R1 early-return
+# reasons land in it with no second logging implementation.
+# Diagnostic: it writes nothing to the bus and changes no state.
+# ============================================================
+button:
+  - platform: template
+    name: "Dump Log"
+    id: dump_log_button
+    entity_category: diagnostic
+    on_press:
+      - lambda: id(infinitesp_hub).dump_log_ring();
+
+# ============================================================
 # READ-BACK SYNC — publishes the STORED 400A bytes (from the
 # node's poll cache) into the ten number states. This is the
 # only autonomous publisher of these entities and it CANNOT
@@ -933,7 +1023,24 @@ interval:
 # inert data in the row, and vice versa.
 # Stale or missing sensor (> 900 s) = no writes; the pair
 # then stays wherever it was and the wall runs on its own
-# sensor — bounded by the parked/call values above.
+# sensor — bounded by the parked/call values above. A reading
+# outside -10..50 C is discarded the same way (B7, owner
+# 2026-12-15): the law stays silent exactly as if there were
+# no temperature at all. The reason the law stayed silent is
+# recorded in the steer_sensor_reason global and published as
+# the steering-status text sensor (R1): 0 ok, 1 off, 2 NaN,
+# 3 clock unsynced, 4 stale, 5 out of range, 6 row cache stale
+# (the 400A manual row is not cached, or its cache is older
+# than the 90 s write ceiling, so the law has no write base),
+# 7 write refused (the hub write-core refused the law's write
+# after all the checks passed). Every early return in the tick
+# below logs its own distinct line with the reason — a silent
+# tick is what made the 2026-12-12 03:47 no-heat (C1)
+# undiagnosable, and it must not happen again. The two steady
+# states (switch OFF, pair already where the law wants it)
+# log at DEBUG, not INFO, so a healthy node does not flood
+# the log with one line every 30 s; the fault returns log at
+# WARNING.
 # Switch OFF = state forgotten here; the switch's own
 # turn_off_action writes the mode-aware reset once (Heat:
 # heat = target; Cool: cool = target; otherwise the pair
@@ -948,24 +1055,74 @@ interval:
       - lambda: |-
           const char *TAG = "steering";
           int now_ts = (int) id(sntp_time).now().timestamp;
+          // Publish the steering-status text sensor from the
+          // reason this tick records (R1). The sensor's own
+          // lambda derives the same string from the same
+          // globals; this publish is what keeps the entity on
+          // the 30 s tick instead of the template's 60 s
+          // update interval. Called on EVERY exit path below,
+          // so the entity never shows a reason from a previous
+          // tick while the law is doing something else.
+          auto publish_status = [&]() {
+            int age = (int) id(sntp_time).now().timestamp - id(ble_last_seen_epoch);
+            id(steering_status).publish_state(infinitesp_core::steer_status_text(
+                (infinitesp_core::SteerSensorReason) id(steer_sensor_reason), age));
+          };
           // (1) Switch OFF - forget the call state, stay silent.
           if (!id(steering_switch).state) {
             id(steer_state) = 0;
+            id(steer_sensor_reason) = (int) infinitesp_core::SteerSensorReason::kOff;
+            ESP_LOGD(TAG, "steering off (switch OFF) - no steering");
+            publish_status();
             return;
           }
-          // (2) Sensor validity: NaN, unsynced clock, or a reading older
-          // than 900 s (the BLE freshness stamp is kept by on_value).
+          // (2) Sensor validity: NaN, unsynced clock, a reading older
+          // than 900 s (the BLE freshness stamp is kept by on_value),
+          // or a reading outside -10..50 C (B7, owner 2026-12-15).
+          // Any failure = the law stays silent, exactly as if there
+          // were no temperature at all — no pair writes. The reason
+          // is recorded for the R1 steering-status text sensor.
           float t_s = id(room1_temp).state;
-          float t_s_f = t_s * 9.0f / 5.0f + 32.0f;  // sensor state is C; everything else here is F
           int ble_age = now_ts - id(ble_last_seen_epoch);
-          if (isnan(t_s) || now_ts < 1700000000 || ble_age > 900) {
-            ESP_LOGW(TAG, "sensor invalid (state=%.2f C, ble age %d s, now %d) - no steering", t_s, ble_age, now_ts);
+          auto sensor_reason = id(infinitesp_hub).steer_sensor_reason(t_s, ble_age, now_ts);
+          id(steer_sensor_reason) = (int) sensor_reason;
+          if (sensor_reason != infinitesp_core::SteerSensorReason::kOk) {
+            ESP_LOGW(TAG, "sensor invalid (state=%.2f C, ble age %d s, now %d, reason=%s) - no steering",
+                     t_s, ble_age, now_ts,
+                     infinitesp_core::steer_sensor_reason_name(sensor_reason));
+            publish_status();
             return;
           }
+          float t_s_f = t_s * 9.0f / 5.0f + 32.0f;  // sensor state is C; everything else here is F
           float target = id(room_target).state;
           int stored_heat = id(infinitesp_hub).get_activity_heat_f(4);
           int stored_cool = id(infinitesp_hub).get_activity_cool_f(4);
-          if (stored_heat < 0 || stored_cool < 0) return;  // row not cached yet
+          // The law writes the 400A manual pair as a full-row
+          // read-modify-write from the poll cache, so without a
+          // cached row there is no write base at all — the law
+          // stays silent, and the reason is "row cache stale"
+          // (R1), not silence. Same reason when the row is
+          // cached but older than the 90 s write ceiling below:
+          // the write-core would refuse it anyway, and the
+          // status must say which side refused — the stale base
+          // here, a guard refusal at the write itself.
+          // (Only the 400A row gates the law: it never writes
+          // the 4605 mode row. The 4605 staleness check lives
+          // in the switch-off reset, not here.)
+          if (stored_heat < 0 || stored_cool < 0) {
+            id(steer_sensor_reason) = (int) infinitesp_core::SteerSensorReason::kRowCacheStale;
+            ESP_LOGW(TAG, "400A manual row not cached yet - no steering");
+            publish_status();
+            return;
+          }
+          uint32_t row_age_ms = id(infinitesp_hub).get_comfort_cache_age_ms();
+          if (row_age_ms > id(infinitesp_hub).MANUAL_WRITE_MAX_CACHE_AGE_MS) {
+            id(steer_sensor_reason) = (int) infinitesp_core::SteerSensorReason::kRowCacheStale;
+            ESP_LOGW(TAG, "400A manual row cache age %u ms > %u ms - no steering",
+                     row_age_ms, id(infinitesp_hub).MANUAL_WRITE_MAX_CACHE_AGE_MS);
+            publish_status();
+            return;
+          }
           // (3) STATE - adopt a call the equipment is already
           // running, then apply the owner's thresholds. Adoption
           // requires the sensor to be on the calling side of the
@@ -987,13 +1144,28 @@ interval:
           std::pair<int, int> steer_pr = id(infinitesp_hub).steer_pair(state, target);
           int ph = steer_pr.first;
           int pc = steer_pr.second;
-          if (ph == stored_heat && pc == stored_cool) return;
+          // Pair already where the law wants it: nothing to do,
+          // and the reason stays ok — this is the healthy steady
+          // state, not a silence, so it logs at DEBUG.
+          if (ph == stored_heat && pc == stored_cool) {
+            ESP_LOGD(TAG, "pair already heat %d cool %d - nothing to write", stored_heat, stored_cool);
+            publish_status();
+            return;
+          }
           if (id(infinitesp_hub).write_activity_pair(4, (uint8_t) ph, (uint8_t) pc)) {
             ESP_LOGI(TAG,
                      "nursery law: T_s=%.1f F target=%.1f F on=%.1f off=%.1f state=%d -> pair heat %d cool %d",
                      t_s_f, target, on_off, off_off, state, ph, pc);
+            publish_status();
           } else {
+            // The row cache was fresh (checked above), so this
+            // refusal is a live guard — SAM on, bus unhealthy,
+            // rate limit, or deadband — and the status must
+            // say so (R1): a refused write that shows "ok"
+            // would send the C1 diagnosis down the wrong path.
+            id(steer_sensor_reason) = (int) infinitesp_core::SteerSensorReason::kWriteRefused;
             ESP_LOGW(TAG, "nursery law write refused by a hub guard");
+            publish_status();
           }
 
 # ============================================================
@@ -1014,11 +1186,16 @@ interval:
 # Ownership rules: claim AUTO -> LOW only
 # if the byte is AUTO and not ours; never touch the wall's own
 # Low/Med/High; restore AUTO only if we set the Low — and drop
-# ownership only once the restore write is ACCEPTED (or the
-# byte no longer holds our Low): a refused restore keeps
-# ownership and retries next tick, otherwise a guard refusal
-# (rate limit, stale cache, unhealthy bus) would strand the
-# wall on Low forever. Ownership is persisted (see the
+# ownership only once the restore write is VERIFIED on the next
+# poll read-back (R2: a queued write is not proof the wall
+# serves the byte, and a lost frame used to claim ownership of
+# a LOW the wall never got). A refused restore keeps ownership
+# and retries next tick, otherwise a guard refusal (rate limit,
+# stale cache, unhealthy bus) would strand the wall on Low
+# forever. A queued start/stop parks its settlement in the
+# circ_pending_* globals and settles on a later tick, once the
+# hub's read-back confirms the byte; the hub repeats the write
+# by itself on a VERIFY MISMATCH. Ownership is persisted (see the
 # fan_we_set_it global) so a reboot mid-circulation cannot
 # strand it either. The decisions live in the pure core
 # (infinitesp_core::circ_step, pinned by
@@ -1064,22 +1241,76 @@ interval:
           }
           int have = id(circ_credit_min) + id(circ_ran_min);
           bool window_active = gates && have < target;
+          // Settlement of a fan write issued on an earlier tick
+          // (R2): ownership moves ONLY once the wall serves the
+          // written byte on a poll read-back. A queued write is
+          // not proof — a lost frame used to claim a LOW the wall
+          // never got, and to release on an AUTO it never got.
+          // While the read-back is outstanding the tick does
+          // nothing else; the hub repeats the write by itself on
+          // a VERIFY MISMATCH, so there is nothing to retry here.
+          // A settle ends the tick either way — the machine
+          // re-decides on the next tick.
+          if (id(circ_pending_action) != 0) {
+            int want_fan = id(circ_pending_fan);
+            if (want_fan >= 0 && id(infinitesp_hub).comfort_fan_verified(4, (uint8_t) want_fan)) {
+              auto d = id(infinitesp_hub).circ_step(window_active, fan, owned, call_active,
+                  id(circ_pending_action) == 1 ? infinitesp_core::CircAction::kWriteLow
+                                               : infinitesp_core::CircAction::kWriteAuto, 1);
+              id(circ_pending_action) = 0;
+              id(circ_pending_fan) = -1;
+              if (d.action == infinitesp_core::CircAction::kClaim) {
+                id(fan_we_set_it) = true;
+                owned = true;
+                ESP_LOGI(TAG, "circulation start verified: manual fan AUTO -> LOW (credit %d + ran %d < target %d)",
+                         id(circ_credit_min), id(circ_ran_min), target);
+              } else if (d.action == infinitesp_core::CircAction::kRelease) {
+                id(fan_we_set_it) = false;
+                owned = false;
+                // Settlement here always follows a verified AUTO
+                // write, so the restore is a fact, not a
+                // conditional on the cached byte.
+                ESP_LOGI(TAG, "circulation stop verified (credit %d + ran %d of target %d): ownership cleared, manual fan restored to AUTO",
+                         id(circ_credit_min), id(circ_ran_min), target);
+              }
+              // Settlement here always passes write_result=1 (the
+              // read-back verified), so circ_step answers Claim /
+              // Release — never the refused branch.
+            }
+            return;
+          }
           // Ownership and write decisions live in the pure core
           // (infinitesp_core::circ_step, pinned by
           // tests/test_circulation.cpp). This adapter performs
           // the actions the machine hands back: at most one
-          // write per tick, settled by a second step.
+          // write per tick, settled by a second step — except a
+          // queued fan write, whose settlement parks in
+          // circ_pending_* until the read-back verifies it (R2).
           auto pending = infinitesp_core::CircAction::kNone;
           int write_result = -1;
           for (int i = 0; i < 4; i++) {
             auto d = id(infinitesp_hub).circ_step(window_active, fan, owned, call_active, pending, write_result);
             if (d.action == infinitesp_core::CircAction::kWriteLow) {
-              write_result = id(infinitesp_hub).write_activity_fan(4, 1) ? 1 : 0;
+              bool queued = id(infinitesp_hub).write_activity_fan(4, 1);
+              if (queued && id(infinitesp_hub).comfort_verify_pending()) {
+                // Frame queued; ownership waits for the read-back.
+                id(circ_pending_action) = 1;
+                id(circ_pending_fan) = 1;
+                break;
+              }
+              write_result = queued ? 1 : 0;
               pending = infinitesp_core::CircAction::kWriteLow;
               continue;
             }
             if (d.action == infinitesp_core::CircAction::kWriteAuto) {
-              write_result = id(infinitesp_hub).write_activity_fan(4, 0) ? 1 : 0;
+              bool queued = id(infinitesp_hub).write_activity_fan(4, 0);
+              if (queued && id(infinitesp_hub).comfort_verify_pending()) {
+                // Frame queued; release waits for the read-back.
+                id(circ_pending_action) = 2;
+                id(circ_pending_fan) = 0;
+                break;
+              }
+              write_result = queued ? 1 : 0;
               pending = infinitesp_core::CircAction::kWriteAuto;
               continue;
             }
@@ -1114,8 +1345,19 @@ interval:
 # outside the safe band (heat 60-72 F, cool 74-85 F), write
 # the baseline pair 68/78 through the guarded write-core -
 # once per outage (the flag re-arms when the heartbeat is
-# fresh again). A pair already inside the band is left alone:
-# nothing is stranded. The age is judged on the SNTP clock,
+# fresh again). The outage counts as handled ONLY once the wall
+# serves 68/78 on a poll read-back (R2): a queued write is not
+# proof, and a lost frame used to mark the outage handled while
+# the setpoint stayed stranded. A pair already inside the band is
+# left alone: nothing is stranded. R3 (owner, 2026-12-15): while nursery
+# steering is live (switch on, sensor reading usable) the
+# dead-man stands down and does not write — steering owns the
+# pair and rewrites it every 30 s, so a dead-man write here
+# would only fight the law for one tick. Standing down does not
+# consume the once-per-outage shot. When steering is off, or its
+# sensor is unusable and the law is silent, the dead-man may
+# write: a stranded pair is exactly what it exists to rescue.
+# The age is judged on the SNTP clock,
 # independent of HA. The heartbeat must have been received at
 # least once since boot, so a node whose HA package was never
 # installed can never fire. All hub guards still apply: on a
@@ -1144,10 +1386,66 @@ interval:
           int sc = id(infinitesp_hub).get_activity_cool_f(4);
           if (sh < 0 || sc < 0) return;  // row not cached yet
           if (sh >= 60 && sh <= 72 && sc >= 74 && sc <= 85) return;  // inside the safe band
-          if (id(infinitesp_hub).write_activity_pair(4, 68, 78)) {
+          // R3: steering owns the pair while it is live — the
+          // nursery law writes its own pair every 30 s through
+          // the same write_activity_pair(), so a baseline write
+          // here would be overwritten one tick later and could
+          // kill a call the law just started (a heat call at
+          // target 73 parks heat at 74, outside the safe band
+          // above). The sensor check is the point, not just the
+          // switch: a stale/NaN/out-of-range reading leaves the
+          // law silent, and then the dead-man must still rescue
+          // a stranded pair. Standing down leaves deadman_fired
+          // clear on purpose — the once-per-outage shot is not
+          // spent, so a sensor that goes stale later still gets
+          // a rescue on the next tick.
+          bool steering_on = id(steering_switch).state;
+          if (steering_on) {
+            float t_s = id(room1_temp).state;
+            int ble_age = now_ts - id(ble_last_seen_epoch);
+            auto reason = id(infinitesp_hub).steer_sensor_reason(t_s, ble_age, now_ts);
+            if (!infinitesp_core::deadman_may_write(steering_on, reason)) {
+              ESP_LOGW(TAG, "steering live (sensor %s) - baseline write skipped, steering owns the pair",
+                       infinitesp_core::steer_sensor_reason_name(reason));
+              return;
+            }
+          }
+          // R2: the outage counts as handled only once the wall
+          // serves the baseline pair on a poll read-back — a
+          // queued write is not proof (a lost frame used to set
+          // deadman_fired while the setpoint stayed stranded).
+          // A verification that matched is the only thing that
+          // fires; while our baseline write (or its R2 repeat)
+          // is still awaiting its read-back, do not queue
+          // another one on top of it.
+          if (id(infinitesp_hub).comfort_pair_verified(4, 68, 78)) {
             id(deadman_fired) = true;
-            ESP_LOGW(TAG, "heartbeat %d s old (limit %d s): manual pair %d/%d outside safe band -> baseline 68/78 written",
-                     age, limit, sh, sc);
+            ESP_LOGW(TAG, "heartbeat %d s old (limit %d s): baseline pair 68/78 verified on the wall",
+                     age, limit);
+            return;
+          }
+          if (id(infinitesp_hub).comfort_verify_armed_for(4, 68, 78)) return;
+          if (id(infinitesp_hub).write_activity_pair(4, 68, 78)) {
+            if (!id(infinitesp_hub).comfort_verify_pending()) {
+              // No-op: the pair is already in place (served row
+              // or a previously verified write) — nothing to
+              // wait for, the outage is handled.
+              id(deadman_fired) = true;
+              ESP_LOGW(TAG, "heartbeat %d s old (limit %d s): manual pair %d/%d outside safe band -> baseline 68/78 already in place",
+                       age, limit, sh, sc);
+            } else if (id(infinitesp_hub).comfort_verify_armed_for(4, 68, 78)) {
+              // Our baseline write went out; its read-back will
+              // mark the outage handled (see the verified branch).
+              ESP_LOGW(TAG, "heartbeat %d s old (limit %d s): manual pair %d/%d outside safe band -> baseline 68/78 queued, awaiting read-back",
+                       age, limit, sh, sc);
+            } else {
+              // No-op while another write's read-back is in
+              // flight: the pair is already in place; the
+              // verified branch above fires once that read-back
+              // lands (or the next tick re-issues if it does not).
+              ESP_LOGW(TAG, "heartbeat %d s old (limit %d s): manual pair %d/%d outside safe band -> baseline 68/78 already in place, awaiting in-flight read-back",
+                       age, limit, sh, sc);
+            }
           } else {
             ESP_LOGW(TAG, "baseline write refused by a hub guard (heartbeat %d s old) - will retry", age);
           }
