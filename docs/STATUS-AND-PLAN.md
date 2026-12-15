@@ -21,9 +21,13 @@ Four statements in the 2026-11-26 text below are superseded:
    tested live). Full write semantics: `WRITE-4605-SEMANTICS.md`;
    the live test: `../TESTING.md`.
 2. **The D6 power question (§3, `HARDWARE-AND-POWER.md` §2.6) —
-   resolved.** The option fitted is the isolated Mornsun chain
-   (1 A slow-blow fuse → KBP210 bridge → 470 µF → URB4805). The node
-   has run on bus power since 2026-11-30.
+   resolved as a rule, not as fitted hardware.** The approved design
+   is the isolated Mornsun chain (1 A slow-blow fuse → KBP210 bridge
+   → 470 µF → URB4805). **Correction (owner, 2026-12-15): the node
+   is powered over USB; there is no bus power.** The earlier claim
+   that the chain was fitted and the node had run on bus power since
+   2026-11-30 was wrong; whether the chain was ever built or
+   connected is unrecorded.
 3. **Node state since 2026-11-30:** the unified build is in service
    (10 template setpoints in HA, OAT from the outdoor unit, Room 1/2
    steering live). Two December fixes are in the tree but **not
@@ -427,7 +431,8 @@ datasheet **and** proven on the bench (input↔output open circuit;
 clean 5.0 V out; first bus landing power-only for 10–15 min with
 no fault before any data wires). The XWST non-isolated buck is
 banned from the bus in any variant. The whole power chain is
-connectorised — no soldering in the power path.
+connectorised — no soldering in the power path. (Current state,
+2026-12-15: the node is still USB-powered; bus power is not in use.)
 *(2026-11-24, after the fuse incident.)*
 
 **D7. Panel/emulator platform: ESP32-S3 N16R8.** PSRAM for the
@@ -570,9 +575,7 @@ Version" and printed in the boot log (`firmware node-fw build
 ## 3. Current state — end of 2026-11-30
 
 - **The unified build (phase 5/6) is in service.** The owner
-  landed bus power on 2026-11-30 (which of the two D6 options
-  was fitted is not recorded), flashed the unified firmware over
-  OTA, walked the Ion through its equipment re-confirmation
+  flashed the unified firmware over OTA, walked the Ion through its equipment re-confirmation
   pass, and the build validated the same day: clean bus (zero
   CRC errors at first check), all ten setpoint numbers live in
   HA with the manual pair at the wall's own values, both BLE
@@ -589,10 +592,11 @@ Version" and printed in the boot log (`firmware node-fw build
   the subnet), so node console, ESPHome API state and bus
   captures are checked assistant-side directly. ESPHome
   compilation still happens only on the owner's Windows PC.
-- **Bus power: landed** (see above; the two candidate options
-  were a component chain around an isolated Mornsun URB4805 and
-  the ready-made PowerStream PST-ACDC2405-15 — the fitted one
-  is unrecorded).
+- **Bus power: not in use** (corrected 2026-12-15 — the "landed"
+  claim in this snapshot was wrong; the node is USB-powered. The
+  two candidate options were a component chain around an isolated
+  Mornsun URB4805 and the ready-made PowerStream PST-ACDC2405-15 —
+  neither is fitted).
 - **Both ESP32-S3 boards have arrived.** Assigned roles:
   board №1 — mirror / shadow emulator: **RX-only** on the bus (no
   transmitter connected), runs the control law in parallel on the
