@@ -37,19 +37,25 @@ MAC c4:9e:7e:3b:43:0c, marked **N16R8** (16 MB flash / 8 MB PSRAM).
   bought, buy on provenance, not on spec-sheet numbers — the clone
   does its job; what failed was the label.
 
-## 2. As-built pin map (bench wiring, matches `panel-fw/src/main.cpp`)
+## 2. As-built pin map
 
-Display (MSP3526 module, SPI):
+Display MSP3526, native FSPI at 40 MHz in build 38:
 
-| Signal | GPIO | Notes |
+| Signal | ESP32-S3 | Previous harness |
 |---|---|---|
-| VCC | — | 5 V |
-| SCK | 18 | |
-| MOSI | 21 | |
-| CS | 5 | |
-| DC | 10 | |
-| RST | 12 | |
-| LED (backlight) | 11 | LEDC PWM, see panel-fw README |
+| VCC | 5 V | 5 V |
+| GND | GND | GND |
+| SCK | GPIO12 | GPIO18 |
+| MOSI | GPIO11 | GPIO21 |
+| CS | GPIO10 | GPIO5 |
+| DC | GPIO5 | GPIO10 |
+| RST | GPIO18 | GPIO12 |
+| LED | GPIO21 | GPIO11 |
+
+See the [panel firmware README](../panel-fw/README.md) for the full
+14-pin header and the legacy harness build option. Bench wiring tests
+at 80 MHz produced a black display. The verified bench setting is
+40 MHz on the native harness.
 
 Touch (FT6336, I2C `Wire` at 400 kHz):
 
