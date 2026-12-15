@@ -92,6 +92,8 @@
 #include <esp_app_desc.h>
 #include <Wire.h>
 #include <Preferences.h>
+#include "panel_pin.h"
+#include "panel_reset.h"
 #include <lvgl.h>
 #include <math.h>
 #include "ui.h"
@@ -1085,25 +1087,22 @@ static void sht_cycle(uint32_t now) {
 /* ================= state persistence (NVS) ================= */
 static Preferences prefs;
 
-/* Lock-screen PIN (F-14): stored under its own Preferences key,
- * separate from the settings below.
- * Factory default 1234 until changed in Settings. Loaded by
- * load_state(); written by pin_code_save(). */
-char g_pin_code[5] = "1234";
-void pin_code_save(const char *code) {
+char g_pin_code[5]{};
+bool pin_code_save(const char *code) {
+  if (!code || (*code && !panel_pin::valid(code))) return false;
+  if (!prefs.begin("panel", false)) return false;
+  const char *record = *code ? code : panel_pin::kDisabled;
+  const bool saved = prefs.putString(panel_pin::kKey, record) == strlen(record);
+  prefs.end();
+  if (!saved) return false;
   snprintf(g_pin_code, sizeof(g_pin_code), "%s", code);
-  if (prefs.begin("panel", false)) {
-    size_t n = prefs.putString("pincode", g_pin_code);
-    prefs.end();
-    if (n > 0) {
-      Serial.printf("[pin] code updated and stored\n");
-    } else {
-      Serial.printf("[pin] WARNING: NVS write FAILED — new code kept in RAM only, will revert on reboot\n");
-    }
-  } else {
-    Serial.printf("[pin] WARNING: NVS open failed — new code kept in RAM only\n");
-  }
+  S.pin_enabled = *code != '\0';
+  return true;
 }
+
+static bool factory_reset_pending;
+void panel_request_factory_reset(void) { factory_reset_pending = true; }
+
 template <typename T>
 struct PersistField {
   const char *key;
@@ -1123,7 +1122,7 @@ static PersistField<int> int_settings[] = {
   {"vd", &PanelState::vac_days}, {"vh", &PanelState::vac_h}, {"vc", &PanelState::vac_c},
   {"ref", &PanelState::ref_source}, {"bauto", &PanelState::bright_auto},
   {"night", &PanelState::night_mode}, {"snd", &PanelState::snd_touch},
-  {"pin", &PanelState::pin_enabled}, {"vol", &PanelState::vol_pct},
+  {"vol", &PanelState::vol_pct},
   {"tauto", &PanelState::time_auto}, {"t12h", &PanelState::time_12h},
   {"units", &PanelState::units_c},
   {"wdnh", &PanelState::wd_noheat}, {"wdlg", &PanelState::wd_long},
@@ -1156,21 +1155,22 @@ static void load_state(void) {
     if (opened) S.*f.member = prefs.getFloat(f.key, S.*f.member);
     f.saved = S.*f.member;
   }
-  /* PIN (F-14): own key, not part of PersistPack. A stored code
-   * must be exactly 4 digits; anything else (missing/corrupt)
-   * falls back to the factory default. */
-  if (opened && prefs.getString("pincode", g_pin_code, sizeof(g_pin_code)) == 0)
-    strcpy(g_pin_code, "1234");
-  {
-    bool ok = strlen(g_pin_code) == 4;
-    for (int i = 0; ok && i < 4; i++)
-      ok = g_pin_code[i] >= '0' && g_pin_code[i] <= '9';
-    if (!ok) {
-      strcpy(g_pin_code, "1234");
-      Serial.printf("[cp] stored PIN invalid -> default 1234\n");
+  if (opened) {
+    char record[5]{}, legacy_code[5]{};
+    const bool has_record = prefs.isKey(panel_pin::kKey);
+    bool legacy_enabled = false, legacy_has_code = false;
+    if (has_record) {
+      prefs.getString(panel_pin::kKey, record, sizeof(record));
+    } else {
+      legacy_enabled = prefs.getInt("pin", 0) != 0;
+      legacy_has_code = prefs.isKey("pincode");
+      if (legacy_has_code) prefs.getString("pincode", legacy_code, sizeof(legacy_code));
     }
+    snprintf(g_pin_code, sizeof(g_pin_code), "%s",
+             panel_pin::restore(has_record, record, legacy_enabled, legacy_has_code, legacy_code));
+    S.pin_enabled = g_pin_code[0] != '\0';
+    prefs.end();
   }
-  if (opened) prefs.end();
   /* circ_min is a fixed option set, not an array index. */
   nvs_clamp("ui_mode", S.ui_mode, 0, 3, 0);              /* -> Off */
   nvs_clamp("fan_mode", S.fan_mode, 0, 3, 0);            /* -> Auto */
@@ -1638,6 +1638,11 @@ void loop(void) {
   uint32_t hdl_t0 = micros();
 #endif
   uint32_t wait_ms = lv_timer_handler();
+  if (factory_reset_pending) {
+    factory_reset_pending = false;
+    if (!panel_factory_reset()) factory_reset_failed();
+    return;
+  }
 #if PANEL_FLUSH_ESP_LCD_DMA && !PANEL_FLUSH_ASYNC && PANEL_HARDWARE_SCROLL
   panel_scroll::report(now);
 #endif

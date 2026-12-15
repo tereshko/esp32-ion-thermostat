@@ -47,7 +47,9 @@ void lv_mem_monitor_core(lv_mem_monitor_t *) {}
 lv_result_t lv_mem_test_core(void) { return LV_RESULT_OK; }
 }
 
-char g_pin_code[5] = "1234";
+char g_pin_code[5]{};
+bool pin_store_ok = true;
+int factory_reset_requests = 0;
 float g_temp_c = NAN;
 float g_hum = NAN;
 float g_lux = NAN;
@@ -98,10 +100,13 @@ const char *wx_condition_text(int code) {
   return "Cloudy";
 }
 
-void pin_code_save(const char *code) {
-  if (code) std::strncpy(g_pin_code, code, sizeof(g_pin_code) - 1);
-  g_pin_code[sizeof(g_pin_code) - 1] = '\0';
+bool pin_code_save(const char *code) {
+  if (!pin_store_ok) return false;
+  std::snprintf(g_pin_code, sizeof(g_pin_code), "%s", code);
+  S.pin_enabled = g_pin_code[0] != '\0';
+  return true;
 }
+void panel_request_factory_reset(void) { ++factory_reset_requests; }
 
 /* Host fixtures for the BLE search, assignment and sensor screens. */
 uint32_t g_ble_gen = 1;
@@ -293,20 +298,80 @@ bool check_pin_menu() {
       !click_label("PIN") || lv_screen_active() != g_scr[SCR_PIN_SETTINGS]) return false;
 
   auto *off = visible_label(lv_screen_active(), "Off");
-  if (!off || !visible_label(lv_screen_active(), "PIN lock")) return false;
+  auto *change = visible_label(lv_screen_active(), "Change PIN");
+  if (!off || !change || !visible_label(lv_screen_active(), "PIN lock") ||
+      !lv_obj_has_state(lv_obj_get_parent(change), LV_STATE_DISABLED)) return false;
   auto *toggle = lv_obj_get_parent(off);
-  lv_obj_send_event(toggle, LV_EVENT_RELEASED, nullptr);
-  if (!S.pin_enabled || !visible_label(lv_screen_active(), "On")) return false;
-  lv_obj_send_event(toggle, LV_EVENT_RELEASED, nullptr);
-  if (S.pin_enabled || !visible_label(lv_screen_active(), "Off")) return false;
+  auto press_lock = [toggle] {
+    lv_obj_send_event(toggle, LV_EVENT_RELEASED, nullptr);
+    nav_pump();
+    lv_timer_handler();
+  };
+  press_lock();
+  if (S.pin_enabled || lv_screen_active() != g_scr[SCR_PIN] ||
+      !visible_label(lv_screen_active(), "New PIN") || !click_label("Cancel") ||
+      lv_screen_active() != g_scr[SCR_PIN_SETTINGS] || S.pin_enabled || *g_pin_code)
+    return false;
+
+  press_lock();
+  if (!enter_pin("2468") || !enter_pin("2469") || S.pin_enabled ||
+      !visible_label(lv_screen_active(), "PINs do not match") || !enter_pin("2468")) return false;
+  pin_store_ok = false;
+  const bool save_failed = enter_pin("2468") && !S.pin_enabled &&
+                           visible_label(lv_screen_active(), "Could not save PIN. Try again.");
+  pin_store_ok = true;
+  if (!save_failed || !enter_pin("2468") || lv_screen_active() != g_scr[SCR_PIN_SETTINGS] ||
+      !S.pin_enabled || !visible_label(lv_screen_active(), "On") || std::strcmp(g_pin_code, "2468"))
+    return false;
 
   if (!click_label("Change PIN") || lv_screen_active() != g_scr[SCR_PIN] ||
-      !visible_label(lv_screen_active(), "Current PIN") || !click_label("Cancel") ||
-      lv_screen_active() != g_scr[SCR_PIN_SETTINGS] || std::strcmp(g_pin_code, "1234") != 0)
+      !visible_label(lv_screen_active(), "Current PIN") || !enter_pin("0000") ||
+      !visible_label(lv_screen_active(), "Wrong PIN") || !click_label("Cancel") ||
+      lv_screen_active() != g_scr[SCR_PIN_SETTINGS] || std::strcmp(g_pin_code, "2468"))
     return false;
-  return click_label("Change PIN") && lv_screen_active() == g_scr[SCR_PIN] &&
-         enter_pin("1234") && enter_pin("2468") && enter_pin("2468") &&
-         lv_screen_active() == g_scr[SCR_PIN_SETTINGS] && std::strcmp(g_pin_code, "2468") == 0;
+  if (!click_label("Change PIN") || !enter_pin("2468") || !enter_pin("3579") ||
+      std::strcmp(g_pin_code, "2468") || !enter_pin("3579") ||
+      lv_screen_active() != g_scr[SCR_PIN_SETTINGS] || std::strcmp(g_pin_code, "3579"))
+    return false;
+
+  press_lock();
+  if (S.pin_enabled || *g_pin_code || lv_screen_active() != g_scr[SCR_PIN_SETTINGS]) return false;
+  press_lock();
+  return lv_screen_active() == g_scr[SCR_PIN] && !S.pin_enabled &&
+         visible_label(lv_screen_active(), "New PIN") && click_label("Cancel");
+}
+
+bool check_factory_reset_menu() {
+  lv_screen_load(g_scr[SCR_SETTINGS]);
+  if (!click_label("Factory reset") || lv_screen_active() != g_scr[SCR_FACTORY_RESET] ||
+      !click_label("Cancel") || lv_screen_active() != g_scr[SCR_SETTINGS] ||
+      factory_reset_requests != 0) return false;
+  if (!click_label("Factory reset") || !click_label("Erase settings") ||
+      !click_label("Erase settings") || factory_reset_requests != 1 ||
+      !visible_label(lv_screen_active(), "Resetting...")) return false;
+  factory_reset_failed();
+  return visible_label(lv_screen_active(), "Reset failed. Try again.") &&
+         click_label("Cancel") && lv_screen_active() == g_scr[SCR_SETTINGS];
+}
+
+bool check_mode_hit_areas() {
+  auto *heat = visible_label(g_scr[SCR_MAIN], "Heat");
+  if (!heat) return false;
+  lv_obj_update_layout(g_scr[SCR_MAIN]);
+  auto *pill = lv_obj_get_parent(heat);
+  lv_area_t area;
+  lv_obj_get_coords(pill, &area);
+  const lv_point_t above{(area.x1 + area.x2) / 2, area.y1 - 10};
+  const lv_point_t below{above.x, area.y2 + 10};
+  if (!lv_obj_hit_test(pill, &above) || !lv_obj_hit_test(pill, &below) || !click_label("Heat"))
+    return false;
+  auto *cool = visible_label(g_scr[SCR_MAIN], "Cool");
+  if (!cool) return false;
+  lv_obj_update_layout(g_scr[SCR_MAIN]);
+  auto *row = lv_obj_get_parent(cool);
+  return lv_obj_get_height(row) == 64 && lv_obj_get_width(row) >= 270 &&
+         click_label("Cool") && S.ui_mode == 2 &&
+         click_label("Cool") && click_label("Off") && S.ui_mode == 0;
 }
 
 }  // namespace
@@ -510,6 +575,14 @@ int main(int argc, char **argv) {
   if (!visible_label(g_scr[SCR_MAIN], "Manual")) {
     std::fprintf(stderr, "Manual must return when switching to Heat\n");
     return 52;
+  }
+  if (!check_mode_hit_areas()) {
+    std::fprintf(stderr, "Main screen mode hit areas or picker selection failed\n");
+    return 54;
+  }
+  if (!render_screen(SCR_FACTORY_RESET, out_dir + "/factory_reset.png") || !check_factory_reset_menu()) {
+    std::fprintf(stderr, "Factory reset confirmation or cancellation failed\n");
+    return 55;
   }
   return 0;
 }
