@@ -226,14 +226,25 @@ not latency or DMA timing.
 
 ## PIN
 
-The lock-screen PIN is stored in NVS under its own Preferences key
-and defaults to **`1234`** until changed. Change it on the panel:
-**Settings → Change PIN** — enter the current PIN, then the new one
-twice. Five wrong attempts in a row lock PIN entry for 60 seconds
+In **Settings → PIN**, switching on **PIN lock** asks for a new
+four-digit PIN and confirmation. Switching it off clears the active
+PIN, so enabling it again requires setup. **Change PIN** checks the
+current PIN before asking for the new PIN twice.
+
+Five wrong attempts in a row lock PIN entry for 60 seconds
 (the lock screen shows the countdown). The attempt counter lives in
 RAM only: a power cycle resets it. This lock protects against casual
 taps and wandering hands, not against PIN guessing by someone with
 physical access to the panel.
+
+## Factory reset
+
+Open **Settings → Factory reset** and confirm **Erase settings** to
+clear the panel's PIN, Wi-Fi credentials, sensor assignments, weather
+ZIP code and time zone, and restore factory defaults for thermostat
+modes, setpoints, schedules, and other panel settings. The panel then
+restarts into its current firmware. Settings on the separate thermostat
+controller are outside this reset.
 
 ## Related
 

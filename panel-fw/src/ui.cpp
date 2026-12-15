@@ -43,7 +43,8 @@ static const char *kScrName[SCR_COUNT] = {
   "main", "standby", "adjust", "menu", "system", "fan", "schedule",
   "profedit", "comfort", "sensors", "vacation", "reminders", "weather",
   "brightness", "volume", "wifi", "settings", "about", "stats", "pin",
-  "voice", "pin_settings", "wifipw", "zip", "wifinets", "time", "blesens", "bleassign", "update"
+  "voice", "pin_settings", "wifipw", "zip", "wifinets", "time", "blesens", "bleassign", "update",
+  "factory_reset"
 };
 
 int eff_heat(void) { return S.vac_on ? S.vac_h : S.heat_sp; }
@@ -1040,7 +1041,8 @@ static void tog_cb(lv_event_t *e) {
   *value = lv_obj_has_state(b, LV_STATE_CHECKED);
   refresh_ui(true);
 }
-static lv_obj_t *make_toggle(lv_obj_t *p, int x, int y, int *value, int slot, const char *init) {
+static lv_obj_t *make_toggle(lv_obj_t *p, int x, int y, int *value, int slot,
+                             const char *init, lv_event_cb_t handler = tog_cb) {
   lv_obj_t *b = mk_btn(p);
   /* 64x44: the report 03 touch-target floor is 44 px; the old
    * 64x32 pill was the smallest target on its screens. Callers
@@ -1056,7 +1058,7 @@ static lv_obj_t *make_toggle(lv_obj_t *p, int x, int y, int *value, int slot, co
   lv_obj_set_style_border_color(b, lv_color_hex(TOG_BD), 0);
   lv_obj_set_style_bg_color(b, lv_color_hex(C_CYAN_HEX), LV_STATE_CHECKED);
   row_guard_attach(b);   /* the flip rides RELEASED: same drag guard */
-  lv_obj_add_event_cb(b, tog_cb, LV_EVENT_VALUE_CHANGED, value);
+  lv_obj_add_event_cb(b, handler, LV_EVENT_VALUE_CHANGED, value);
   tog_btn[slot] = b;
   tog_lbl[slot] = Lctr(b, &font_18, C_TEXT, init);
   return b;
@@ -1139,7 +1141,7 @@ static void picker_scrim_cb(lv_event_t *e) {
   lv_obj_set_hidden((lv_obj_t *)lv_event_get_user_data(e), true);
 }
 static void picker_build(lv_obj_t *scr, Picker *pk, int n, int row_h,
-                         const char **names, const int *vals, lv_event_cb_t cb) {
+                         const char **names, const int *vals, lv_event_cb_t cb, int cw = 244) {
   pk->n = n;
   lv_obj_t *ov = lv_obj_create(scr);
   pk->ov = ov;
@@ -1162,7 +1164,6 @@ static void picker_build(lv_obj_t *scr, Picker *pk, int n, int row_h,
   lv_obj_set_scrollable(scrim, false);
   lv_obj_set_clickable(scrim, true);
   lv_obj_add_event_cb(scrim, picker_scrim_cb, LV_EVENT_CLICKED, ov);
-  const int cw = 244;                    /* ~76% of 320 */
   /* Card border hygiene (owner defect 2026-12-04: the selected
    * row's light fill spilled past the card's rounded corners and
    * stray pixels lined the top/side edges). Three causes, three
@@ -1574,6 +1575,7 @@ static void build_main(void) {
   lv_obj_t *mode_btn = mode_pill_btn = mk_btn(scr);
   lv_obj_set_size(mode_btn, mode_width, mode_height);
   lv_obj_set_pos(mode_btn, mode_x, axis_y - mode_height / 2);
+  lv_obj_set_ext_click_area(mode_btn, 12);
   style_pill(mode_btn, 0xFFFFFF);
   lv_obj_set_style_border_width(mode_btn, 2, 0);
   lbl_mode_pill = Lctr(mode_btn, &font_m20, C_TEXT, "Heat");
@@ -1688,7 +1690,7 @@ static void build_main(void) {
   static const int dd_modes[4] = {1, 2, 3, 0};
   /* titleless on the main screen (owner, 2026-12-10): the pill
    * it opens from already names the mode */
-  picker_build(scr, &pk_main_mode, 4, 52, dd_names, dd_modes, dd_row_cb);
+  picker_build(scr, &pk_main_mode, 4, 64, dd_names, dd_modes, dd_row_cb, 280);
 }
 
 /* ================= STANDBY ================= */
@@ -3111,9 +3113,43 @@ static void build_settings(void) {
   menu_row1(list, "Voice", SCR_VOICE);
   menu_row1(list, "About", SCR_ABOUT);
   menu_row1(list, "Firmware update", SCR_UPDATE);
+  menu_row1(list, "Factory reset", SCR_FACTORY_RESET);
 
   Lfootnote(list, "Touch sounds come alive with the speaker.");
   make_bottom_bar(scr, 3);
+}
+
+static lv_obj_t *reset_status, *reset_confirm, *reset_cancel;
+
+static void factory_reset_cb(lv_event_t *) {
+  if (lv_obj_has_state(reset_confirm, LV_STATE_DISABLED)) return;
+  lv_obj_add_state(reset_confirm, LV_STATE_DISABLED);
+  lv_obj_add_state(reset_cancel, LV_STATE_DISABLED);
+  set_text_if(reset_status, "Resetting...");
+  panel_request_factory_reset();
+}
+
+void factory_reset_failed(void) {
+  set_text_if(reset_status, "Reset failed. Try again.");
+  lv_obj_remove_state(reset_confirm, LV_STATE_DISABLED);
+  lv_obj_remove_state(reset_cancel, LV_STATE_DISABLED);
+}
+
+static void build_factory_reset(void) {
+  lv_obj_t *scr = lv_obj_create(NULL);
+  g_scr[SCR_FACTORY_RESET] = scr;
+  style_screen_grad(scr);
+  LctrW(scr, 0, 45, 320, F_TITLE, C_TEXT, "Factory reset");
+  auto *summary = LctrW(scr, 24, 120, 272, &font_20, C_TEXT,
+      "Erase the PIN, Wi-Fi, room sensors, ZIP code, time and thermostat settings. The panel will restart.");
+  lv_label_set_long_mode(summary, LV_LABEL_LONG_WRAP);
+  reset_status = LctrW(scr, 20, 287, 280, &font_18, C_MUT, "");
+  reset_cancel = ghost_btn(scr, 16, 346, 136, 52);
+  Lctr(reset_cancel, &font_20, C_TEXT, "Cancel");
+  lv_obj_add_event_cb(reset_cancel, [](lv_event_t *) { go_back(); }, LV_EVENT_CLICKED, nullptr);
+  reset_confirm = ghost_btn(scr, 168, 346, 136, 52);
+  Lctr(reset_confirm, &font_20, C_RED, "Erase settings");
+  lv_obj_add_event_cb(reset_confirm, factory_reset_cb, LV_EVENT_CLICKED, nullptr);
 }
 
 
@@ -3275,8 +3311,8 @@ static void build_stats(void) {
  * One screen, four jobs (S.pin_mode): 0 unlock, 1 verify the
  * current code (change flow from Settings), 2 enter the new code,
  * 3 repeat the new code. The code itself lives in Preferences
- * under its own key (main.cpp), factory default 1234, and is
- * changed in Settings -> PIN -> Change PIN.
+ * as part of the lock setting (main.cpp). Enabling the lock
+ * starts at "New PIN". Changing a PIN first verifies the old code.
  *
  * Brute-force guard (F-14): five consecutive failures — a wrong
  * unlock code, or a wrong "current" code in the change flow —
@@ -3300,14 +3336,28 @@ static void pin_fail(void) {
     Serial.printf("[pin] 5 failed attempts — keypad locked for 60 s\n");
   }
 }
-static void pin_change_cb(lv_event_t *e) {
-  (void)e;
-  S.pin_mode = 1;
+static lv_obj_t *pin_change_row, *pin_settings_note;
+
+static void open_pin_editor(int step) {
+  set_text_if(pin_settings_note, "");
+  S.pin_mode = step;
   S.pin_buf[0] = 0;
   S.pin_new[0] = 0;
   S.pin_note = 0;
-  refresh_ui(true);
   go(SCR_PIN);
+}
+
+static void pin_change_cb(lv_event_t *) {
+  if (S.pin_enabled) open_pin_editor(1);
+}
+
+static void pin_toggle_cb(lv_event_t *) {
+  if (S.pin_enabled) {
+    set_text_if(pin_settings_note, pin_code_save("") ? "" : "Could not save PIN settings");
+  } else {
+    open_pin_editor(2);
+  }
+  refresh_ui(true);
 }
 
 static void build_pin_settings(void) {
@@ -3319,14 +3369,15 @@ static void build_pin_settings(void) {
 
   lv_obj_t *lock = make_line_row(list, 54);
   name_cap(Llm(lock, 16, &font_body, C_TEXT, "PIN lock"), 216);
-  make_toggle(lock, 240, 5, &S.pin_enabled, TG_PIN, "Off");
+  make_toggle(lock, 240, 5, &S.pin_enabled, TG_PIN, "Off", pin_toggle_cb);
 
-  lv_obj_t *change = make_row(list, 54);
+  lv_obj_t *change = pin_change_row = make_row(list, 54);
   Llm(change, 16, &font_body, C_TEXT, "Change PIN");
   row_chev(change);
   lv_obj_add_event_cb(change, pin_change_cb, LV_EVENT_CLICKED, nullptr);
 
-  Lfootnote(list, "With PIN lock on, the panel asks for the code after a minute of inactivity.");
+  Lfootnote(list, "Set a new PIN when enabling the lock. The panel asks for it after a minute of inactivity.");
+  pin_settings_note = Lfootnote(list, "");
   make_bottom_bar(scr, 3);
 }
 
@@ -3368,7 +3419,12 @@ static void pin_digit_cb(lv_event_t *e) {
         S.pin_mode = 3;
       } else {                                  /* repeat new */
         if (strcmp(S.pin_buf, S.pin_new) == 0) {
-          pin_code_save(S.pin_new);
+          if (!pin_code_save(S.pin_new)) {
+            S.pin_buf[0] = 0;
+            S.pin_note = 3;
+            refresh_ui(true);
+            return;
+          }
           S.pin_new[0] = 0;
           S.pin_buf[0] = 0;
           S.pin_mode = 0;
@@ -3583,6 +3639,7 @@ bool build_all_screens(bool show_progress) {
     {SCR_WIFINETS, build_wifinets}, {SCR_TIME, build_time},
     {SCR_BLESENS, build_blesens},   {SCR_BLEASSIGN, build_bleassign},
     {SCR_UPDATE, build_update_screen},
+    {SCR_FACTORY_RESET, build_factory_reset},
   };
   constexpr unsigned count = sizeof(steps) / sizeof(steps[0]);
   for (unsigned i = 0; i < count; i++) {
@@ -4397,11 +4454,15 @@ void refresh_ui(bool force) {
     } else if (S.pin_note == 1) {
       set_text_if(pin_msg, "Wrong PIN");
       set_hidden_if(pin_msg, false);
-    } else if (S.pin_note == 2) {
-      set_text_if(pin_msg, "PINs do not match");
+    } else if (S.pin_note == 2 || S.pin_note == 3) {
+      set_text_if(pin_msg, S.pin_note == 2 ? "PINs do not match" : "Could not save PIN. Try again.");
       set_hidden_if(pin_msg, false);
     } else {
       set_hidden_if(pin_msg, true);
     }
+  }
+  if (act == g_scr[SCR_PIN_SETTINGS]) {
+    if (S.pin_enabled) lv_obj_remove_state(pin_change_row, LV_STATE_DISABLED);
+    else lv_obj_add_state(pin_change_row, LV_STATE_DISABLED);
   }
 }

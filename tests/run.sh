@@ -34,6 +34,7 @@ mkdir -p build
   test_panel_touch.cpp \
   test_panel_touch_regressions.cpp \
   test_panel_reference.cpp \
+  test_panel_pin.cpp \
   -o build/run_tests
 
 ./build/run_tests
@@ -49,6 +50,11 @@ mkdir -p build
   test_main.cpp test_panel_ota.cpp ../panel-fw/src/panel_update.cpp \
   -o build/run_panel_ota
 ./build/run_panel_ota
+
+"$CXX" -std=c++17 -O1 -Wall -Wextra -Ipanel_reset_fakes \
+  test_main.cpp test_panel_reset.cpp ../panel-fw/src/panel_reset.cpp \
+  -o build/run_panel_reset
+./build/run_panel_reset
 
 # Optional: use the same cJSON release as the ESP32 SDK.
 if [ -n "${CJSON_SOURCE_DIR:-}" ]; then

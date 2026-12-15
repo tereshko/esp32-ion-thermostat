@@ -38,15 +38,17 @@ struct PanelState {
   char pin_buf[5];    /* runtime: digits entered so far */
   char pin_new[5];    /* runtime: candidate code in the change-PIN flow */
   int pin_mode;       /* runtime: 0 unlock, 1 verify current, 2 enter new, 3 repeat new */
-  int pin_note;       /* runtime: 0 none, 1 wrong code, 2 codes do not match */
+  int pin_note;       /* runtime: 0 none, 1 wrong code, 2 codes do not match, 3 save failed */
   int pin_fails;      /* runtime: consecutive failed attempts (RAM only) */
   uint32_t pin_lock_until; /* runtime: millis() input-lockout deadline, 0 = open */
 };
 extern PanelState S;
 
 /* ---------------- sensors / clock (main.cpp) ---------------- */
-extern char g_pin_code[5]; /* stored lock-screen PIN (main.cpp, own Preferences key) */
-void pin_code_save(const char *code); /* persist a new PIN (main.cpp) */
+extern char g_pin_code[5]; /* empty when PIN lock is off */
+bool pin_code_save(const char *code); /* empty code disables the lock */
+void panel_request_factory_reset(void);
+void factory_reset_failed(void);
 extern float g_temp_c;  /* SHT40 temperature, deg C incl. cal offset; NAN = no signal */
 extern float g_hum;     /* SHT40 humidity %; NAN = no signal */
 extern float g_lux;     /* TSL2591 lux; NAN = sensor absent */
@@ -73,7 +75,7 @@ enum ScrIdx {
   SCR_TIME,
   /* Room BLE sensors (2026-12-12): scan list + slot picker.
    * Appended last for the same reason. */
-  SCR_BLESENS, SCR_BLEASSIGN, SCR_UPDATE, SCR_COUNT
+  SCR_BLESENS, SCR_BLEASSIGN, SCR_UPDATE, SCR_FACTORY_RESET, SCR_COUNT
 };
 extern lv_obj_t *g_scr[SCR_COUNT];
 extern lv_obj_t *g_settings_scroll_list, *g_about_scroll_list;
