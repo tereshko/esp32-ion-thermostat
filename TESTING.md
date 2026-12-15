@@ -110,7 +110,10 @@ rests on them, not the other way around.
   UART — config-time schema failure and boot-time pointer
   check. Pinned by `tests/test_bus_jsonl_guard.py` (7 tests).
 
-Current counts (2026-12-15, combined node release): unit suite
-**307 tests / 18,819 checks / 0 failed**; host scenario all
-checks passed; R8 replay driver 29/29; config-guard suite 7/7;
-known-bugs suite OK (4 tests, 3 expected failures).
+Current counts (2026-12-15, combined node release, after the
+rebase onto main at PR #45): unit suite **327 tests / 35,374
+checks / 0 failed** (main `run_tests` binary; the panel
+service / OTA / reset binaries add 22 + 32 + 8 checks, also
+green); host scenario all checks passed; R8 replay driver
+29/29; config-guard suite 7/7; known-bugs suite OK (4 tests,
+3 expected failures).

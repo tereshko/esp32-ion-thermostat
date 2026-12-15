@@ -154,7 +154,7 @@ Four statements in the 2026-11-26 text below are superseded:
   0 failed. Rules stand: tests are append-only; a
   failing new test is a proven bug to report, never a test to
   weaken or a fix to make silently. The combined release
-  (2026-12-15) grows the suite to 307 tests / 18,819 checks /
+  (2026-12-15) grows the suite to 327 tests / 35,374 checks /
   0 failed (see the 2026-12-15 addendum below).
 
 ## Addendum — 2026-12-13
@@ -198,7 +198,7 @@ One release, one OTA flash (owner's order, 2026-12-15: "давай
 Node firmware only — `panel-fw/` untouched, no `PANEL_FW_BUILD`
 bump, no HA package change. `kNodeFwVersion` bumped once, to
 the number of this release's PR. Verified end to end from the
-assembled tree: unit suite **307 tests / 18,819 checks / 0
+assembled tree: unit suite **327 tests / 35,374 checks / 0
 failed**, host scenario all checks passed, R8 replay driver
 29/29, ESPHome 2026.10.0 compile PASS. The live node has **not**
 been flashed with it yet.

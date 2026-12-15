@@ -127,7 +127,7 @@ merges.
   dead-man vs steering exclusion, R4 glued-frame RMW
   validation, R6 `bus_jsonl.uart_id` config guard, R7 log ring
   buffer + "Dump Log" button, R8 PTY/replay shell tests. Suite
-  307 tests / 18,819 checks / 0 failed; host scenario all
+  327 tests / 35,374 checks / 0 failed; host scenario all
   checks passed; R8 driver 29/29; ESPHome compile PASS. Panel
   untouched. One OTA flash by the owner after the merge; C1
   closes only when he confirms a live heat call after it.
@@ -157,7 +157,7 @@ merges.
   0 failed. Rules: tests append-only; a failing new test is a
   proven bug to report, never a test to weaken or a fix to make
   silently. The combined node release (2026-12-15) grows the
-  suite to 307 tests / 18,819 checks / 0 failed.
+  suite to 327 tests / 35,374 checks / 0 failed.
 
 ## Next steps
 
