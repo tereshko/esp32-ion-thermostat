@@ -49,6 +49,35 @@ views:
             name: Холод вручную
             icon: mdi:snowflake
             display_mode: slider
+          - type: custom:mushroom-number-card
+            entity: number.korridor_diy_thermostat_nursery_on_offset_f
+            name: Включение (сдвиг)
+            icon: mdi:thermometer-plus
+            display_mode: slider
+          - type: custom:mushroom-number-card
+            entity: number.korridor_diy_thermostat_nursery_off_offset_f
+            name: Выключение (сдвиг)
+            icon: mdi:thermometer-minus
+            display_mode: slider
+      - type: grid
+        title: Печь
+        cards:
+          - type: custom:mushroom-entity-card
+            entity: binary_sensor.korridor_diy_thermostat_burner_active
+            name: Горелка
+            icon: mdi:fire
+          - type: custom:mushroom-entity-card
+            entity: sensor.korridor_diy_thermostat_idu_heat_stage
+            name: Ступень нагрева
+            icon: mdi:thermometer
+          - type: custom:mushroom-entity-card
+            entity: sensor.korridor_diy_thermostat_blower_rpm
+            name: Вентилятор
+            icon: mdi:fan
+          - type: custom:mushroom-entity-card
+            entity: sensor.korridor_diy_thermostat_airflow_cfm
+            name: Расход воздуха
+            icon: mdi:air-filter
       - type: grid
         title: Комнаты
         cards:
@@ -68,3 +97,6 @@ views:
               - type: entity
                 entity: binary_sensor.korridor_diy_thermostat_bus_healthy
                 icon: mdi:check-network
+              - type: entity
+                entity: text_sensor.korridor_diy_thermostat_node_firmware_version
+                icon: mdi:information
