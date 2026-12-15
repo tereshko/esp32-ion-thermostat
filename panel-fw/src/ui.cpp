@@ -6,6 +6,7 @@
  * handlers only mutate PanelState, call refresh_ui(true) and go().
  * No screen is ever created or deleted after boot. */
 #include "ui.h"
+#include "panel_touch.h"
 #include "fonts.h"
 #include "theme.h"
 #include "net.h"
@@ -902,6 +903,10 @@ static void make_bottom_bar(lv_obj_t *scr, int active) {
 static lv_point_t g_guard_press_pt;
 static lv_obj_t *g_guard_scroll_obj;
 static int32_t g_guard_scroll_y;
+static bool g_guard_dragged;
+static bool g_menu_tap_allowed = true;
+
+void ui_set_menu_tap_allowed(bool allowed) { g_menu_tap_allowed = allowed; }
 
 static void row_guard_pressed(lv_event_t *e) {
   lv_indev_t *indev = lv_event_get_indev(e);
@@ -909,6 +914,7 @@ static void row_guard_pressed(lv_event_t *e) {
   else g_guard_press_pt = {0, 0};
   g_guard_scroll_obj = nullptr;
   g_guard_scroll_y = 0;
+  g_guard_dragged = false;
   lv_obj_t *o = lv_event_get_target_obj(e);
   for (lv_obj_t *p = o ? lv_obj_get_parent(o) : nullptr; p; p = lv_obj_get_parent(p)) {
     if (lv_obj_is_scrollable(p)) {
@@ -919,18 +925,26 @@ static void row_guard_pressed(lv_event_t *e) {
   }
 }
 static bool row_guard_is_drag(lv_event_t *e) {
-  lv_indev_t *indev = lv_event_get_indev(e);
-  if (indev) {
+  if (auto *indev = lv_event_get_indev(e)) {
     lv_point_t point;
     lv_indev_get_point(indev, &point);
-    if (LV_ABS(point.x - g_guard_press_pt.x) > 14 ||
-        LV_ABS(point.y - g_guard_press_pt.y) > 14) return true;
+    g_guard_dragged |= panel_touch::moved(g_guard_press_pt.x, g_guard_press_pt.y, point.x, point.y);
   }
-  return g_guard_scroll_obj &&
-         lv_obj_get_scroll_y(g_guard_scroll_obj) != g_guard_scroll_y;
+  g_guard_dragged |= g_guard_scroll_obj &&
+                     lv_obj_get_scroll_y(g_guard_scroll_obj) != g_guard_scroll_y;
+  return g_guard_dragged;
 }
+
+static void row_guard_pressing(lv_event_t *e) {
+  row_guard_is_drag(e);
+}
+
+static bool row_guard_blocks_action(lv_event_t *e) {
+  return row_guard_is_drag(e) || (lv_event_get_indev(e) && !g_menu_tap_allowed);
+}
+
 static void row_guard_release(lv_event_t *e) {
-  if (!row_guard_is_drag(e)) return;
+  if (!row_guard_blocks_action(e)) return;
   /* Stopping the release also skips the class handler's one
    * legitimate job — clearing the PRESSED state — so do that
    * part here; the checkable flip is what is being blocked. */
@@ -938,10 +952,11 @@ static void row_guard_release(lv_event_t *e) {
   lv_event_stop_processing(e);
 }
 static void row_guard_click(lv_event_t *e) {
-  if (row_guard_is_drag(e)) lv_event_stop_processing(e);
+  if (row_guard_blocks_action(e)) lv_event_stop_processing(e);
 }
 static void row_guard_attach(lv_obj_t *o) {
   lv_obj_add_event_cb(o, row_guard_pressed, LV_EVENT_PRESSED, NULL);
+  lv_obj_add_event_cb(o, row_guard_pressing, LV_EVENT_PRESSING, NULL);
   lv_obj_add_event_cb(o, row_guard_release,
                       (lv_event_code_t)(LV_EVENT_RELEASED | LV_EVENT_PREPROCESS), NULL);
   lv_obj_add_event_cb(o, row_guard_click,
@@ -959,11 +974,10 @@ static lv_obj_t *make_list(lv_obj_t *scr) {
   lv_obj_set_pos(list, 0, 78);
   style_plain_obj(list);
   lv_obj_set_scrollable(list, true);
-  /* B3 (review 2026-12-08): no elastic overshoot on the lists.
-   * The rubber-band return at the edges is a second animation
-   * system fighting the finger and it reads as bounce, not as
-   * feedback, on a settings menu. Momentum (throw) stays. */
-  lv_obj_set_scroll_elastic(list, false);
+  lv_obj_set_scroll_dir(list, LV_DIR_VER);
+  // Intentionally allow the same pull and return at both ends.
+  lv_obj_set_scroll_elastic(list, true);
+  lv_obj_set_scroll_chain(list, false);
   /* No visible scrollbar on the menu/list pages (UI report
    * 2026-12-07: the Settings list showed a scrollbar although
    * the page is a menu, not a document). Scrolling itself is
@@ -2219,6 +2233,7 @@ static void build_sensors(void) {
     lv_obj_set_style_bg_opa(remove, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(remove, 0, 0);
     Lctr(remove, &font_18, C_MUT, "Remove");
+    row_guard_attach(remove);
     lv_obj_add_event_cb(remove, sensor_remove_cb, LV_EVENT_CLICKED, (void *)(intptr_t)slot);
   }
   for (int source = 2; source <= 3; ++source) {

@@ -18,7 +18,7 @@ written directly on LovyanGFX + LVGL.
 - ESP32-S3 **N16R8** dev board (16 MB quad flash — verified by
   esptool, see the flash-size note below — with 8 MB octal PSRAM)
 - ST7796 320x480 SPI display module (MSP3526 class), portrait,
-  SPI by design up to 80 MHz on the final PCB (currently 26.7 MHz
+  SPI using the native FSPI harness (currently 40 MHz
   on the Dupont bench wiring — see the stack note below)
 - FT6336 capacitive touch (I2C; raw reader on the default display
   path, LovyanGFX Touch_FT5x06 on the fallback path)
@@ -48,36 +48,42 @@ Neither path returns a DMA-owned buffer
 to LVGL without completion. A lost completion or ambiguous color
 submission logs the failure and restarts the panel; failure to set
 the address window before any color submission drops only that strip.
-The SPI clock is
-`PANEL_LCD_SPI_HZ` in `src/main.cpp`: **26.7 MHz** since build 28
-(2026-12-11). 80 MHz glitched on the Dupont bench wiring and the
-diagnostic 40 MHz still showed a garbled band in the owner's
-photo; the flush path was audited end to end and exonerated
-(no buffer-reuse race in either mode), so the corruption is
-electrical. Build 28 also repaints the whole active screen every
-30 s while idle, so a corrupted band heals itself; `[hb]` prints
-`lcd bands / winfail / heal` counters. Raising the clock waits
-for the final PCB. The build uses -Os. Mind the ESP32-S3
-SPI divider ladder when touching it: the direct 80 MHz path is
-taken only for requests strictly above 60 MHz, so the earlier
-"60 MHz" default silently ran at 40 MHz — the achievable steps
-near the top are 80 / 40 / 26.7 MHz. The LovyanGFX
-**synchronous** `pushImage` flush is kept as a fallback — set
-`PANEL_FLUSH_ESP_LCD_DMA` to `0` in `src/main.cpp`. The LovyanGFX
-*DMA* flush (`pushImageDMA`) stays banned: it panics on this memory
-configuration (root cause documented in `src/main.cpp`).
+The current panel defaults to native SPI2 at 40 MHz. The display
+header on the MSP3526 uses these connections:
 
-Panel tuning (readability pass 2026-12-08): the manual ST7796
-init runs the **QDtech vendor block** for this module by default
-(`PANEL_INIT_VENDOR 1` in `src/main.cpp`): vendor gamma curves,
-C5 VCOM 1.125 V, C1 power and 2-dot inversion, transplanted as
-one unit from the LCDWiki MSP3526 init. Set the flag to `0` to
-roll back to the LovyanGFX list0 tuning (gamma set B, VCOM
-0.90 V) for a bench A/B; the boot banner prints which block is
-live. The UI palette in `include/theme.h` is snapped to the
-RGB565 grid, and the large numeral fonts are bpp 8 (text fonts
-stay bpp 4 — the pinned LVGL 9.6.0 has no subpixel font path;
-see `include/lv_conf.h`).
+| Module pin | ESP32-S3 connection |
+| --- | --- |
+| 1 VCC | 5 V |
+| 2 GND | GND |
+| 3 LCD_CS | GPIO10 |
+| 4 LCD_RST | GPIO18 |
+| 5 LCD_RS / DC | GPIO5 |
+| 6 SDI / MOSI | GPIO11 |
+| 7 SCK | GPIO12 |
+| 8 LED | GPIO21 |
+| 9 SDO / MISO | Unconnected |
+| 10 CTP_SCL | GPIO9 |
+| 11 CTP_RST | GPIO14 |
+| 12 CTP_SDA | GPIO8 |
+| 13 CTP_INT | GPIO13 |
+| 14 SD_CS | Unconnected |
+
+Power off before changing the harness. For the original harness, add
+`-DPANEL_LCD_NATIVE_PINS=0` to the build flags. It selects the previous
+SPI pin map and 26.7 MHz. `PANEL_LCD_SPI_HZ` can override the clock in
+either configuration. The boot log prints the selected pins and clock.
+
+Bench test results with native FSPI: 26.7 and 40 MHz displayed correctly,
+including scrolling at 40 MHz. The display stayed black at 80 MHz.
+40 MHz is a setting validated on this bench and exceeds the ST7796U's
+documented 4-wire SPI timing. The driver counter `winfail` counts
+failed window commands. Visual testing is required to detect corruption.
+
+Touch sampling now runs every 8 ms independently of display redraw.
+Menu lists allow elastic movement at both ends. A tap on a guarded
+row requires three contact samples without swipe movement. A touch
+that interrupts inertial scrolling can still drag or stop the list.
+A second deliberate tap can activate a row.
 
 ## Build
 
