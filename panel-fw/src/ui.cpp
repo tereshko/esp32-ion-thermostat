@@ -41,7 +41,7 @@ static const char *kScrName[SCR_COUNT] = {
   "main", "standby", "adjust", "menu", "system", "fan", "schedule",
   "profedit", "comfort", "sensors", "vacation", "reminders", "weather",
   "brightness", "volume", "wifi", "settings", "about", "stats", "pin",
-  "voice", "door", "wifipw", "zip", "wifinets", "time", "blesens"
+  "voice", "door", "wifipw", "zip", "wifinets", "time", "blesens", "bleassign", "update"
 };
 
 int eff_heat(void) { return S.vac_on ? S.vac_h : S.heat_sp; }
@@ -897,34 +897,8 @@ static void make_bottom_bar(lv_obj_t *scr, int active) {
   }
 }
 
-/* ---- drag-vs-tap guard for rows (owner bug, 2026-12-08) ----
- * LVGL's whole click protection is one check in its release
- * path: CLICKED fires iff the press never engaged a scroll
- * object (indev->pointer.scroll_obj == NULL), and a scroll
- * object engages only once the accumulated drag vector crosses
- * the 14 px scroll limit inside a PRESS cycle. Two holes let a
- * scroll attempt through as a tap on our rows:
- *   1. a release LVGL never saw as a drag — a fast flick whose
- *      travel lands inside one sample, or (before the A4 reader
- *      fix in main.cpp) one glitched touch read manufacturing
- *      a release mid-gesture: scroll_obj is still NULL, and with
- *      press-lock the CLICKED lands on the row under the
- *      STARTING finger; the real drag then has no press left,
- *      so the list never scrolls either. Both owner symptoms,
- *      one mechanism.
- *   2. checkable toggles flip on RELEASED under the same
- *      scroll_obj == NULL condition, before CLICKED exists.
- * The guard closes both deterministically: it records the
- * press point and the scroll offset of the row's scrollable
- * ancestor at PRESSED, and a RELEASED/CLICKED arriving with
- * the pointer more than the scroll limit (14 px) from the
- * press point, or with the ancestor scrolled since the press,
- * is stopped in a PREPROCESS callback — which runs before the
- * class handler (the toggle flip) and before the row's own
- * action callback. A clean tap travels < 14 px and never
- * scrolls the list, so it passes untouched. Attached by
- * make_row(), make_toggle(), the Comfort cards and the picker
- * rows — every row-like button. */
+/* Guard list taps and checkable controls when a drag has moved the
+ * pointer or changed the scroll position. */
 static lv_point_t g_guard_press_pt;
 static lv_obj_t *g_guard_scroll_obj;
 static int32_t g_guard_scroll_y;
@@ -932,11 +906,11 @@ static int32_t g_guard_scroll_y;
 static void row_guard_pressed(lv_event_t *e) {
   lv_indev_t *indev = lv_event_get_indev(e);
   if (indev) lv_indev_get_point(indev, &g_guard_press_pt);
-  else { g_guard_press_pt.x = 0; g_guard_press_pt.y = 0; }
-  g_guard_scroll_obj = NULL;
+  else g_guard_press_pt = {0, 0};
+  g_guard_scroll_obj = nullptr;
   g_guard_scroll_y = 0;
   lv_obj_t *o = lv_event_get_target_obj(e);
-  for (lv_obj_t *p = o ? lv_obj_get_parent(o) : NULL; p; p = lv_obj_get_parent(p)) {
+  for (lv_obj_t *p = o ? lv_obj_get_parent(o) : nullptr; p; p = lv_obj_get_parent(p)) {
     if (lv_obj_is_scrollable(p)) {
       g_guard_scroll_obj = p;
       g_guard_scroll_y = lv_obj_get_scroll_y(p);
@@ -947,11 +921,10 @@ static void row_guard_pressed(lv_event_t *e) {
 static bool row_guard_is_drag(lv_event_t *e) {
   lv_indev_t *indev = lv_event_get_indev(e);
   if (indev) {
-    lv_point_t p;
-    lv_indev_get_point(indev, &p);
-    if (LV_ABS(p.x - g_guard_press_pt.x) > 14 ||
-        LV_ABS(p.y - g_guard_press_pt.y) > 14)
-      return true;
+    lv_point_t point;
+    lv_indev_get_point(indev, &point);
+    if (LV_ABS(point.x - g_guard_press_pt.x) > 14 ||
+        LV_ABS(point.y - g_guard_press_pt.y) > 14) return true;
   }
   return g_guard_scroll_obj &&
          lv_obj_get_scroll_y(g_guard_scroll_obj) != g_guard_scroll_y;
@@ -1470,7 +1443,11 @@ static lv_obj_t *sch_night, *sch_day, *sch_eve, *sch_d[7];
 static lv_obj_t *pe_title, *pe_h_val, *pe_c_val;
 static lv_obj_t *com_t_home, *com_t_away, *com_t_sleep, *com_active, *com_cards[3], *com_chks[3];
 static lv_obj_t *vol_slider;
-static lv_obj_t *sen_v_wall, *sen_v_avg, *sen_v_nur, *sen_v_bed, *sen_chks[4];
+static lv_obj_t *sen_names[BLE_SLOT_COUNT];
+static lv_obj_t *sen_vals[BLE_SLOT_COUNT + 2], *sen_chks[BLE_SLOT_COUNT + 2];
+static lv_obj_t *sen_rows[BLE_SLOT_COUNT + 2];
+
+static int room_source(int slot) { return slot < 2 ? slot : slot + 2; }
 static lv_obj_t *lbl_vac_days, *lbl_vac_h, *lbl_vac_c;
 static lv_obj_t *lbl_filter_val, *bar_filter, *lbl_wd_noheat, *lbl_wd_long, *lbl_alert_low, *lbl_alert_hum;
 static lv_obj_t *lbl_lux_val, *set_val_bright, *set_val_vol, *lbl_bright_val, *set_val_time;
@@ -1506,8 +1483,8 @@ static NumAnim na_val{&adj_d_val, nullptr}, na_h{&adj_d_h, nullptr}, na_c{&adj_d
 
 /* ================= MAIN (ecobee new UI, portrait) =================
  * Owner ref photo ecobee-home-live.jpg is the FRAME: black
- * background; top row on ONE grid — slot centers x = 40 / 120 /
- * 200 / 280, all on the cy=31 axis: WEATHER icon (sun behind a
+ * background; the top-row elements share the y=31 axis and
+ * have equal gaps between their visible edges: WEATHER icon (sun behind a
  * cloud, drawn; opens the Weather screen — the 2026-12-04 night
  * photo misread this mark as a gear and a whole Quick Changes
  * branch grew from that; the hub's System page covers quick
@@ -1554,30 +1531,34 @@ static void build_main(void) {
   g_scr[SCR_MAIN] = scr;
   style_screen_grad(scr);
 
-  /* ---- top row on one grid: slot centers 40/120/200/280,
-   * common axis cy=31 (owner defect 2026-12-04: the elements
-   * floated at uneven gaps and baselines). ---- */
-  /* slot 1: weather (drawn sun-behind-cloud), tap -> Weather */
-  lv_obj_t *wx = ghost_btn(scr, 8, 8, 64, 46);
-  make_weather_icon(wx, 32, 23, C_TEXT);
-  lv_obj_add_event_cb(wx, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_WEATHER);
-  /* the current outdoor temperature under the weather slot
-   * (2026-12-09: the Weather screen's data finally exists —
-   * Open-Meteo by ZIP, src/net.cpp). "--" until the first
-   * fetch lands; refresh_ui keeps it current. The slot column
-   * (x 8..72) is empty below the top row down to the humidity
-   * line, so the value sits under the icon as part of the
-   * slot without touching the mode pill at x=83. */
-  lbl_main_wx = LctrW(scr, 0, 58, 80, &font_m20, C_TEXT, "--");
+  // Space the visible elements, including the wider mode pill.
+  constexpr int weather_center_x = 40;
+  constexpr int menu_center_x = 280;
+  constexpr int weather_right = weather_center_x + 18;
+  constexpr int menu_left = menu_center_x - 11;
+  constexpr int mode_width = 74;
+  const int mic_width = g_mic_connected ? 18 : 23;
+  const int free_width = menu_left - weather_right - mode_width - mic_width;
+  const int mode_x = weather_right + free_width / 3;
+  const int mic_left = weather_right + mode_width + (2 * free_width) / 3;
 
-  /* slot 2: mode pill, centered on x=120, ONE fixed size for
-   * every mode (owner defect 2026-12-07: the width followed the
-   * mode word, so the pill jumped on every mode change). 74 px
-   * is the widest word's former width ("Heat"/"Auto"), so the
-   * padding is unchanged; refresh only swaps the label text,
-   * which Lctr keeps centered in the fixed pill. */
+  constexpr int axis_y = 31;
+  constexpr int tap_width = 64;
+  constexpr int tap_height = 46;
+  constexpr int tap_y = axis_y - tap_height / 2;
+  constexpr int menu_button_x = menu_center_x - tap_width / 2;
+
+  lv_obj_t *wx = ghost_btn(scr, weather_center_x - tap_width / 2, tap_y,
+                           tap_width, tap_height);
+  make_weather_icon(wx, tap_width / 2, tap_height / 2, C_TEXT);
+  lv_obj_add_event_cb(wx, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_WEATHER);
+  lbl_main_wx = LctrW(scr, weather_center_x - 40, 58, 80, &font_m20, C_TEXT, "--");
+
+  // Keep the pill the same size for every mode.
+  constexpr int mode_height = 28;
   lv_obj_t *mode_btn = mode_pill_btn = mk_btn(scr);
-  lv_obj_set_size(mode_btn, 74, 28); lv_obj_set_pos(mode_btn, 83, 17);
+  lv_obj_set_size(mode_btn, mode_width, mode_height);
+  lv_obj_set_pos(mode_btn, mode_x, axis_y - mode_height / 2);
   style_pill(mode_btn, 0xFFFFFF);
   lv_obj_set_style_border_width(mode_btn, 2, 0);
   lbl_mode_pill = Lctr(mode_btn, &font_m20, C_TEXT, "Heat");
@@ -1621,53 +1602,17 @@ static void build_main(void) {
     lv_obj_set_hidden(mode_pill_half_r, true);
   }
 
-  /* slot 3: microphone -> Voice screen, on the same 64x46
-   * ghost hit area as the weather and hamburger slots. While
-   * g_mic_connected is false the glyph is muted.
-   * Build 2: the drawn slash composition is retired — the
-   * Material Symbols Rounded set (font_msr) carries a real
-   * mic_off glyph (E02B), and the connected state shows the
-   * plain mic glyph (E31D) from the same set. Placement is
-   * by the glyphs' own ink, decoded from font_msr (line
-   * height 26, base line -1; LVGL puts the ink at label +
-   * (ofs_x, line_height - base_line - ofs_y - box_h)):
-   * mic_off: ofs (2,2), ink 23x24 -> ink box (2..25, 1..25)
-   * in the label, bbox center (13.5, 13.0), alpha centroid
-   * (13.0, 12.3). mic: ofs (5,3), ink 18x23 -> bbox
-   * center (14.0, 12.5) in the label; label at (18,11) puts
-   * it at (32, 23.5), centroid (31.5, 23.0). MSR glyphs are
-   * drawn optically centered in their em box, so unlike the
-   * old font_icon24 mic + hand slash, no mass-vs-bbox split
-   * remains to compensate.
-   * Host-frame check (2026-12-07): at label y=10 the rendered
-   * mic_off ink still rode 1 px above the header's optical
-   * line (weather and hamburger both read at y=31 in the
-   * frame, mic_off at y=30), so the mic_off label sits at
-   * y=11 — the frame, not the descriptor, is the authority.
-   * Horizontal: the button sits at x=181, not on the 64 px
-   * slot grid (168). The owner judges by the visible
-   * elements: the mode pill's right edge is at x=156 and the
-   * hamburger glyph starts at x=271, so the free-space
-   * midpoint is 213.5; at x=168 the mic ink (189..210,
-   * center 200) left gaps of 33/61 px. Shifted +13 the ink
-   * centers on 213 and the gaps match (~46/47 px). The
-   * labels are children of the button and move with it. */
-  lv_obj_t *mic = ghost_btn(scr, 181, 8, 64, 46);
-  if (g_mic_connected) {
-    L(mic, 18, 11, &font_msr, C_TEXT, "\uE31D");
-  } else {
-    L(mic, 19, 11, &font_msr, C_MUT, "\uE02B");
-  }
+  // The glyphs have different left bearings in the same font.
+  const int mic_label_x = g_mic_connected ? 18 : 19;
+  const int mic_ink_offset = g_mic_connected ? 5 : 2;
+  const int mic_button_x = mic_left - mic_label_x - mic_ink_offset;
+  lv_obj_t *mic = ghost_btn(scr, mic_button_x, tap_y,
+                            menu_button_x - mic_button_x, tap_height);
+  L(mic, mic_label_x, 11, &font_msr, g_mic_connected ? C_TEXT : C_MUT,
+    g_mic_connected ? "\uE31D" : "\uE02B");
   lv_obj_add_event_cb(mic, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_VOICE);
 
-  /* slot 4: hamburger -> the Main Menu hub, landing on its
-   * System page (owner-confirmed model, ecobee-system-live2.jpg).
-   * The glyph is the MSR menu icon (UI report 03 section 3),
-   * replacing the hand-drawn bars: menu ink is 22x16 at label
-   * offset (3,5), center (14,13) in the label, so the label at
-   * (18,10) puts the ink center on (32,23) — the exact center
-   * the drawn bars were anchored to. */
-  lv_obj_t *burger = ghost_btn(scr, 248, 8, 64, 46);
+  lv_obj_t *burger = ghost_btn(scr, menu_button_x, tap_y, tap_width, tap_height);
   L(burger, 18, 10, &font_msr, C_TEXT, "\uE5D2");
   lv_obj_add_event_cb(burger, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_SYSTEM);
 
@@ -2232,14 +2177,7 @@ static void build_comfort(void) {
   make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
 }
 
-/* ================= SENSORS =================
- * Nursery / Bedroom rows show the picked BLE sensor's live
- * temperature (ble_sensors.h); "no sensor" means nothing is
- * picked for that room, "--" means picked but no packet in
- * the last 10 minutes. Tapping a room still picks the
- * reference source (the checkmark), as before — the BLE pick
- * itself lives on the "Room sensors" row below, which opens
- * the picker screen. */
+/* ================= SENSORS ================= */
 static void sensor_row_cb(lv_event_t *e) {
   S.ref_source = (int)(intptr_t)lv_event_get_user_data(e);
   refresh_ui(true);
@@ -2248,34 +2186,51 @@ static void sensor_ble_cb(lv_event_t *e) {
   (void)e;
   go(SCR_BLESENS);
 }
+static void sensor_remove_cb(lv_event_t *e) {
+  int slot = (int)(intptr_t)lv_event_get_user_data(e);
+  if (!ble_clear(slot)) return;
+  if (S.ref_source == room_source(slot)) S.ref_source = 2;  /* wall */
+  refresh_ui(true);
+}
 static void build_sensors(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_SENSORS] = scr;
   style_screen_grad(scr);
   make_menu_header(scr, "Sensors", true);
   lv_obj_t *list = make_list(scr);
-  struct R { const char *name; lv_obj_t **val; const char *init; };
-  R rs[4] = {
-    {"Nursery", &sen_v_nur, "no sensor"},
-    {"Bedroom", &sen_v_bed, "no sensor"},
-    {"Thermostat (wall)", &sen_v_wall, "--"},
-    {"Average of all", &sen_v_avg, "--"},
-  };
-  for (int i = 0; i < 4; i++) {
-    lv_obj_t *r = make_row(list, STACK_INFO_H);
-    stack_name(r, rs[i].name);
-    lv_obj_t *v = stack_value(r, rs[i].init);
-    if (rs[i].val) *rs[i].val = v;
-    sen_chks[i] = row_chk(r, -12, i != 3);
-    lv_obj_add_event_cb(r, sensor_row_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+
+  lv_obj_t *add = make_row(list, 48);
+  Llm(add, 16, F_BODY, C_TEXT, "Add sensor");
+  lv_obj_add_event_cb(add, sensor_ble_cb, LV_EVENT_CLICKED, nullptr);
+
+  for (int slot = 0; slot < BLE_SLOT_COUNT; ++slot) {
+    int source = room_source(slot);
+    lv_obj_t *r = sen_rows[source] = make_row(list, STACK_INFO_H);
+    sen_names[slot] = stack_name(r, "");
+    name_cap(sen_names[slot], 180);
+    sen_vals[source] = stack_value(r, "");
+    set_hidden_if(r, true);
+    sen_chks[source] = row_chk(r, -94, true);
+    lv_obj_set_y(sen_chks[source], -10);
+    lv_obj_add_event_cb(r, sensor_row_cb, LV_EVENT_CLICKED, (void *)(intptr_t)source);
+    lv_obj_t *remove = mk_btn(r);
+    lv_obj_set_size(remove, 84, 42);
+    lv_obj_align(remove, LV_ALIGN_RIGHT_MID, -8, -10);
+    lv_obj_set_style_bg_opa(remove, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(remove, 0, 0);
+    Lctr(remove, &font_18, C_MUT, "Remove");
+    lv_obj_add_event_cb(remove, sensor_remove_cb, LV_EVENT_CLICKED, (void *)(intptr_t)slot);
   }
-  lv_obj_t *br = make_row(list, STACK_INFO_H);
-  stack_name(br, "Room sensors");
-  stack_value(br, "Pick a sensor");
-  lv_obj_add_event_cb(br, sensor_ble_cb, LV_EVENT_CLICKED, nullptr);
-  Lfootnote(list,
-      "Nursery and Bedroom follow the BLE sensor picked for that room. The main screen still shows the wall (panel SHT40).");
-  make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
+  for (int source = 2; source <= 3; ++source) {
+    lv_obj_t *r = sen_rows[source] = make_row(list, STACK_INFO_H);
+    stack_name(r, source == 2 ? "Thermostat (wall)" : "Average of all");
+    sen_vals[source] = stack_value(r, "");
+    set_hidden_if(r, true);
+    sen_chks[source] = row_chk(r, -12, true);
+    lv_obj_set_y(sen_chks[source], -10);
+    lv_obj_add_event_cb(r, sensor_row_cb, LV_EVENT_CLICKED, (void *)(intptr_t)source);
+  }
+  make_bottom_bar(scr, 3);
 }
 
 /* ================= VACATION ================= */
@@ -2635,7 +2590,7 @@ static void build_wifi(void) {
   row_chev(ar);
   lv_obj_add_event_cb(ar, wifi_networks_cb, LV_EVENT_CLICKED, nullptr);
   Lfootnote(list,
-      "Credentials are stored only on this panel. The connection serves the weather by ZIP — there is still no Home Assistant link and no OTA.");
+      "Credentials are stored on the panel. Wi-Fi provides weather by ZIP and firmware updates from Settings.");
   make_bottom_bar(scr, 3); /* General section: reached from the Main Menu page (or its Settings child) */
 }
 static void build_wifinets(void) {
@@ -2677,92 +2632,78 @@ static void build_wifinets(void) {
   make_bottom_bar(scr, 3);
 }
 
-/* ================= ROOM SENSORS (BLE picker) ====
- * Same shape as the Wi-Fi list: a "Scan again" row carrying
- * the search state, then one stacked row per found sensor
- * (pool of BLE_DISCOVERED_MAX, refilled whenever ble_sensors
- * bumps g_ble_gen). Above the list, two slot rows — Nursery
- * and Bedroom — each naming the sensor picked for that room
- * (or "none"); tapping a slot row arms it (checkmark), and
- * tapping a found sensor gives it to the armed room and
- * returns to the Sensors screen. "No sensor" clears the armed
- * room. The picked MAC is the one ble_sensors persists in
- * NVS, so the pick survives reboots and no build is needed
- * to add a sensor: put it in the room, open this screen, tap
- * it. The assigned sensor's MAC is drawn in the accent colour,
- * the same mark the Wi-Fi list uses for the connected
- * network. */
-static lv_obj_t *ble_slot_val[BLE_SLOT_COUNT], *ble_slot_chks[BLE_SLOT_COUNT];
+/* ================= ROOM SENSOR SEARCH ================= */
 static lv_obj_t *ble_scan_val;
-static lv_obj_t *ble_none_chk;
-static lv_obj_t *ble_rows[BLE_DISCOVERED_MAX], *ble_row_mac[BLE_DISCOVERED_MAX],
+static void configure_text_keyboard(lv_obj_t *kb, lv_obj_t *ta);
+static lv_obj_t *ble_room_kb;
+static lv_obj_t *ble_assign_sensor, *ble_assign_mac, *ble_room_ta, *ble_room_note;
+static lv_obj_t *ble_rows[BLE_DISCOVERED_MAX], *ble_row_name[BLE_DISCOVERED_MAX],
                 *ble_row_val[BLE_DISCOVERED_MAX];
 static lv_obj_t *ble_row_bar[BLE_DISCOVERED_MAX][4];
 static BleDiscovered ble_shown[BLE_DISCOVERED_MAX];
 static int ble_shown_count = 0;
-static int ble_pick_slot = BLE_SLOT_NURSERY;
+static uint8_t ble_chosen_mac[6];
 
-static void ble_slot_cb(lv_event_t *e) {
-  ble_pick_slot = (int)(intptr_t)lv_event_get_user_data(e);
-  refresh_ui(true);
-}
 static void ble_rescan_cb(lv_event_t *e) {
   (void)e;
   ble_request_scan();
-}
-static void ble_none_cb(lv_event_t *e) {
-  (void)e;
-  ble_clear(ble_pick_slot);
   refresh_ui(true);
+}
+static void sensor_display_name(const BleDiscovered &sensor, char (&name)[BLE_SENSOR_NAME_SIZE]) {
+  if (sensor.name[0]) {
+    snprintf(name, sizeof(name), "%s", sensor.name);
+  } else {
+    snprintf(name, sizeof(name), "ATC_%02X%02X%02X",
+             (unsigned)sensor.mac[3], (unsigned)sensor.mac[4], (unsigned)sensor.mac[5]);
+  }
+}
+static void ble_assign_cb(lv_event_t *e) {
+  (void)e;
+  switch (ble_assign(ble_chosen_mac, lv_textarea_get_text(ble_room_ta))) {
+    case BLE_ROOM_SAVED: go_back_to(SCR_SENSORS); break;
+    case BLE_ROOM_EMPTY: set_text_if(ble_room_note, "Enter a room name"); break;
+    case BLE_ROOM_FULL: set_text_if(ble_room_note, "Remove a saved sensor first"); break;
+    case BLE_ROOM_SAVE_FAILED: set_text_if(ble_room_note, "Could not save room"); break;
+  }
 }
 static void ble_row_cb(lv_event_t *e) {
   int i = (int)(intptr_t)lv_event_get_user_data(e);
   if (i < 0 || i >= ble_shown_count) return;
-  ble_assign(ble_pick_slot, ble_shown[i].mac);
-  go_back_to(SCR_SENSORS);
+  const BleDiscovered &sensor = ble_shown[i];
+  memcpy(ble_chosen_mac, sensor.mac, sizeof(ble_chosen_mac));
+  char name[BLE_SENSOR_NAME_SIZE], mac[18];
+  sensor_display_name(sensor, name);
+  ble_mac_format(ble_chosen_mac, mac, sizeof(mac));
+  set_text_if(ble_assign_sensor, name);
+  set_text_if(ble_assign_mac, mac);
+  lv_keyboard_set_mode(ble_room_kb, LV_KEYBOARD_MODE_TEXT_LOWER);
+  lv_textarea_set_text(ble_room_ta, ble_room_name(ble_room_slot(ble_chosen_mac)));
+  set_text_if(ble_room_note, "");
+  go(SCR_BLEASSIGN);
 }
 static void build_blesens(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_BLESENS] = scr;
   style_screen_grad(scr);
-  make_menu_header(scr, "Room sensors", true);
+  make_menu_header(scr, "Search sensors", true);
   lv_obj_t *list = make_list(scr);
 
-  static const char *slot_names[BLE_SLOT_COUNT] = {"Nursery", "Bedroom"};
-  for (int s = 0; s < BLE_SLOT_COUNT; s++) {
-    lv_obj_t *r = make_row(list, STACK_INFO_H);
-    stack_name(r, slot_names[s]);
-    ble_slot_val[s] = stack_value(r, "none");
-    ble_slot_chks[s] = row_chk(r, -12, s != BLE_SLOT_NURSERY);
-    lv_obj_add_event_cb(r, ble_slot_cb, LV_EVENT_CLICKED, (void *)(intptr_t)s);
-  }
+  lv_obj_t *retry = make_row(list, STACK_INFO_H);
+  stack_name(retry, "Scan again");
+  ble_scan_val = stack_value(retry, "Searching...");
+  lv_obj_add_event_cb(retry, ble_rescan_cb, LV_EVENT_CLICKED, nullptr);
 
-  lv_obj_t *ar = make_row(list, STACK_INFO_H);
-  stack_name(ar, "Scan again");
-  ble_scan_val = stack_value(ar, "Searching...");
-  lv_obj_add_event_cb(ar, ble_rescan_cb, LV_EVENT_CLICKED, nullptr);
-
-  lv_obj_t *nr = make_row(list, STACK_INFO_H);
-  stack_name(nr, "No sensor");
-  stack_value(nr, "Clear this room");
-  ble_none_chk = row_chk(nr, -12, true);
-  lv_obj_add_event_cb(nr, ble_none_cb, LV_EVENT_CLICKED, nullptr);
-
-  constexpr int row_h = STACK_INFO_H;
   for (int i = 0; i < BLE_DISCOVERED_MAX; i++) {
-    lv_obj_t *r = make_row(list, row_h);
-    ble_row_mac[i] = stack_name(r, "");
+    lv_obj_t *r = ble_rows[i] = make_row(list, STACK_INFO_H);
+    ble_row_name[i] = stack_name(r, "");
+    name_cap(ble_row_name[i], 248);
     ble_row_val[i] = stack_value(r, "");
-    sig_bars_make(r, LV_ALIGN_TOP_RIGHT, -16, (row_h - WIFI_SIGNAL_H) / 2, ble_row_bar[i]);
-    ble_rows[i] = r;
-    lv_obj_set_hidden(r, true);
+    sig_bars_make(r, LV_ALIGN_TOP_RIGHT, -16, (STACK_INFO_H - WIFI_SIGNAL_H) / 2, ble_row_bar[i]);
+    set_hidden_if(r, true);
     lv_obj_add_event_cb(r, ble_row_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
   }
-  Lfootnote(list,
-      "Passive scan for ATC sensors (LYWSD03MMC). Tap a sensor to give it to the room above. A sensor silent for 10 minutes reads as no signal.");
   make_bottom_bar(scr, 3);
 }
-
 /* ================= keypad screens (Wi-Fi password / ZIP) ====
  * Two sub-screens built on one pattern: a one-line textarea
  * and the LVGL keyboard under it, Cancel / confirm pills
@@ -2821,6 +2762,39 @@ static lv_obj_t *keypad_btn(lv_obj_t *scr, int x, int y, const char *txt, lv_eve
   Lctr(b, &font_18, C_TEXT, txt);
   lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, nullptr);
   return b;
+}
+
+static void ble_room_cancel_cb(lv_event_t *e) { (void)e; go_back(); }
+
+static void build_bleassign(void) {
+  lv_obj_t *scr = lv_obj_create(nullptr);
+  g_scr[SCR_BLEASSIGN] = scr;
+  style_screen_grad(scr);
+  make_menu_header(scr, "Room name", true);
+  ble_assign_sensor = LctrW(scr, 16, 79, 288, F_BODY, C_TEXT, "");
+  lv_label_set_long_mode(ble_assign_sensor, LV_LABEL_LONG_MODE_DOTS);
+  ble_assign_mac = LctrW(scr, 16, 108, 288, F_VALUE, C_MUT, "");
+
+  ble_room_ta = lv_textarea_create(scr);
+  lv_obj_set_size(ble_room_ta, 288, 46);
+  lv_obj_set_pos(ble_room_ta, 16, 140);
+  lv_textarea_set_one_line(ble_room_ta, true);
+  lv_textarea_set_max_length(ble_room_ta, BLE_ROOM_NAME_SIZE - 1);
+  lv_textarea_set_placeholder_text(ble_room_ta, "Room name");
+  style_keypad_ta(ble_room_ta);
+
+  keypad_btn(scr, 16, 193, "Cancel", ble_room_cancel_cb);
+  keypad_btn(scr, 168, 193, "Save", ble_assign_cb);
+  ble_room_note = LctrW(scr, 16, 242, 288, F_VALUE, C_RED, "");
+
+  lv_obj_t *kb = lv_keyboard_create(scr);
+  lv_obj_set_size(kb, 320, 210);
+  lv_obj_set_align(kb, LV_ALIGN_TOP_LEFT);
+  lv_obj_set_pos(kb, 0, 270);
+  ble_room_kb = kb;
+  configure_text_keyboard(kb, ble_room_ta);
+  lv_obj_add_event_cb(kb, ble_assign_cb, LV_EVENT_READY, nullptr);
+  lv_obj_add_event_cb(kb, ble_room_cancel_cb, LV_EVENT_CANCEL, nullptr);
 }
 
 /* ---- Wi-Fi password ---- */
@@ -2902,6 +2876,24 @@ static void pw_kb_value_cb(lv_event_t *e) {
   else if (strcmp(t, "#+=") == 0) lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_USER_2);
   else lv_keyboard_def_event_cb(e);   /* letters, space, backspace, OK -> READY */
 }
+static void configure_text_keyboard(lv_obj_t *kb, lv_obj_t *ta) {
+  lv_keyboard_set_map(kb, LV_KEYBOARD_MODE_TEXT_LOWER, pw_map_lc, pw_ctrl_letters);
+  lv_keyboard_set_map(kb, LV_KEYBOARD_MODE_TEXT_UPPER, pw_map_uc, pw_ctrl_letters);
+  lv_keyboard_set_map(kb, LV_KEYBOARD_MODE_SPECIAL, pw_map_num, pw_ctrl_syms);
+  lv_keyboard_set_map(kb, LV_KEYBOARD_MODE_USER_2, pw_map_sym, pw_ctrl_syms);
+  lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_TEXT_LOWER);
+  lv_keyboard_set_popovers(kb, true);
+  lv_keyboard_set_textarea(kb, ta);
+  /* our handler owns the page keys; the stock one would type
+   * "ABC" / "123" / "#+=" into the field */
+  lv_obj_remove_event_cb(kb, lv_keyboard_def_event_cb);
+  lv_obj_add_event_cb(kb, pw_kb_value_cb, LV_EVENT_VALUE_CHANGED, nullptr);
+  style_keyboard(kb);
+  lv_obj_set_style_pad_all(kb, 4, LV_PART_MAIN);
+  lv_obj_set_style_pad_row(kb, 6, LV_PART_MAIN);
+  lv_obj_set_style_pad_column(kb, 3, LV_PART_MAIN);
+  lv_obj_set_style_text_font(kb, &lv_font_montserrat_24, LV_PART_ITEMS);
+}
 static lv_obj_t *pw_eye_lbl = nullptr;
 static void pw_eye_cb(lv_event_t *e) {
   (void)e;
@@ -2962,22 +2954,7 @@ static void build_wifipw(void) {
    * the align to TOP_LEFT first, then place it. */
   lv_obj_set_align(kb, LV_ALIGN_TOP_LEFT);
   lv_obj_set_pos(kb, 0, 270);
-  lv_keyboard_set_map(kb, LV_KEYBOARD_MODE_TEXT_LOWER, pw_map_lc, pw_ctrl_letters);
-  lv_keyboard_set_map(kb, LV_KEYBOARD_MODE_TEXT_UPPER, pw_map_uc, pw_ctrl_letters);
-  lv_keyboard_set_map(kb, LV_KEYBOARD_MODE_SPECIAL, pw_map_num, pw_ctrl_syms);
-  lv_keyboard_set_map(kb, LV_KEYBOARD_MODE_USER_2, pw_map_sym, pw_ctrl_syms);
-  lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_TEXT_LOWER);
-  lv_keyboard_set_popovers(kb, true);
-  lv_keyboard_set_textarea(kb, pw_ta);
-  /* our handler owns the page keys; the stock one would type
-   * "ABC" / "123" / "#+=" into the field */
-  lv_obj_remove_event_cb(kb, lv_keyboard_def_event_cb);
-  lv_obj_add_event_cb(kb, pw_kb_value_cb, LV_EVENT_VALUE_CHANGED, nullptr);
-  style_keyboard(kb);
-  lv_obj_set_style_pad_all(kb, 4, LV_PART_MAIN);
-  lv_obj_set_style_pad_row(kb, 6, LV_PART_MAIN);
-  lv_obj_set_style_pad_column(kb, 3, LV_PART_MAIN);
-  lv_obj_set_style_text_font(kb, &lv_font_montserrat_24, LV_PART_ITEMS);
+  configure_text_keyboard(kb, pw_ta);
   lv_obj_add_event_cb(kb, pw_kb_event, LV_EVENT_ALL, nullptr);
 }
 
@@ -3063,12 +3040,15 @@ static void units_cb(lv_event_t *e) {
   refresh_ui(true);
 }
 
+lv_obj_t *g_settings_scroll_list = nullptr;
+lv_obj_t *g_about_scroll_list = nullptr;
+
 static void build_settings(void) {
   lv_obj_t *scr = lv_obj_create(NULL);
   g_scr[SCR_SETTINGS] = scr;
   style_screen_grad(scr);
   make_menu_header(scr, "Settings", true);
-  lv_obj_t *list = make_list(scr);
+  lv_obj_t *list = g_settings_scroll_list = make_list(scr);
 
   /* The panel's own settings live HERE, under the General
    * list's Settings row (manual tree; flow audit 2026-12-04
@@ -3130,6 +3110,7 @@ static void build_settings(void) {
   menu_row1(list, "Voice", SCR_VOICE);
   menu_row1(list, "Doorbell", SCR_DOOR);
   menu_row1(list, "About", SCR_ABOUT);
+  menu_row1(list, "Firmware update", SCR_UPDATE);
 
   Lfootnote(list,
       "With PIN on, after a minute idle the panel asks for the code before the main screen. Touch sounds come alive with the speaker.");
@@ -3240,7 +3221,7 @@ static void build_about(void) {
   g_scr[SCR_ABOUT] = scr;
   style_screen_grad(scr);
   make_menu_header(scr, "About", true);
-  lv_obj_t *list = make_list(scr);
+  lv_obj_t *list = g_about_scroll_list = make_list(scr);
   struct R { const char *name; lv_obj_t **val; const char *init; };
   R rs[9] = {
     {"Panel", nullptr, "LovyanGFX · panel 1.0"},
@@ -3510,7 +3491,83 @@ static void build_door(void) {
   lv_obj_add_event_cb(main2, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)SCR_MAIN);
 }
 
-bool build_all_screens(void) {
+/* ================= STARTUP AND FIRMWARE UPDATE ================= */
+struct ProgressView {
+  lv_obj_t *screen;
+  lv_obj_t *stage;
+  lv_obj_t *bar;
+  lv_obj_t *percent;
+};
+static ProgressView startup_view{};
+static ProgressView update_view{};
+static lv_obj_t *update_address, *update_password;
+
+static ProgressView build_progress_view(const char *title) {
+  ProgressView view{};
+  view.screen = lv_obj_create(nullptr);
+  style_screen_grad(view.screen);
+  LctrW(view.screen, 12, 142, 296, F_TITLE, C_TEXT, title);
+  view.stage = LctrW(view.screen, 12, 192, 296, F_VALUE, C_MUT, "");
+  view.bar = lv_bar_create(view.screen);
+  lv_obj_set_size(view.bar, 240, 8);
+  lv_obj_set_pos(view.bar, 40, 236);
+  lv_obj_set_style_bg_color(view.bar, lv_color_hex(CARD_BD), LV_PART_MAIN);
+  lv_obj_set_style_bg_opa(view.bar, LV_OPA_COVER, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(view.bar, C_CYAN, LV_PART_INDICATOR);
+  lv_obj_set_style_bg_opa(view.bar, LV_OPA_COVER, LV_PART_INDICATOR);
+  lv_bar_set_range(view.bar, 0, 100);
+  view.percent = LctrW(view.screen, 0, 260, 320, F_VALUE, C_TEXT, "0%");
+  return view;
+}
+
+static void set_progress(const ProgressView &view, int percent, const char *stage) {
+  set_text_if(view.stage, stage);
+  set_hidden_if(view.bar, percent < 0);
+  set_hidden_if(view.percent, percent < 0);
+  if (percent < 0) return;
+  if (percent > 100) percent = 100;
+  if (lv_bar_get_value(view.bar) != percent)
+    lv_bar_set_value(view.bar, percent, LV_ANIM_OFF);
+  char text[8];
+  snprintf(text, sizeof(text), "%d%%", percent);
+  set_text_if(view.percent, text);
+}
+
+void startup_screen_show(bool new_firmware) {
+  startup_view = build_progress_view(new_firmware ? "Finishing update" : "Starting panel");
+  lv_screen_load(startup_view.screen);
+}
+
+void startup_screen_progress(int percent, const char *stage) {
+  set_progress(startup_view, percent, stage);
+  lv_refr_now(nullptr);
+}
+
+void startup_screen_remove(void) {
+  lv_obj_delete(startup_view.screen);
+  startup_view = {};
+}
+
+static void build_update_screen(void) {
+  update_view = build_progress_view("Firmware update");
+  g_scr[SCR_UPDATE] = update_view.screen;
+  make_back_btn(update_view.screen, 5);
+  update_address = LctrW(update_view.screen, 12, 324, 296, F_BODY, C_TEXT, "");
+  update_password = LctrW(update_view.screen, 12, 365, 296, F_VALUE, C_MUT, "");
+  set_progress(update_view, -1, "Checking Wi-Fi...");
+}
+
+void update_screen_session(const char *address, const char *password) {
+  set_text_if(update_address, address);
+  set_text_if(update_password, password);
+}
+
+void update_screen_progress(int percent, const char *stage, bool draw_now) {
+  set_progress(update_view, percent, stage);
+  if (draw_now) lv_refr_now(nullptr);
+}
+
+bool build_all_screens(bool show_progress) {
   /* Boot checkpoints (2026-12-04 boot-loop hunt): one Serial line
    * per screen with the free heap after it, so a panic or an
    * allocation failure names the exact screen from a single log.
@@ -3532,9 +3589,11 @@ bool build_all_screens(void) {
     {SCR_DOOR, build_door},
     {SCR_WIFIPW, build_wifipw},     {SCR_ZIP, build_zip},
     {SCR_WIFINETS, build_wifinets}, {SCR_TIME, build_time},
-    {SCR_BLESENS, build_blesens},
+    {SCR_BLESENS, build_blesens},   {SCR_BLEASSIGN, build_bleassign},
+    {SCR_UPDATE, build_update_screen},
   };
-  for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+  constexpr unsigned count = sizeof(steps) / sizeof(steps[0]);
+  for (unsigned i = 0; i < count; i++) {
     steps[i].fn();
     if (!g_scr[steps[i].idx] || lv_obj_get_child_count(g_scr[steps[i].idx]) == 0) {
       Serial.printf("[panel-fw][FATAL] screen %s failed to build (allocation? / no children)\n",
@@ -3543,6 +3602,8 @@ bool build_all_screens(void) {
     }
     Serial.printf("[panel-fw][cp] built %-10s heap %u\n",
                   kScrName[steps[i].idx], (unsigned)ESP.getFreeHeap());
+    if (show_progress && (i + 1) % 5 == 0)
+      startup_screen_progress(60 + 35 * (i + 1) / count, "Preparing screens");
   }
   return true;
 }
@@ -3724,6 +3785,7 @@ void refresh_ui(bool force) {
       }
       if (act == g_scr[SCR_SENSORS] || act == g_scr[SCR_BLESENS]) {
         mix((long)g_ble_gen);
+        mix(ble_scanning());
         for (int s = 0; s < BLE_SLOT_COUNT; s++) {
           float tc;
           mix(ble_slot_temp_c(s, &tc, millis()) ? (long)lroundf(tc * 10.0f) : -9999L);
@@ -4052,61 +4114,48 @@ void refresh_ui(bool force) {
     int n_f = 0;
     if (sht_ok) {
       fmt_meas_f(buf, sizeof(buf), (double)rtf, 1);
-      set_text_if(sen_v_wall, buf);
+      set_text_if(sen_vals[2], buf);
       sum_f += rtf;
       n_f++;
-    } else {
-      set_text_if(sen_v_wall, "no signal");
     }
-    lv_obj_t *slot_vals[BLE_SLOT_COUNT] = {sen_v_nur, sen_v_bed};
-    for (int s = 0; s < BLE_SLOT_COUNT; s++) {
-      if (!ble_slot_has(s)) {
-        set_text_if(slot_vals[s], "no sensor");
-      } else {
+    set_hidden_if(sen_rows[2], !sht_ok);
+    for (int s = 0; s < BLE_SLOT_COUNT; ++s) {
+      const int source = room_source(s);
+      bool assigned = ble_slot_has(s);
+      set_hidden_if(sen_rows[source], !assigned);
+      if (assigned) {
+        set_text_if(sen_names[s], ble_room_name(s));
         float tc;
         if (ble_slot_temp_c(s, &tc, millis())) {
           double tf = (double)tc * 9.0 / 5.0 + 32.0;
           fmt_meas_f(buf, sizeof(buf), tf, 1);
-          set_text_if(slot_vals[s], buf);
+          set_text_if(sen_vals[source], buf);
           sum_f += tf;
           n_f++;
+        } else if (ble_last_display_temp_c(s, &tc)) {
+          char last[32];
+          fmt_meas_f(last, sizeof(last), (double)tc * 9.0 / 5.0 + 32.0, 1);
+          snprintf(buf, sizeof(buf), "Last %s", last);
+          set_text_if(sen_vals[source], buf);
         } else {
-          set_text_if(slot_vals[s], "--");
+          set_text_if(sen_vals[source], "Waiting for sensor");
         }
       }
     }
-    if (n_f > 0) {
+    set_hidden_if(sen_rows[3], n_f < 2);
+    if (n_f >= 2) {
       fmt_meas_f(buf, sizeof(buf), sum_f / n_f, 1);
-      set_text_if(sen_v_avg, buf);
-    } else {
-      set_text_if(sen_v_avg, "no signal");
+      set_text_if(sen_vals[3], buf);
     }
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < BLE_SLOT_COUNT + 2; ++i)
       set_hidden_if(sen_chks[i], S.ref_source != i);
   }
   if (act == g_scr[SCR_BLESENS]) {
-    /* ---------- ROOM SENSOR picker ---------- */
-    static uint32_t ble_rows_gen = UINT32_MAX;
-    uint32_t gen = g_ble_gen;
-    if (ble_rows_gen != gen) {
-      ble_rows_gen = gen;
-      int n = ble_discovered_count();
-      if (n > BLE_DISCOVERED_MAX) n = BLE_DISCOVERED_MAX;
-      for (int i = 0; i < n; i++) {
-        const BleDiscovered *d = ble_discovered_get(i);
-        if (d) ble_shown[i] = *d;
-      }
-      ble_shown_count = n;
-    }
-    for (int s = 0; s < BLE_SLOT_COUNT; s++) {
-      char mac_str[18];
-      set_text_if(ble_slot_val[s],
-                  ble_slot_mac_str(s, mac_str, sizeof(mac_str)) ? mac_str : "none");
-      set_hidden_if(ble_slot_chks[s], ble_pick_slot != s);
-    }
-    set_hidden_if(ble_none_chk, ble_slot_has(ble_pick_slot));
+    ble_shown_count = ble_search_results(ble_shown);
     if (ble_scanning()) {
       set_text_if(ble_scan_val, "Searching...");
+    } else if (ble_scan_failed()) {
+      set_text_if(ble_scan_val, "Scan failed");
     } else if (ble_shown_count == 0) {
       set_text_if(ble_scan_val, "No sensors found");
     } else {
@@ -4120,21 +4169,20 @@ void refresh_ui(bool force) {
         continue;
       }
       set_hidden_if(ble_rows[i], false);
-      char mac_str[18];
-      ble_mac_format(ble_shown[i].mac, mac_str, sizeof(mac_str));
-      set_text_if(ble_row_mac[i], mac_str);
+      char name[BLE_SENSOR_NAME_SIZE];
+      sensor_display_name(ble_shown[i], name);
+      set_text_if(ble_row_name[i], name);
       double tf = (double)ble_shown[i].temp_c * 9.0 / 5.0 + 32.0;
       char tb[16];
       fmt_meas_f(tb, sizeof(tb), tf, 1);
-      snprintf(buf, sizeof(buf), "%s  %d%%", tb, (int)ble_shown[i].battery_pct);
+      const BleDiscovered &sensor = ble_shown[i];
+      if (sensor.name[0]) {
+        snprintf(buf, sizeof(buf), "%s  %d%%   %02X:%02X:%02X", tb, (int)sensor.battery_pct,
+                 (unsigned)sensor.mac[3], (unsigned)sensor.mac[4], (unsigned)sensor.mac[5]);
+      } else {
+        snprintf(buf, sizeof(buf), "%s  %d%%", tb, (int)sensor.battery_pct);
+      }
       set_text_if(ble_row_val[i], buf);
-      /* accent = this sensor feeds the armed room */
-      char armed_mac[18];
-      bool is_armed = ble_slot_mac_str(ble_pick_slot, armed_mac, sizeof(armed_mac)) &&
-                      strcmp(armed_mac, mac_str) == 0;
-      lv_color_t color = is_armed ? C_CYAN : C_TEXT;
-      if (!lv_color_eq(lv_obj_get_style_text_color(ble_row_mac[i], LV_PART_MAIN), color))
-        lv_obj_set_style_text_color(ble_row_mac[i], color, 0);
       sig_bars_set(ble_row_bar[i], signal_level(ble_shown[i].rssi));
     }
   }

@@ -41,12 +41,10 @@ The Nunito and Material TTFs in [`tools/fonts/`](tools/fonts/) are retained
 for font regeneration only.
 
 Display output defaults to the **esp_lcd SPI DMA** path with the
-**serialized flush** (`PANEL_FLUSH_ASYNC 0` in `src/main.cpp`,
-since build 28): one 40-line draw buffer, and `disp_flush` waits
-for its own DMA completion before returning the buffer to LVGL.
-Setting the flag to `1` restores the asynchronous flush (two
-20-line buffers, render/wire overlap; audited race-free
-2026-12-11). Neither path returns a DMA-owned buffer
+**asynchronous flush** (PANEL_FLUSH_ASYNC=1 since build 30).
+LVGL renders into one 20-line buffer while DMA owns the other.
+Set PANEL_FLUSH_ASYNC=0 for the serialized 40-line baseline.
+Neither path returns a DMA-owned buffer
 to LVGL without completion. A lost completion or ambiguous color
 submission logs the failure and restarts the panel; failure to set
 the address window before any color submission drops only that strip.
@@ -101,9 +99,7 @@ chip size 0x800000") came from raising only `board_build.flash_size`
 keys (`board_upload.flash_size`, `board_build.flash_size`,
 `board_build.partitions`) in agreement.
 
-By design this build has **no OTA and no Home Assistant link**:
-flashing is by USB and all state lives on the panel (NVS).
-Wi-Fi (since 2026-12-09) serves exactly two jobs, both in
+Panel settings and credentials live in NVS. Wi-Fi setup and weather live in
 `src/net.cpp`: provisioning from the panel screen itself
 (**Settings → Wi-Fi** — scan, pick a network, type the password
 on the panel keyboard; credentials are stored only in NVS,
@@ -132,6 +128,25 @@ schedule, but only changed keys are written. A failed key stays dirty
 for retry; changing the filter counter alone no longer writes other
 settings. The obsolete `aprof` key is left untouched for rollback.
 
+## Startup and firmware updates
+
+The panel shows startup milestones once the display is ready. After a
+different firmware image replaces a previously recorded image, the first
+successful boot shows **Finishing update**. USB flash-writing progress
+itself is shown by the upload tool on the PC.
+
+To update from a browser, open **Settings → Firmware update** on the
+panel. On a PC on the same local network, open the address displayed
+on the panel and enter the temporary password. Choose the panel's
+application firmware file, firmware.bin. Use the application image
+from the panel build or CI artifact. The merged USB image includes
+bootloader and partition data and is unsuitable for this upload.
+
+The panel shows bytes accepted for flashing, then verifies the image
+and restarts. The upload writes to the other application slot.
+The HTTP session accepts new uploads for three minutes while the
+update screen is open. It is intended for use on a trusted local network.
+
 ## Room BLE sensors
 
 The panel listens for the room sensors itself — no Home Assistant
@@ -139,34 +154,29 @@ link, no new build to add one. The sensors are Xiaomi LYWSD03MMC
 running the ATC1441 custom firmware (the same sensors the headless
 node reads with ESPHome's `atc_mithermometer`).
 
-**Flow:** **Settings → Sensors → Room sensors**. The panel runs a
-5-second passive BLE scan on entry (and on "Scan again") and lists
-every ATC sensor it hears, strongest first, with its temperature
-and battery. Tap **Nursery** or **Bedroom** at the top to arm that
-room, then tap a sensor to give it to the room; **No sensor**
-clears the room. The pick is stored in NVS (`panel` namespace,
-keys `nur_mac` / `bed_mac`, MAC as `A4:C1:38:05:9F:8D`) and
-survives reboots. Buy a sensor, put it in the room, pick it on
-the screen — the firmware never changes.
+**Flow:** **Settings → Sensors → Add sensor** opens a 12-second
+BLE search. The list uses each sensor's broadcast name and the
+last bytes of its MAC to help distinguish identical names.
+Sensors that send no name get a label such as ATC_059F8D.
+Tap a sensor, type a room name with the on-screen keyboard,
+and save. Selecting a saved sensor again lets you rename its
+room. Up to eight bindings survive reboots. Existing Nursery and
+Bedroom bindings keep their labels. To unassign a sensor, tap
+**Remove** on its row in **Sensors**.
 
-The Sensors screen shows the picked sensor's live temperature
-under Nursery / Bedroom ("no sensor" = nothing picked, "--" =
-picked but silent for 10 minutes) and the average of every
-source with a live reading. The main screen still shows the wall
-temperature (panel SHT40). A picked sensor is refreshed by a
-5-second passive scan every 60 seconds; with nothing picked the
-panel spends no radio time on BLE. Scans never start while a
-Wi-Fi scan or connect is in flight.
+The Sensors screen hides unassigned rooms. A paired sensor without
+a recent reading shows --. The wall sensor is listed when it has
+a reading, and the average is shown when at least two readings
+are available. The main screen still shows the wall temperature
+(panel SHT40). A paired sensor is refreshed by a passive scan
+every 60 seconds. Scans wait for any Wi-Fi scan or connect to finish.
 
-**Format:** service data on UUID `0x181A`, exactly 13 bytes —
-MAC (6), temperature int16 little-endian / 10, humidity %,
-battery %, battery mV int16 LE, frame counter. The parser is
-`src/ble_atc.h` (pure C++, host-tested in
-`tests/test_panel_ble.cpp`); the scan manager is
-`src/ble_sensors.{h,cpp}`. The pvvx "Custom" 15-byte format and
-BTHome are not parsed — ESPHome's `atc_mithermometer` rejects
-those too, so a sensor the node cannot read the panel cannot
-read either.
+**Format:** service data on UUID 0x181A, 13 bytes: MAC (6),
+temperature (signed big-endian tenths of °C), humidity (%),
+battery (%), battery voltage (unsigned big-endian mV), and frame
+counter. The parser in src/ble_atc.h is covered by host tests;
+the scan log reports the number of received advertisements and
+accepted ATC1441 packets. PVVX Custom and BTHome use other formats.
 
 **For later:** the future panel steering law reads its input
 from `ble_nursery_temp_c()` in `ble_sensors.h` — the picked
@@ -177,6 +187,23 @@ only in Home Assistant, the companion piece is an HA template
 sensor (`sensor.nursery_temperature`) repointed in the HA UI,
 which the panel would read over an HA API client that does not
 exist yet — that client is the missing piece, not the picker.
+
+## Menu redraws
+
+Build 30 uses normal LCD coordinates. On General, Settings and About,
+full-width partial redraws skip cells that were black and remain black.
+The mask tracks ten pixels per bit per row. A five-row block uses at
+most two windows. A narrow widget update or a failed address setup
+invalidates history for the affected rows. Full screen refreshes still
+send every pixel, including the periodic idle repaint. Compare
+[perf-menu] bytes with [perf] frames and handler times during a drag.
+Savings depend on the content and the size of each movement.
+
+Build 29's experimental ST7796U vertical scrolling is disabled after
+visible artifacts and continued stuttering. To reproduce that experiment
+only, set PANEL_FLUSH_ASYNC=0 and PANEL_HARDWARE_SCROLL=1.
+Check slow and fast drags, reversals, list endpoints, toggles after
+scrolling, and screen transitions on the physical panel.
 
 ## Validation
 

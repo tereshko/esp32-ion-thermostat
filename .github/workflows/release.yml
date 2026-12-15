@@ -1,9 +1,8 @@
 name: release
 
 # Every merge to main publishes the panel build as a GitHub
-# Release tagged build-<N>, where N is PANEL_FW_BUILD (by the
-# versioning rule in panel-fw/include/version.h, the number of
-# the PR that produced the firmware). Idempotent: if the
+# Release tagged build-<N>, where N is PANEL_FW_BUILD from
+# panel-fw/include/version.h. Idempotent: if the
 # release for the current build number already exists — a
 # docs-only or node-only merge that did not bump the panel
 # build — the workflow exits successfully without duplicating

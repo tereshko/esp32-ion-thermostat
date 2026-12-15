@@ -121,6 +121,39 @@ merges.
   Rules: tests append-only; a failing new test is a proven bug
   to report, never a test to weaken or a fix to make silently.
 
+## Next steps
+
+1. Open the panel build 30 PR. Review CI and the host-rendered frames.
+2. Flash the separate build 31 benchmark to the display panel on the
+   existing wiring at 26.7 MHz. Compare with build 30 in Settings and
+   About. Check both swipe directions, false taps, screen transitions
+   and visible artifacts. Verify BLE search, room naming and the numeric
+   keyboard on-device. Use the results to decide what to change next.
+3. After the panel is verified, take the node review items below one at
+   a time. Use the host bus emulator before testing on the live node.
+
+### Node review findings
+
+- **Expire queued writes before transmission.** A 400A or 4605 frame
+  can wait through commissioning with an old row. Recheck freshness and
+  bus health at send time. Test a queued write, a controller restart,
+  and a newer wall change before the queue resumes.
+- **Start verification after actual transmission.** Track queued, sent,
+  confirmed and expired states. A reply arriving before transmission
+  must not acknowledge the write. Verify the intended fields and test
+  early replies, mismatches and missing readback.
+- **Use monotonic time for the room sensor.** Track the last valid BLE
+  sample independently of SNTP and reject implausible readings. Expose
+  when steering is unavailable. Decide how to return control to Ion
+  without overwriting a newer manual wall change.
+- **Invalidate stale Burner Active telemetry.** After a previously
+  confirmed ON, loss of either required register must surface as
+  unknown or unavailable in Home Assistant. Test recovery as well.
+- **Replay recorded bus traffic.** Add commissioning and recovery
+  fixtures based on our available captures and the independent
+  [Gofinity replay data](https://github.com/bvarner/gofinity/tree/master/replays).
+  Keep these tests separate from live equipment.
+
 ## Node firmware — known, queued, deliberately untouched
 
 - **4608 slow-poll + cached-Wi-Fi injection — remove.** The slow poll

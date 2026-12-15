@@ -11,10 +11,10 @@
  * confirmed against ESPHome's atc_mithermometer.cpp parse_message_):
  * service data on UUID 0x181A, exactly 13 bytes:
  *   [0..5]  MAC, display order (A4:C1:38:..)
- *   [6..7]  temperature, int16 little-endian, 0.1 deg C
+ *   [6..7]  temperature, int16 big-endian, 0.1 deg C
  *   [8]     humidity, %
  *   [9]     battery, %
- *   [10..11] battery, int16 little-endian, mV
+ *   [10..11] battery, uint16 big-endian, mV
  *   [12]    frame counter (duplicate suppression; the panel does
  *           not need it — every packet refreshes the reading)
  * NOT parsed: the pvvx "Custom" 15-byte format (0.01 units) and
@@ -33,6 +33,7 @@
 #define BLE_ATC_SVC_LEN 13
 #define BLE_ATC_UUID 0x181Au
 #define BLE_DISCOVERED_MAX 8
+#define BLE_SENSOR_NAME_SIZE 25
 /* A selected sensor older than this is "no signal", not a
  * temperature: the node's steering law uses the same 900 s
  * silence guard, so the panel and the node agree on stale. */
@@ -51,6 +52,7 @@ typedef struct {
   uint8_t battery_pct;
   uint16_t battery_mv;
   uint8_t counter;
+  char name[BLE_SENSOR_NAME_SIZE];
 } BleAtcReading;
 
 /* Parse one 13-byte ATC1441 service-data payload. Plausibility
@@ -60,9 +62,9 @@ typedef struct {
 static inline bool ble_atc_parse_service_data(const uint8_t *data, size_t len,
                                               BleAtcReading *out) {
   if (!data || !out || len != BLE_ATC_SVC_LEN) return false;
-  int16_t temp_raw = (int16_t)((uint16_t)data[6] | ((uint16_t)data[7] << 8));
+  int16_t temp_raw = (int16_t)(((uint16_t)data[6] << 8) | data[7]);
   float temp_c = temp_raw / 10.0f;
-  uint16_t mv_raw = (uint16_t)((uint16_t)data[10] | ((uint16_t)data[11] << 8));
+  uint16_t mv_raw = (uint16_t)(((uint16_t)data[10] << 8) | data[11]);
   if (temp_c < -40.0f || temp_c > 85.0f) return false;
   if (data[8] > 100 || data[9] > 100) return false;
   memcpy(out->mac, data, 6);
@@ -71,6 +73,7 @@ static inline bool ble_atc_parse_service_data(const uint8_t *data, size_t len,
   out->battery_pct = data[9];
   out->battery_mv = mv_raw;
   out->counter = data[12];
+  memset(out->name, 0, sizeof(out->name));
   return true;
 }
 
@@ -97,6 +100,35 @@ static inline bool ble_atc_parse_advertisement(const uint8_t *payload, size_t le
     off += 1u + ad_len;
   }
   return false;
+}
+
+/* Complete local name (0x09) takes precedence over a shortened name
+ * (0x08). NimBLE appends the scan response to the advertising payload. */
+static inline void ble_atc_read_name(const uint8_t *payload, size_t len,
+                                     char name[BLE_SENSOR_NAME_SIZE]) {
+  memset(name, 0, BLE_SENSOR_NAME_SIZE);
+  bool shortened = false;
+  for (size_t off = 0; off + 1 < len;) {
+    const size_t size = payload[off];
+    if (!size || off + 1 + size > len) return;
+    const uint8_t type = payload[off + 1];
+    if (size > 1 && (type == 0x09 || (type == 0x08 && !shortened))) {
+      size_t n = 0;
+      while (n < size - 1 && n < BLE_SENSOR_NAME_SIZE - 1) {
+        uint8_t ch = payload[off + 2 + n];
+        if (ch < 32 || ch > 126) break;
+        ++n;
+      }
+      while (n && payload[off + 1 + n] == ' ') --n;
+      if (n) {
+        memcpy(name, payload + off + 2, n);
+        name[n] = '\0';
+        if (type == 0x09) return;
+        shortened = true;
+      }
+    }
+    off += 1 + size;
+  }
 }
 
 /* "A4:C1:38:05:9F:8D" — needs 18 bytes (17 chars + NUL). */
@@ -167,6 +199,7 @@ typedef struct {
   uint8_t battery_pct;
   int rssi;
   uint32_t last_seen_ms;
+  char name[BLE_SENSOR_NAME_SIZE];
 } BleDiscovered;
 
 typedef struct {
@@ -201,7 +234,9 @@ static inline void ble_table_upsert(BleTable *t, const BleAtcReading *r, int rss
       for (int i = 1; i < t->count; i++)
         if (t->items[i].rssi < t->items[at].rssi) at = i;
     }
+    t->items[at].name[0] = '\0';
   }
+  if (r->name[0]) memcpy(t->items[at].name, r->name, sizeof(r->name));
   memcpy(t->items[at].mac, r->mac, 6);
   t->items[at].temp_c = r->temp_c;
   t->items[at].humidity = r->humidity;

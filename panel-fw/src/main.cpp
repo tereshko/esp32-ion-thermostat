@@ -4,7 +4,7 @@
  * No ESPHome.
  * Full port of firmware/panel-ui-s3.yaml (22 screens).
  *
- * No HA / OTA: flashing is by USB, all state is local (NVS).
+ * Panel firmware can be flashed by USB or from the Wi-Fi update screen.
  * Wi-Fi exists since 2026-12-09 for exactly two jobs, both in
  * src/net.cpp: provisioning from the panel screen (credentials
  * only in NVS) and the Open-Meteo weather fetch. Sensors are
@@ -89,11 +89,13 @@
 #include <esp_heap_caps.h>
 #include <esp_memory_utils.h>
 #include <esp_partition.h>
+#include <esp_app_desc.h>
 #include <Wire.h>
 #include <Preferences.h>
 #include <lvgl.h>
 #include <math.h>
 #include "ui.h"
+#include "panel_update.h"
 #include "net.h"
 #include "ble_sensors.h"
 #include "version.h"
@@ -181,18 +183,22 @@ lv_result_t lv_mem_test_core(void) {
 #endif
 
 /* Flush mode; only meaningful with PANEL_FLUSH_ESP_LCD_DMA 1.
- * 0 (default since build 28): the serialized flush — one
+ * 0 (build 28): the serialized flush — one
  * 40-line buffer, disp_flush waits for its own DMA completion
  * before returning the buffer to LVGL. Menu/standby screens
  * do not need render/wire overlap, and serialization removes
  * every pipelining variable from the artifact hunt.
- * 1: the Build 2 async experiment — two 20-line buffers,
+ * 1 (default from build 30): asynchronous output — two 20-line buffers,
  * disp_flush_async queues each band and returns without
  * waiting, disp_flush_wait blocks on the completion semaphore
  * when LVGL reclaims the busy buffer. Audited race-free
  * 2026-12-11 (see file header); kept behind the define. */
 #ifndef PANEL_FLUSH_ASYNC
-#define PANEL_FLUSH_ASYNC 0
+#define PANEL_FLUSH_ASYNC 1
+#endif
+
+#ifndef PANEL_HARDWARE_SCROLL
+#define PANEL_HARDWARE_SCROLL 0
 #endif
 
 /* Panel tuning selection for the manual ST7796 init in
@@ -236,6 +242,8 @@ lv_result_t lv_mem_test_core(void) {
 #include "driver/spi_master.h"
 #include "driver/ledc.h"
 #include "esp_lcd_panel_io.h"
+#include "panel_scroll.h"
+#include "menu_damage.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #else
@@ -250,11 +258,11 @@ class LGFX : public lgfx::LGFX_Device {
 
 public:
   LGFX(void) {
-    { /* SPI bus: SCK 18, MOSI 21, DC 10 */
+    { /* SPI bus */
       auto cfg = _bus_instance.config();
       cfg.spi_host   = SPI2_HOST;
       cfg.spi_mode   = 0;
-      cfg.freq_write = 40000000;   /* 40 MHz: bench Dupont wiring (see header) */
+      cfg.freq_write = 40000000;
       cfg.freq_read  = 16000000;
       cfg.spi_3wire  = false;
       cfg.use_lock   = true;
@@ -266,7 +274,7 @@ public:
       _bus_instance.config(cfg);
       _panel_instance.setBus(&_bus_instance);
     }
-    { /* Panel ST7796: CS 5, RST 12, native 320x480, colors inverted on this module */
+    { /* Panel ST7796, native 320x480 */
       auto cfg = _panel_instance.config();
       cfg.pin_cs   = 5;
       cfg.pin_rst  = 12;
@@ -285,7 +293,7 @@ public:
       cfg.bus_shared = false;
       _panel_instance.config(cfg);
     }
-    { /* Backlight: GPIO11 PWM */
+    { /* Backlight PWM */
       auto cfg = _light_instance.config();
       cfg.pin_bl = 11;
       cfg.invert = false;
@@ -659,7 +667,8 @@ static void panel_set_brightness(uint8_t b) {
 }
 
 #if PANEL_FLUSH_ESP_LCD_DMA
-static bool lcd_queue_band(lv_display_t *display, const lv_area_t *area, uint8_t *data) {
+static bool lcd_queue_band(lv_display_t *display, const lv_area_t *area, uint8_t *data, bool final_piece = true) {
+  (void)final_piece;
   uint32_t pixels = lv_area_get_width(area) * lv_area_get_height(area);
   lv_draw_sw_rgb565_swap(data, pixels);
   uint8_t caset[4] = {(uint8_t)(area->x1 >> 8), (uint8_t)area->x1,
@@ -682,7 +691,7 @@ static bool lcd_queue_band(lv_display_t *display, const lv_area_t *area, uint8_t
 #if PERF_LOG
   g_lcd_band_t0 = micros();
 #if PANEL_FLUSH_ASYNC
-  g_lcd_band_is_last = lv_display_flush_is_last(display);
+  g_lcd_band_is_last = final_piece && lv_display_flush_is_last(display);
 #endif
 #endif
   (void)display;
@@ -698,37 +707,72 @@ static void lcd_wait_for_dma(void) {
 }
 
 #if PANEL_FLUSH_ASYNC
-/* Pending-transfer COUNT, not a bool (build 28 hardening): the
- * old bool was overwritten by each flush's result, which was
- * safe only because LVGL's wait-before-flush guarantee meant
- * the previous transfer was always consumed first. The count
- * plus the defensive drain below keep the semaphore accounting
- * correct even if that guarantee is ever broken by a future
- * LVGL or call-site change — a stale completion token can
- * never be mistaken for the next transfer's. */
-static int lcd_dma_pending = 0;
+// One outstanding transfer, even when a band produces several windows.
+static bool lcd_dma_pending = false;
+static menu_damage::History menu_history;
+#if PERF_LOG
+static uint32_t menu_input = 0, menu_sent = 0;
+#endif
+
+static void drain_dma() {
+  if (lcd_dma_pending) {
+    lcd_wait_for_dma();
+    lcd_dma_pending = false;
+  }
+}
 
 static void disp_flush_async(lv_display_t *display, const lv_area_t *area, uint8_t *data) {
 #if PERF_LOG
   uint32_t t0 = micros();
 #endif
-  if (lcd_dma_pending > 0) {   /* should not happen; drain, never overwrite */
-    lcd_wait_for_dma();
-    lcd_dma_pending = 0;
+  drain_dma();
+  const int h = lv_area_get_height(area);
+  const bool last = lv_display_flush_is_last(display);
+  auto *screen = lv_screen_active();
+  static bool full_redraw = false;
+  if (area->y1 == 0 && lv_area_get_width(area) == SCR_W) full_redraw = true;
+  const bool menu = screen == g_scr[SCR_SETTINGS] || screen == g_scr[SCR_ABOUT] ||
+                    screen == g_scr[SCR_MENU];
+  if (menu && area->x1 == 0 && lv_area_get_width(area) == SCR_W && h <= (int)BUF_LINES) {
+    static_assert(SCR_W == menu_damage::width && SCR_H == menu_damage::height);
+    constexpr int block = menu_damage::rows;
+    menu_damage::Rect rects[2 * ((BUF_LINES + block - 1) / block)];
+    int n = menu_history.pack(reinterpret_cast<uint16_t *>(data), area->y1, h, rects, full_redraw);
+    // Keep a real frame-completion interrupt even for a black last band.
+    if (!n && last) rects[n++] = {0, area->y1, 10, 1};
+#if PERF_LOG
+    if (!full_redraw) menu_input += SCR_W * h * 2;
+#endif
+    for (int i = 0; i < n; ++i) {
+      const auto &r = rects[i];
+      const lv_area_t window{r.x, r.y, r.x + r.w - 1, r.y + r.h - 1};
+      drain_dma();
+      lcd_dma_pending = lcd_queue_band(display, &window, data, i + 1 == n);
+      if (!lcd_dma_pending) menu_history.forget(r.y, r.h);
+      data += r.w * r.h * 2;
+#if PERF_LOG
+      if (!full_redraw && lcd_dma_pending) menu_sent += r.w * r.h * 2;
+#endif
+    }
+  } else {
+    menu_history.forget(area->y1, h);
+    lcd_dma_pending = lcd_queue_band(display, area, data);
   }
-  lcd_dma_pending = lcd_queue_band(display, area, data) ? 1 : 0;
+  if (last) full_redraw = false;
 #if PERF_LOG
   g_perf_xfer_total_us += micros() - t0;
 #endif
 }
 
-/* LVGL returns the buffer to its renderer when this callback returns. */
 static void disp_flush_wait(lv_display_t *display) {
   (void)display;
-  if (lcd_dma_pending > 0) {
-    lcd_wait_for_dma();
-    lcd_dma_pending = 0;
-  }
+#if PERF_LOG
+  uint32_t t0 = micros();
+#endif
+  drain_dma();
+#if PERF_LOG
+  g_perf_xfer_total_us += micros() - t0;
+#endif
 }
 
 #if PERF_LOG
@@ -754,8 +798,22 @@ static void disp_flush(lv_display_t *display, const lv_area_t *area, uint8_t *da
 #if PERF_LOG
   uint32_t t0 = micros();
 #endif
+#if PANEL_HARDWARE_SCROLL
+  const int32_t row_bytes = lv_area_get_width(area) * 2;
+  bool submitted = false;
+  for (int32_t y = area->y1; y <= area->y2;) {
+    const auto span = panel_scroll::map_band(y, area->y2 - y + 1);
+    const lv_area_t mapped{area->x1, span.first, area->x2, span.first + span.count - 1};
+    const bool ok = lcd_queue_band(display, &mapped, data + (y - area->y1) * row_bytes);
+    if (ok) lcd_wait_for_dma();
+    panel_scroll::band_written(span.count * row_bytes, ok);
+    submitted |= ok;
+    y += span.count;
+  }
+#else
   bool submitted = lcd_queue_band(display, area, data);
   if (submitted) lcd_wait_for_dma();
+#endif
 #if PERF_LOG
   g_perf_xfer_total_us += micros() - t0;
   if (submitted && lv_display_flush_is_last(display)) {
@@ -796,11 +854,6 @@ static void touch_read(lv_indev_t *indev, lv_indev_data_t *data) {
   (void)indev;
   uint16_t x = 0, y = 0;
 #if PANEL_FLUSH_ESP_LCD_DMA
-  /* A4: an I2C error holds the previous state and point; the
-   * press is released only after more than 5 consecutive errors
-   * (at the 10 ms read period that is ~60 ms of dead bus — a
-   * real lift-off still lands immediately via FT_NONE, which is
-   * a clean chip report, not an error). */
   static bool s_pressed = false;
   static uint16_t s_x = 0, s_y = 0;
   static uint8_t s_err = 0;
@@ -1073,7 +1126,7 @@ static void load_state(void) {
   /* circ_min is a fixed option set, not an array index. */
   nvs_clamp("ui_mode", S.ui_mode, 0, 3, 0);              /* -> Off */
   nvs_clamp("fan_mode", S.fan_mode, 0, 3, 0);            /* -> Auto */
-  nvs_clamp("ref_source", S.ref_source, 0, 3, 3);        /* -> Average (factory default) */
+  nvs_clamp("ref_source", S.ref_source, 0, BLE_SLOT_COUNT + 1, 3);
   nvs_clamp("time_auto", S.time_auto, 0, 1, 1);          /* -> Auto (internet) */
   nvs_clamp("time_12h", S.time_12h, 0, 1, 1);            /* -> 12-hour */
   nvs_clamp("units_c", S.units_c, 0, 1, 0);              /* -> Fahrenheit */
@@ -1358,23 +1411,6 @@ void setup(void) {
                 (unsigned)flash_layout_mb(),
                 (unsigned)(ESP.getPsramSize() / (1024 * 1024)));
 
-  load_state();
-  validate_state();
-  Serial.printf("[panel-fw][cp] state loaded\n");
-
-  /* Radio (2026-12-09): loads the stored network + ZIP from
-   * its own NVS namespace and starts the auto-connect if a
-   * network is stored. net_loop() polls the machine from
-   * loop(); the UI only reads net.cpp's globals. */
-  net_init();
-  clock_set_source_auto(S.time_auto != 0);
-  Serial.printf("[panel-fw][cp] net ready\n");
-
-  /* Room BLE sensors (2026-12-12): loads the picked Nursery /
-   * Bedroom sensor MACs from NVS and starts the BLE stack.
-   * Passive scans only; ble_loop() below paces them. */
-  ble_init();
-
 #if PANEL_FLUSH_ESP_LCD_DMA
   bl_ledc_init();                        /* GPIO11 PWM ready, duty 0 until panel init */
   ft6336_init();                         /* touch: raw FT6336 on Wire (SDA 8, SCL 9) */
@@ -1385,15 +1421,10 @@ void setup(void) {
   tft.setRotation(0);                    /* portrait 320x480, connector on top.
                                           * If the panel comes up rotated 180 deg,
                                           * this becomes setRotation(2) — one digit. */
-  tft.setBrightness(217);                /* 85% until the engine takes over */
+  tft.setBrightness(0);                  /* first frame is drawn before lighting */
   Serial.printf("[panel-fw] panel %ldx%ld rotation %d\n",
                 (long)tft.width(), (long)tft.height(), tft.getRotation());
 #endif
-
-  wire1_begin();                         /* aux bus: SHT40 + TSL2591 */
-  tsl_probe();
-  Serial.printf("%s\n", g_tsl_ok ? "[panel-fw][cp] aux bus ready"
-                                  : "[panel-fw][cp] aux bus ready (TSL2591 absent)");
 
   lv_init();
   lv_tick_set_cb(tick_millis_cb);
@@ -1461,19 +1492,49 @@ void setup(void) {
   lv_display_set_buffers(g_disp, buf1, NULL, SCR_W * BUF_LINES * 2, LV_DISPLAY_RENDER_MODE_PARTIAL);
 #endif
 
+  // Record the running image only after startup finishes so an interrupted
+  // first boot still shows the update screen on the next attempt.
+  const auto &image_id = esp_app_get_description()->app_elf_sha256;
+  uint8_t previous_image[sizeof(image_id)] = {};
+  bool known_image = false;
+  if (prefs.begin("panel", true)) {
+    known_image = prefs.getBytesLength("boot_image") == sizeof(previous_image) &&
+                  prefs.getBytes("boot_image", previous_image, sizeof(previous_image)) ==
+                      sizeof(previous_image);
+    prefs.end();
+  }
+  const bool new_firmware = known_image && memcmp(previous_image, image_id, sizeof(image_id)) != 0;
+  startup_screen_show(new_firmware);
+  startup_screen_progress(20, "Loading settings");
+  S.bright_cur = 217.0f / 255.0f;
+  panel_set_brightness(217);
+
+  load_state();
+  validate_state();
+  Serial.printf("[panel-fw][cp] state loaded\n");
+
+  startup_screen_progress(35, "Starting Wi-Fi and Bluetooth");
+  net_init();
+  clock_set_source_auto(S.time_auto != 0);
+  Serial.printf("[panel-fw][cp] net ready\n");
+  ble_init();
+
+  startup_screen_progress(50, "Checking sensors");
+  wire1_begin();
+  tsl_probe();
+  Serial.printf("%s\n", g_tsl_ok ? "[panel-fw][cp] aux bus ready"
+                                  : "[panel-fw][cp] aux bus ready (TSL2591 absent)");
+
   lv_indev_t *indev = lv_indev_create();
   lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
   lv_indev_set_read_cb(indev, touch_read);
-  lv_indev_set_scroll_limit(indev, 14);  /* YAML v7 touch scroll threshold */
-  /* A4: sample the touch at 100 Hz (the read timer otherwise
-   * inherits LV_DEF_REFR_PERIOD = 16 ms, which is also the
-   * display refresh period — that one stays 16). A denser sample
-   * stream crosses the 14 px scroll limit inside a press cycle
-   * instead of letting a fast flick end as a phantom tap. */
+  lv_indev_set_scroll_limit(indev, 14);
   lv_timer_set_period(lv_indev_get_read_timer(indev), 10);
 
   Serial.printf("[panel-fw][cp] display+buffers+indev ready, building screens\n");
-  if (!build_all_screens()) {
+  startup_screen_progress(60, "Preparing screens");
+  if (!build_all_screens(true)) {
+    startup_screen_progress(60, "Startup failed. Restarting...");
     /* A missing screen would crash or strand the UI later; stop
      * here with the failing screen already named by the builder.
      * Restart rather than hang (B4 closure, 2026-12-07): a hung
@@ -1486,10 +1547,25 @@ void setup(void) {
     ESP.restart();
   }
   Serial.printf("[panel-fw][cp] all screens built\n");
+#if PANEL_FLUSH_ESP_LCD_DMA && !PANEL_FLUSH_ASYNC && PANEL_HARDWARE_SCROLL
+  panel_scroll::attach(g_disp, g_io, g_settings_scroll_list, g_about_scroll_list);
+#endif
+  startup_screen_progress(100, "Ready");
+  delay(180);
   lv_screen_load(g_scr[SCR_MAIN]);
+  startup_screen_remove();
   Serial.printf("[panel-fw][cp] main screen loaded\n");
   refresh_ui(true);
   Serial.printf("[panel-fw][cp] first refresh done\n");
+  if (!known_image || new_firmware) {
+    if (prefs.begin("panel", false)) {
+      if (prefs.putBytes("boot_image", image_id, sizeof(image_id)) != sizeof(image_id))
+        Serial.println("[panel-fw] Could not save boot image ID");
+      prefs.end();
+    } else {
+      Serial.println("[panel-fw] Could not open NVS for boot image ID");
+    }
+  }
   backlight_tick();
   Serial.printf("[panel-fw] UI ready, free heap %u, free psram %u\n",
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
@@ -1509,6 +1585,9 @@ void loop(void) {
   uint32_t hdl_t0 = micros();
 #endif
   uint32_t wait_ms = lv_timer_handler();
+#if PANEL_FLUSH_ESP_LCD_DMA && !PANEL_FLUSH_ASYNC && PANEL_HARDWARE_SCROLL
+  panel_scroll::report(now);
+#endif
 #if PERF_LOG
 #if PANEL_FLUSH_ESP_LCD_DMA && PANEL_FLUSH_ASYNC
   disp_async_perf_pump();       /* async: frame completions land in the ISR; record them here, in task context */
@@ -1524,6 +1603,13 @@ void loop(void) {
   if (rnd_us > g_perf_win_rnd_max) g_perf_win_rnd_max = rnd_us;
   if (now - t_perf >= 5000) {
     t_perf = now;
+#if PANEL_FLUSH_ESP_LCD_DMA && PANEL_FLUSH_ASYNC
+    if (menu_input) {
+      Serial.printf("[perf-menu] %u / %u bytes sent (partial menu redraws)\n",
+                    (unsigned)menu_sent, (unsigned)menu_input);
+      menu_sent = menu_input = 0;
+    }
+#endif
     Serial.printf("[perf] 5s: xfer avg %u us max %u us (%u bands), handler avg %u us max %u us (%u calls), render avg %u us max %u us, frames %u\n",
                   g_perf_win_bands ? (unsigned)(g_perf_win_xfer_sum / g_perf_win_bands) : 0,
                   (unsigned)g_perf_win_xfer_max, (unsigned)g_perf_win_bands,
@@ -1546,6 +1632,7 @@ void loop(void) {
    * connect polls plus the 30-minute fetch cadence. Runs
    * every pass; each pass does at most one short step. */
   net_loop();
+  panel_update_loop(lv_screen_active() == g_scr[SCR_UPDATE]);
 
   /* BLE room sensors: merge scan results, pace refresh scans.
    * Runs every pass; a scan only starts when the Wi-Fi radio
@@ -1636,7 +1723,8 @@ void loop(void) {
 
   /* idle 60 s -> standby (YAML lvgl on_idle) */
   if (g_disp && lv_display_get_inactive_time(g_disp) > 60000
-      && lv_screen_active() != g_scr[SCR_STANDBY]) {
+      && lv_screen_active() != g_scr[SCR_STANDBY]
+      && lv_screen_active() != g_scr[SCR_UPDATE]) {
     go(SCR_STANDBY);
   }
 
