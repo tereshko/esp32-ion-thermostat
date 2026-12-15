@@ -103,62 +103,75 @@ void pin_code_save(const char *code) {
   g_pin_code[sizeof(g_pin_code) - 1] = '\0';
 }
 
-/* ---- ble stubs (harness only) ----
- * The firmware's ble_sensors.cpp needs the radio; the harness
- * defines the same API with canned data so the picker screen
- * can be framed: two discovered ATC sensors (the owner's Room
- * 1 / Room 2 MACs), Nursery picked, Bedroom empty. */
+/* Host fixtures for the BLE search, assignment and sensor screens. */
 uint32_t g_ble_gen = 1;
 namespace {
-BleDiscovered ble_stub_list[2] = {
-    {{0xA4, 0xC1, 0x38, 0x05, 0x9F, 0x8D}, 21.6f, 50, 92, -58, 1000},
-    {{0xA4, 0xC1, 0x38, 0x7E, 0x9D, 0xD2}, 19.4f, 48, 87, -71, 1000},
+const BleDiscovered demo_sensors[] = {
+    {{0x02, 0, 0, 0, 0, 1}, 21.6f, 50, 92, -58, 1000, "ATC_000001"},
+    {{0x02, 0, 0, 0, 0, 2}, 19.4f, 48, 87, -71, 1000, "ATC_000002"},
 };
-uint8_t ble_stub_slot_mac[BLE_SLOT_COUNT][6] = {{0xA4, 0xC1, 0x38, 0x05, 0x9F, 0x8D},
-                                                {0, 0, 0, 0, 0, 0}};
-bool ble_stub_slot_set[BLE_SLOT_COUNT] = {true, false};
+struct DemoRoom {
+  uint8_t mac[6];
+  char name[BLE_ROOM_NAME_SIZE];
+};
+DemoRoom demo_rooms[BLE_SLOT_COUNT] = {{{0x02, 0, 0, 0, 0, 1}, "Nursery"}};
 }  // namespace
+
 void ble_init(void) {}
 void ble_loop(uint32_t) {}
 void ble_request_scan(void) {}
 bool ble_scanning(void) { return false; }
-int ble_discovered_count(void) { return 2; }
-const BleDiscovered *ble_discovered_get(int i) {
-  if (i < 0 || i >= 2) return nullptr;
-  return &ble_stub_list[i];
+bool ble_scan_failed(void) { return false; }
+
+int ble_search_results(BleDiscovered *out) {
+  std::memcpy(out, demo_sensors, sizeof(demo_sensors));
+  return sizeof(demo_sensors) / sizeof(demo_sensors[0]);
 }
+
 bool ble_slot_has(int slot) {
-  return slot >= 0 && slot < BLE_SLOT_COUNT && ble_stub_slot_set[slot];
+  return slot >= 0 && slot < BLE_SLOT_COUNT && !ble_mac_is_zero(demo_rooms[slot].mac);
 }
-bool ble_slot_mac_str(int slot, char *buf, size_t n) {
+const char *ble_room_name(int slot) {
+  return ble_slot_has(slot) ? demo_rooms[slot].name : "";
+}
+int ble_room_slot(const uint8_t mac[6]) {
+  for (int slot = 0; slot < BLE_SLOT_COUNT; ++slot)
+    if (ble_slot_has(slot) && ble_mac_equal(mac, demo_rooms[slot].mac)) return slot;
+  return -1;
+}
+BleRoomResult ble_assign(const uint8_t mac[6], const char *room) {
+  if (!room[0]) return BLE_ROOM_EMPTY;
+  if (std::strlen(room) >= BLE_ROOM_NAME_SIZE || ble_mac_is_zero(mac))
+    return BLE_ROOM_SAVE_FAILED;
+  int slot = ble_room_slot(mac);
+  if (slot < 0) {
+    slot = 0;
+    while (slot < BLE_SLOT_COUNT && ble_slot_has(slot)) ++slot;
+    if (slot == BLE_SLOT_COUNT) return BLE_ROOM_FULL;
+  }
+  std::memcpy(demo_rooms[slot].mac, mac, 6);
+  std::strcpy(demo_rooms[slot].name, room);
+  ++g_ble_gen;
+  return BLE_ROOM_SAVED;
+}
+bool ble_clear(int slot) {
   if (!ble_slot_has(slot)) return false;
-  ble_mac_format(ble_stub_slot_mac[slot], buf, n);
+  demo_rooms[slot] = {};
+  ++g_ble_gen;
   return true;
 }
-void ble_assign(int slot, const uint8_t mac[6]) {
-  if (slot < 0 || slot >= BLE_SLOT_COUNT || !mac) return;
-  std::memcpy(ble_stub_slot_mac[slot], mac, 6);
-  ble_stub_slot_set[slot] = true;
-  g_ble_gen++;
-}
-void ble_clear(int slot) {
-  if (slot < 0 || slot >= BLE_SLOT_COUNT) return;
-  std::memset(ble_stub_slot_mac[slot], 0, 6);
-  ble_stub_slot_set[slot] = false;
-  g_ble_gen++;
-}
-bool ble_slot_temp_c(int slot, float *temp_c, uint32_t) {
-  if (!ble_slot_has(slot) || !temp_c) return false;
-  for (int i = 0; i < 2; i++) {
-    if (ble_mac_equal(ble_stub_list[i].mac, ble_stub_slot_mac[slot])) {
-      *temp_c = ble_stub_list[i].temp_c;
+bool ble_last_display_temp_c(int slot, float *temp_c) {
+  if (!temp_c || !ble_slot_has(slot)) return false;
+  for (const auto &reading : demo_sensors) {
+    if (ble_mac_equal(reading.mac, demo_rooms[slot].mac)) {
+      *temp_c = reading.temp_c;
       return true;
     }
   }
   return false;
 }
-bool ble_nursery_temp_c(float *temp_c, uint32_t now_ms) {
-  return ble_slot_temp_c(BLE_SLOT_NURSERY, temp_c, now_ms);
+bool ble_slot_temp_c(int slot, float *temp_c, uint32_t) {
+  return ble_last_display_temp_c(slot, temp_c);
 }
 
 static const auto kStart = std::chrono::steady_clock::now();
@@ -344,8 +357,8 @@ int main(int argc, char **argv) {
   g_wifi_rssi = connected.rssi;
   if (!render_screen(SCR_WIFI, out_dir + "/wifi_connected.png")) return 29;
   if (!render_screen(SCR_WIFINETS, out_dir + "/wifinets.png")) return 28;
-  /* Room sensor picker (2026-12-12): the stub scan found the
-   * two room sensors, Nursery is picked, Bedroom is empty. */
+  /* The host scan finds two sensors and one is assigned to Nursery. */
+  if (!render_screen(SCR_SENSORS, out_dir + "/sensors.png")) return 44;
   if (!render_screen(SCR_BLESENS, out_dir + "/blesens.png")) return 43;
   /* Clock frames (2026-12-11): standby invalid, then a fixed
    * 19:05 wall time in 12-hour (AM/PM group) and 24-hour, and

@@ -21,7 +21,7 @@ struct PanelState {
   int profiles_on;
   int prof_edit;      /* runtime: 0 Day 1 Evening 2 Night */
   int vac_on, vac_days, vac_h, vac_c;
-  int ref_source;     /* 0 Nursery 1 Bedroom 2 Wall 3 Average */
+  int ref_source;     /* 0-1 rooms, 2 wall, 3 average, 4+ more rooms */
   float bright_man;
   int bright_auto;
   float bright_cur;   /* runtime: currently applied backlight 0..1 */
@@ -73,11 +73,17 @@ enum ScrIdx {
   SCR_TIME,
   /* Room BLE sensors (2026-12-12): scan list + slot picker.
    * Appended last for the same reason. */
-  SCR_BLESENS, SCR_COUNT
+  SCR_BLESENS, SCR_BLEASSIGN, SCR_UPDATE, SCR_COUNT
 };
 extern lv_obj_t *g_scr[SCR_COUNT];
+extern lv_obj_t *g_settings_scroll_list, *g_about_scroll_list;
 
-bool build_all_screens(void);   /* false: a screen failed to build — caller halts */
+bool build_all_screens(bool show_progress = false);
+void startup_screen_show(bool new_firmware);
+void startup_screen_progress(int percent, const char *stage);
+void startup_screen_remove(void);
+void update_screen_session(const char *address, const char *password);
+void update_screen_progress(int percent, const char *stage, bool draw_now = false);
 void go(int idx);                 /* request a screen change (load is deferred) */
 void nav_pump(void);              /* loop(): arm a queued screen change for the next handler pass */
 void refresh_ui(bool force);      /* port of the YAML refresh_ui script */
