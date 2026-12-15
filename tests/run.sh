@@ -32,10 +32,17 @@ mkdir -p build
   test_panel_ble.cpp \
   test_panel_scroll.cpp \
   test_panel_touch.cpp \
+  test_panel_touch_regressions.cpp \
   test_panel_reference.cpp \
   -o build/run_tests
 
 ./build/run_tests
+
+# Compile the real BLE sensor service against host substitutes for the ESP32 APIs.
+"$CXX" -std=c++17 -O1 -Wall -Wextra -Ipanel_ble_fakes \
+  test_main.cpp test_panel_ble_service.cpp ../panel-fw/src/ble_sensors.cpp \
+  -o build/run_panel_ble_service
+./build/run_panel_ble_service
 
 # Optional: use the same cJSON release as the ESP32 SDK.
 if [ -n "${CJSON_SOURCE_DIR:-}" ]; then
