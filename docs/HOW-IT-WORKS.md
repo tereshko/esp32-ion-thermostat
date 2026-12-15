@@ -215,21 +215,43 @@ cycle. The production rules the node firmware enforces:
   interface, so the write-core cannot check it — the eight enforced
   guards are the complete set in firmware-history/PHASE5 §2.
 - Always read-modify-write the full 35-byte image; never write a
-  partial table.
+  partial table. Only exact 35-byte rows are written (F1): a short
+  row is refused, never padded — the wall would zero-fill what a
+  short frame does not cover — and a long row is refused, never
+  truncated. Before any RMW the cached base row is validated (R4):
+  exactly 35 bytes, no embedded valid frame (a glued frame,
+  upstream infinitesp #48), and every structured byte in range
+  (comfort setpoints 40–99 °F, fan 0–3, SYSCTRL mode 0–4). A row
+  that fails is refused with a log line, never repaired; the next
+  poll refreshes the cache.
 - Guard the pair: cool ≥ heat + 3 °F (checked when a write changes
   the pair; a fan-only write skips it); equal values are a no-op;
   the cached image must be ≤90 s old (a dedicated poll re-reads
   the row every 45 s); a global 10 s write rate limit; and the
   queued row is verified against the next real 400A reply — this
   dialect has no write ACK, so a mismatch is logged, not hidden.
+  The verification compares only the bytes the write changed, and
+  a row write goes out exactly once and is repeated only on a
+  mismatch (R2), at most once per 45 s per row. Guards are
+  re-checked at the moment of transmission (F3): a queued write
+  whose queue age or bus health went stale while it waited is
+  dropped at TX, never sent on a stale verdict — the queue-age
+  ceiling is 30 s. A base row is never discarded for missed polls
+  (F4): the old 5-miss exemption is gone, so a silent bus cannot
+  strand the row.
 - All writes go through a single write-core, and only while the bus is
   demonstrably healthy (a real thermostat reply seen within 60 s).
+  The diagnostic `REG?` command never interrupts an in-progress
+  poll or write (F5): it waits for the bus to be free.
 - Around the writes: a slow poll walks the secondary tables **one
   table per 31 s tick** (never a burst), all node-initiated traffic
   pauses for **180 s after any 0x1F discovery frame** (the
   thermostat's commissioning sequence is timing-sensitive — the
   holdoff rationale is in the component source), and the node's
   clock is SNTP-disciplined so capture timestamps stay honest.
+  The write-core's cache and queue timestamps are 64-bit
+  monotonic (F2): the old 32-bit `millis()` stamps made a stale
+  row look fresh again after 49.7 days of uptime.
 
 **A hard-won lesson.** The stock upstream climate component exposes
 six-plus live write paths into the dead SAM mirror, spawns entities the
@@ -406,8 +428,20 @@ node build; `firmware/home-assistant.yaml` is its HA package.
   two HA numbers since PR #29 ("Nursery On/Off Offset °F",
   defaults 0.7 / 0.3; a set that would invert the hysteresis is
   rejected). Inert when the sensor is stale (>900 s) — no writes
-  without fresh data. Switching the control off writes the manual
-  setpoint(s) back from the target once, mode-aware (PR #23).
+  without fresh data — and inert when the reading is outside
+  −10…50 °C (B7, 2026-12-15: discarded as invalid, law silent
+  exactly as if there were no temperature). Every 30 s tick
+  publishes why it did or did not move the pair on the
+  diagnostic "Steering Status" text sensor (R1: `ok` / `off` /
+  `BLE stale N s` / `BLE out of range` / `clock unsynced` /
+  `NaN` / `row cache stale` / `write refused`), logs every early
+  return, and the boot log states the restored steering state
+  (`steering = ON/OFF (restore)`). The last ~200 `steering` /
+  `InfinitESP` log lines sit in a RAM ring buffer (~23.4 KiB)
+  and replay to the log on the diagnostic "Dump Log" button
+  (R7), so a silent exit can be read after the fact. Switching
+  the control off writes the manual setpoint(s) back from the
+  target once, mode-aware (PR #23).
   (The phase-4/phase-5 gradient form — manual bytes nudged toward
   the room target, step clamped to ±6 °F per tick — is superseded
   since 2026-12-01: this thermostat serves no wall temperature to
@@ -420,6 +454,11 @@ node build; `firmware/home-assistant.yaml` is its HA package.
   (default 6 h) *and* the manual pair sits outside the safe band
   (heat 60–72 °F, cool 74–85 °F), the node writes the safe pair
   68/78 °F once and waits. Never fires before the first heartbeat.
+  While nursery steering is live (switch on, sensor reading
+  usable) the dead-man stands down — steering owns the pair (R3);
+  standing down does not spend the once-per-outage shot. The
+  outage counts as handled only once the wall serves 68/78 on a
+  poll read-back (R2): a queued write is not proof.
 - HA side: Day/Evening/Night profiles (10:00 / 17:30 / 00:00), hold
   modes (Schedule / Temporary / Permanent / Vacation with a 55/85 °F
   vacation pair), a 5-minute heartbeat, node-offline alert, and a
@@ -452,6 +491,24 @@ Heat Stage", "Blower RPM" and "Airflow CFM" sensors. The node
 firmware version is now 35 (`kNodeFwVersion`). The live node has
 **not** been flashed with any of PR #23 / #29 / #31 / #35 yet; the
 owner plans the OTA flash.
+
+*Update (2026-12-15):* the combined node release — core fixes
+F1–F5 (exact 35-byte rows, 64-bit clock, TX-time verdict,
+poll-miss exemption, REG? bus-busy gate), B7 nursery-sensor
+plausibility bounds (−10…50 °C, discard = law silent), steering
+visibility (R1 status sensor + per-exit logs + boot line), readback
+repeats (R2: one frame, repeat only on VERIFY MISMATCH, ≤1 per
+45 s), dead-man vs steering exclusion (R3), glued-frame RMW
+validation (R4), the `bus_jsonl.uart_id` config guard (R6), the
+~200-line log ring buffer with the "Dump Log" button (R7), and
+PTY/replay shell tests (R8). The two F1 test replacements
+(short/overlong rows are now *refused*, not written/accepted)
+are spec changes approved by the owner as part of this package.
+Panel untouched (`PANEL_FW_BUILD` unchanged); the B7 panel
+fallback stays on hold per the owner. The live node has **not**
+been flashed with this release yet — one OTA flash after the
+merge, then the 2026-12-12 no-heat check in
+`docs/UPDATE-CHECKLIST.md` §4 decides C1.
 
 ## 12. What is still unknown (data, not code)
 

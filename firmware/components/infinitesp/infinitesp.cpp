@@ -3,6 +3,9 @@
 #include "esphome/components/sensor/sensor.h"
 #include "esphome/components/time/real_time_clock.h"
 #include "esphome/components/binary_sensor/binary_sensor.h"
+#ifdef USE_LOGGER
+#include "esphome/components/logger/logger.h"
+#endif
 
 #include <algorithm>
 #include <cinttypes>
@@ -103,13 +106,23 @@ static const uint16_t COMFORT_ROW_LAST = 0x4011;
 // in the header (DISCOVERY_HOLDOFF_MS) so the inline
 // commissioning_holdoff_active_() helper can see it.
 
-// Write retransmit delay. Each WRITE is re-sent once after this interval to
-// ride through sporadic drops. Must stay <= PENDING_SETPOINT_WINDOW_MS/2
+// Write retransmit delay. A queued WRITE is re-sent after this
+// interval, up to WRITE_ATTEMPTS total sends, to ride through
+// sporadic drops — EXCEPT the guarded row writes (400A / 4605, R2):
+// those go out exactly once, because this dialect has no write ACK
+// and a blind repeat cannot tell a landed write from a lost one.
+// A row write is repeated ONLY when the next poll reply proves it
+// did not land (VERIFY MISMATCH), at most once per 45 s per row
+// (queue_verify_repeat_()).
+// Must stay <= PENDING_SETPOINT_WINDOW_MS/2
 // (climate entity overlay) so a retransmit lands inside the newest change's
 // overlay window — keeps the last-sent value winning on the bus and the UI
 // free of snapback under rapid changes.
 static const uint32_t RETRANSMIT_DELAY_MS = 4000;
 // Total sends per queued WRITE frame (primary + retries), bus-idle gated.
+// Applies to the unguarded writes only (3B02 mode, 3B03, ...). A guarded
+// row write (400A / 4605) is enqueued with zero retries — sent once —
+// and repeats only on a VERIFY MISMATCH (R2); see send_write_frame_().
 static const uint8_t WRITE_ATTEMPTS = 3;
 // Grace after the final mode-write attempt before checking the served
 // stagmode nibble: the 3B0E ACK is receipt, not adoption. Two fast-poll
@@ -117,6 +130,23 @@ static const uint8_t WRITE_ATTEMPTS = 3;
 static const uint32_t MODE_ADOPT_VERIFY_MS = 10000;
 
 void InfinitESPComponent::setup() {
+  // Log ring (R7, 2026-12-15): capture the recent `steering` /
+  // `InfinitESP` log lines into the RAM ring so the HA "Dump Log"
+  // button can replay them after the fact. Registered first so the
+  // version lines below are already captured. The callback only
+  // fires when the build defines USE_LOG_LISTENERS — in this
+  // firmware the `api:` component always requests a listener slot,
+  // so it is defined; if `api:` were ever removed, registration
+  // silently becomes a no-op and the ring stays empty (the dump
+  // then says so instead of printing stale lines).
+#ifdef USE_LOGGER
+  if (logger::global_logger != nullptr) {
+    logger::global_logger->add_log_callback(
+        this, [](void *self, uint8_t level, const char *tag, const char *message, size_t message_len) {
+          static_cast<InfinitESPComponent *>(self)->on_log_ring_(level, tag, message, message_len);
+        });
+  }
+#endif
   ESP_LOGI("InfinitESP", "InfinitESP v%s build %s %s", INFINITESP_VERSION, __DATE__, __TIME__);
   ESP_LOGI("InfinitESP", "SAM Address=0x%02X", sam_address_);
   if (zc_enabled())
@@ -197,7 +227,41 @@ void InfinitESPComponent::setup() {
 #endif
 }
 
+void InfinitESPComponent::on_log_ring_(uint8_t level, const char *tag, const char *message,
+                                      size_t message_len) {
+  // Runs inside the logger's log call: never log from here (it would
+  // recurse into this same callback) and never allocate. The tag
+  // filter lives in LogRing::push, so nothing here can forget it.
+  log_ring_.push(level, tag, message, message_len);
+}
+
+void InfinitESPComponent::dump_log_ring() {
+  // R7: the dump is the whole point of the ring — the 2026-12-12
+  // 03:47 no-heat incident could not be diagnosed because the log
+  // lines that explain a silent steering exit were gone by morning.
+  // Pressing the HA "Dump Log" button replays the ring to the
+  // console, oldest first, so the lines can be copied out. The
+  // dump's own lines carry tag "log_ring", which the ring does not
+  // capture, so the dump never feeds itself. A push landing
+  // mid-dump (a log line from another task) can at worst duplicate
+  // or skip one line — see LogRing::oldest — never corrupt memory.
+  const size_t n = log_ring_.size();
+  ESP_LOGI("log_ring", "--- log dump: %u of last %u steering/InfinitESP lines, oldest first ---",
+           (unsigned) n, (unsigned) infinitesp_core::kLogRingCapacity);
+  if (n == 0) {
+    ESP_LOGI("log_ring", "(ring empty — nothing captured since boot; lines before setup are not kept)");
+  }
+  for (size_t i = 0; i < n; i++) {
+    const char *line = log_ring_.oldest(i);
+    if (line != nullptr)
+      ESP_LOGI("log_ring", "%s", line);
+  }
+  ESP_LOGI("log_ring", "--- end of log dump ---");
+}
+
 void InfinitESPComponent::loop() {
+  now64_();  // keep the 64-bit clock's wrap detection running (N6)
+
   // Publish the firmware version to the (optional) version text sensor once.
   if (version_text_sensor_ != nullptr && !version_published_) {
     version_text_sensor_->publish_state(INFINITESP_VERSION);
@@ -380,6 +444,26 @@ void InfinitESPComponent::loop() {
       PendingRetransmit r = *due;
       pending_retransmits_.erase(due);
       uint16_t rk = r.payload.size() >= 3 ? (uint16_t) ((r.payload[1] << 8) | r.payload[2]) : 0;
+      // N2/N4: a guarded row write was validated at enqueue, but the bus-idle
+      // gate / install holdoff can delay it. Re-check bus health (and the
+      // queue age for the first send) at TX; never push a stale row snapshot
+      // onto the wall or retransmit into a dead bus.
+      bool drop_write = false;
+      if (r.dst == ADDR_THERMOSTAT &&
+          (rk == REG_TSTAT_SYSCTRL || (rk >= COMFORT_ROW_FIRST && rk <= COMFORT_ROW_LAST))) {
+        const uint64_t queued_age_ms = now64_() - r.queued_ms;
+        const uint32_t reply_age_ms = get_tstat_reply_age_ms();
+        const infinitesp_core::WriteTxVerdict verdict = infinitesp_core::write_tx_verdict(
+            r.sent, queued_age_ms, reply_age_ms, WRITE_TX_MAX_QUEUE_AGE_MS, BUS_HEALTH_MAX_REPLY_AGE_MS);
+        if (verdict != infinitesp_core::WriteTxVerdict::kSend) {
+          drop_write = true;
+          ESP_LOGW("InfinitESP", "TX WRITE %04X dropped: %s (queued %u s, last thermostat reply %u s ago)", rk,
+                   verdict == infinitesp_core::WriteTxVerdict::kDropStale ? "queued too long, row snapshot stale"
+                                                                           : "bus unhealthy",
+                   (unsigned) (queued_age_ms / 1000), (unsigned) (reply_age_ms / 1000));
+        }
+      }
+      if (!drop_write) {
     ESP_LOGI("InfinitESP", "TX WRITE %04X (retries left %" PRIu8 ", %zu queued)",
              rk, r.attempts_left, pending_retransmits_.size());
     // Arm the deferred adoption check on every mode-write send (3B02 writes
@@ -399,6 +483,7 @@ void InfinitESPComponent::loop() {
         pending_retransmits_.push_back(r);
       }
       retransmit_sent = true;
+      }
     }
   }
 
@@ -585,7 +670,9 @@ void InfinitESPComponent::loop() {
   // Diagnostic workbench service pass (SCAN? engine, REG? mailbox TX,
   // REG! write drain). Same gates as the pollers; discovery and the metric
   // poll pause while a scan runs so 0x93-seat frames are unambiguous.
-  if (!discovery_holdoff && bus_idle_ms > 50)
+  // Same-iteration gate as the pollers: no REG?/REG! TX right behind a poll or
+  // a write drain that already used the bus this iteration.
+  if (!discovery_holdoff && bus_idle_ms > 50 && !fast_poll_sent && !retransmit_sent && !tstat_slow_sent)
     diag_service_(now, bus_idle_ms, discovery_holdoff);
 
   // ZC sensor staleness fallback: check every 10s
@@ -1226,8 +1313,23 @@ void InfinitESPComponent::send_write_frame_(uint8_t dst, uint8_t dst_bus,
   // immediate send here collides with the thermostat's post-reply window
   // after a preceding frame; the 2026-09-10 capture shows a 3B02 mode write
   // lost exactly that way, twice (primary + its one retry).
+  // R2: a guarded row write (400A comfort row, 4605 SYSCTRL) is sent
+  // exactly once — zero retries. The wall answers no write ACK, so a
+  // blind repeat cannot tell a landed write from a lost one: it
+  // would re-assert bytes the wall may already hold, and on a lost
+  // frame it only triples the bus traffic. The only repeat is the
+  // read-back one: when the next poll reply proves the written bytes
+  // did not land (VERIFY MISMATCH), queue_verify_repeat_() re-queues
+  // the row, at most once per 45 s. Every other write keeps its
+  // WRITE_ATTEMPTS sends.
+  uint8_t attempts = (uint8_t) (WRITE_ATTEMPTS - 1);
+  if (payload.size() >= 3) {
+    uint16_t reg_key = (uint16_t) ((payload[1] << 8) | payload[2]);
+    if (reg_key == REG_TSTAT_SYSCTRL || (reg_key >= COMFORT_ROW_FIRST && reg_key <= COMFORT_ROW_LAST))
+      attempts = 0;
+  }
   pending_retransmits_.push_back({dst, dst_bus, FUNC_WRITE, payload, millis(),
-                                   (uint8_t) (WRITE_ATTEMPTS - 1)});
+                                   attempts, false, now64_()});
   zero_echoed_hold_durations_(pending_retransmits_.back().payload);
 }
 
@@ -1406,54 +1508,122 @@ void InfinitESPComponent::handle_reply_() {
   // thermostat may refresh it (never our own transmissions or
   // write-through cache updates).
   if (current_frame_.src == ADDR_THERMOSTAT)
-    last_tstat_reply_ms_ = last_reply_time_;
+    last_tstat_reply_ms_ = now64_();
 
   // Store under the source device's address and notify
   if (current_frame_.payload.size() > 3) {
     std::vector<uint8_t> data(current_frame_.payload.begin() + 3, current_frame_.payload.end());
     store_register_(current_frame_.src, reg_key, data);
 
-    // Post-write verification: this dialect has no write ACK, so the
+    // Post-write verification (R2): this dialect has no write ACK, so the
     // first real comfort-row reply after a queued write is compared
-    // against the row that write intended. A mismatch means the wall
-    // did not adopt the row as written (edited at the wall, manual
-    // slot re-seeded from a profile, write lost) — log it loudly.
+    // against the BYTES that write changed (comfort_verify_mask_ —
+    // the rest of the row is live and may legitimately differ). A
+    // mismatch means the wall did not adopt the written bytes
+    // (edited at the wall, manual slot re-seeded from a profile,
+    // write lost) — log it loudly AND re-queue the row: a lost
+    // frame with no retry is a silent stranded setpoint, the
+    // 2026-12-12 no-heat suspect. The repeat re-asserts only the
+    // written bytes on top of the row the wall just served, so a
+    // setpoint the wall moved meanwhile is not overwritten by our
+    // stale snapshot; it is throttled to once per 45 s per row.
     if (comfort_verify_pending_ && current_frame_.src == ADDR_THERMOSTAT &&
         reg_key == comfort_reg_for_zone(1)) {
       comfort_verify_pending_ = false;
+      comfort_verify_done_seq_ = comfort_verify_armed_seq_;
+      comfort_verify_last_row_ = data;
       uint8_t vbase = comfort_verify_activity_ * COMFORT_ENTRY_SIZE;
-      if (data.size() >= comfort_verify_row_.size() &&
-          std::equal(comfort_verify_row_.begin(), comfort_verify_row_.end(), data.begin())) {
+      if (infinitesp_core::comfort_entry_matches(data, comfort_verify_row_, comfort_verify_activity_,
+                                                 comfort_verify_mask_)) {
+        comfort_verify_last_ok_ = true;
         ESP_LOGI("InfinitESP", "400A write verified: thermostat serves the queued row");
-      } else if (data.size() > vbase + 2 && comfort_verify_row_.size() > vbase + 2) {
-        ESP_LOGW("InfinitESP",
-                 "400A write VERIFY MISMATCH (activity %u): wrote heat %u / cool %u / fan %u, "
-                 "thermostat serves heat %u / cool %u / fan %u",
-                 comfort_verify_activity_, comfort_verify_row_[vbase + 0], comfort_verify_row_[vbase + 1],
-                 comfort_verify_row_[vbase + 2], data[vbase + 0], data[vbase + 1], data[vbase + 2]);
       } else {
-        ESP_LOGW("InfinitESP", "400A write VERIFY MISMATCH (activity %u): reply row too short (%u bytes)",
-                 comfort_verify_activity_, (unsigned) data.size());
+        comfort_verify_last_ok_ = false;
+        // Repeat the written bytes on top of the served row, so a
+        // setpoint the wall moved meanwhile is not overwritten by
+        // our stale snapshot; a too-short reply cannot be merged,
+        // so the armed row is repeated verbatim.
+        std::vector<uint8_t> repeat_row = comfort_verify_row_;
+        if (data.size() > vbase + 2 && comfort_verify_row_.size() > vbase + 2) {
+          ESP_LOGW("InfinitESP",
+                   "400A write VERIFY MISMATCH (activity %u): wrote heat %u / cool %u / fan %u, "
+                   "thermostat serves heat %u / cool %u / fan %u",
+                   comfort_verify_activity_, comfort_verify_row_[vbase + 0], comfort_verify_row_[vbase + 1],
+                   comfort_verify_row_[vbase + 2], data[vbase + 0], data[vbase + 1], data[vbase + 2]);
+          auto *served_row = get_register(ADDR_THERMOSTAT, comfort_reg_for_zone(1));
+          if (served_row != nullptr && served_row->size() == comfort_verify_row_.size()) {
+            repeat_row = *served_row;
+            if (comfort_verify_mask_ & infinitesp_core::kVerifyMaskHeat)
+              repeat_row[vbase + 0] = comfort_verify_row_[vbase + 0];
+            if (comfort_verify_mask_ & infinitesp_core::kVerifyMaskCool)
+              repeat_row[vbase + 1] = comfort_verify_row_[vbase + 1];
+            if (comfort_verify_mask_ & infinitesp_core::kVerifyMaskFan)
+              repeat_row[vbase + 2] = comfort_verify_row_[vbase + 2];
+          }
+        } else {
+          ESP_LOGW("InfinitESP", "400A write VERIFY MISMATCH (activity %u): reply row too short (%u bytes)",
+                   comfort_verify_activity_, (unsigned) data.size());
+        }
+        if (queue_verify_repeat_(comfort_reg_for_zone(1), repeat_row, last_comfort_repeat_ms_)) {
+          store_register_(ADDR_THERMOSTAT, comfort_reg_for_zone(1), repeat_row, false);
+          last_comfort_write_ms_ = millis();
+          comfort_verify_row_ = repeat_row;
+          comfort_verify_pending_ = true;
+          comfort_verify_armed_seq_++;
+          ESP_LOGI("InfinitESP", "400A write repeat queued after VERIFY MISMATCH (activity %u)",
+                   comfort_verify_activity_);
+        } else {
+          // Throttled: keep the verify armed so the next 400A reply
+          // retries the repeat instead of dropping it — the wall may
+          // still adopt the row late.
+          comfort_verify_pending_ = true;
+        }
       }
     }
 
     // Mode-write verification (4605, 2026-12-01): the first real
     // SYSCTRL reply after a queued mode write is compared on byte 8
     // ONLY — the rest of the row is live (byte 21 flaps) and may
-    // legitimately differ from the row the write was built on.
+    // legitimately differ from the row the write was built on. A
+    // mismatch is logged AND the row is re-queued (R2, at most once
+    // per 45 s), mirroring the comfort row: the repeat re-asserts
+    // only byte 8 on top of the row the wall just served.
     if (sysctrl_verify_pending_ && current_frame_.src == ADDR_THERMOSTAT &&
         reg_key == REG_TSTAT_SYSCTRL) {
       sysctrl_verify_pending_ = false;
-      if (data.size() > 8 && sysctrl_verify_row_.size() > 8) {
-        if (data[8] == sysctrl_verify_row_[8]) {
-          ESP_LOGI("InfinitESP", "4605 mode write verified: thermostat serves mode %u", data[8]);
-        } else {
+      sysctrl_verify_done_seq_ = sysctrl_verify_armed_seq_;
+      sysctrl_verify_last_row_ = data;
+      if (infinitesp_core::sysctrl_mode_matches(data, sysctrl_verify_row_)) {
+        sysctrl_verify_last_ok_ = true;
+        ESP_LOGI("InfinitESP", "4605 mode write verified: thermostat serves mode %u", data[8]);
+      } else {
+        sysctrl_verify_last_ok_ = false;
+        std::vector<uint8_t> repeat_row = sysctrl_verify_row_;
+        if (data.size() > 8 && sysctrl_verify_row_.size() > 8) {
           ESP_LOGW("InfinitESP", "4605 mode write VERIFY MISMATCH: wrote mode %u, thermostat serves %u",
                    sysctrl_verify_row_[8], data[8]);
+          auto *served_row = get_register(ADDR_THERMOSTAT, REG_TSTAT_SYSCTRL);
+          if (served_row != nullptr && served_row->size() == sysctrl_verify_row_.size()) {
+            repeat_row = *served_row;
+            repeat_row[infinitesp_core::kSysctrlModeOffset] = sysctrl_verify_row_[infinitesp_core::kSysctrlModeOffset];
+          }
+        } else {
+          ESP_LOGW("InfinitESP", "4605 mode write VERIFY MISMATCH: reply row too short (%u bytes)",
+                   (unsigned) data.size());
         }
-      } else {
-        ESP_LOGW("InfinitESP", "4605 mode write VERIFY MISMATCH: reply row too short (%u bytes)",
-                 (unsigned) data.size());
+        if (queue_verify_repeat_(REG_TSTAT_SYSCTRL, repeat_row, last_sysctrl_repeat_ms_)) {
+          store_register_(ADDR_THERMOSTAT, REG_TSTAT_SYSCTRL, repeat_row, false);
+          last_sysctrl_write_ms_ = millis();
+          sysctrl_verify_row_ = repeat_row;
+          sysctrl_verify_pending_ = true;
+          sysctrl_verify_armed_seq_++;
+          ESP_LOGI("InfinitESP", "4605 mode write repeat queued after VERIFY MISMATCH (mode %u)",
+                   sysctrl_verify_row_[infinitesp_core::kSysctrlModeOffset]);
+        } else {
+          // Throttled: keep the verify armed so the next 4605 reply
+          // retries the repeat instead of dropping it.
+          sysctrl_verify_pending_ = true;
+        }
       }
     }
 
@@ -1900,7 +2070,7 @@ void InfinitESPComponent::store_register_(uint8_t addr, uint16_t key, const std:
   // schedule instead of writing from an aging row forever. (The decision
   // itself is the pure core's: infinitesp_core::cache_stamp_on_store.)
   if (infinitesp_core::cache_stamp_on_store(from_response))
-    register_last_ms_[addr][key] = millis();
+    register_last_ms_[addr][key] = now64_();
 }
 
 void InfinitESPComponent::notify_entities_(uint8_t device_addr, uint16_t register_key) {
@@ -1966,6 +2136,12 @@ void InfinitESPComponent::record_poll_miss_(uint8_t dest, uint16_t reg) {
   auto &bo = poll_backoff_[{dest, reg}];
   if (bo.dropped)
     return;
+  // N5: the zone-1 comfort row and 4605 are the write-core's read-modify-write
+  // bases. A run of silent polls must not drop them for the whole session —
+  // that would turn every later write into "row cache stale" until reboot.
+  // A real FUNC 0x15 refusal still drops them (handle_exception_).
+  if (dest == ADDR_THERMOSTAT && (reg == comfort_reg_for_zone(1) || reg == REG_TSTAT_SYSCTRL))
+    return;
   if (++bo.misses < SLOW_POLL_MISS_LIMIT)
     return;
   char why[32];
@@ -2006,11 +2182,11 @@ bool InfinitESPComponent::register_fresh_(uint8_t addr, uint16_t key, uint32_t m
   // this shell only looks the stamp up.
   auto dev_it = register_last_ms_.find(addr);
   if (dev_it == register_last_ms_.end())
-    return infinitesp_core::cache_is_fresh(false, millis(), 0, max_age_ms);
+    return infinitesp_core::cache_is_fresh(false, now64_(), (uint64_t) 0, max_age_ms);
   auto reg_it = dev_it->second.find(key);
   if (reg_it == dev_it->second.end())
-    return infinitesp_core::cache_is_fresh(false, millis(), 0, max_age_ms);
-  return infinitesp_core::cache_is_fresh(true, millis(), reg_it->second, max_age_ms);
+    return infinitesp_core::cache_is_fresh(false, now64_(), (uint64_t) 0, max_age_ms);
+  return infinitesp_core::cache_is_fresh(true, now64_(), reg_it->second, max_age_ms);
 }
 
 const std::vector<uint8_t> *InfinitESPComponent::freshest_register_(
@@ -2121,7 +2297,7 @@ bool InfinitESPComponent::idu_humidifier_call(bool &fresh) const {
       if (last_it != register_last_ms_.end()) {
         auto ts_it = last_it->second.find(REG_IDU_HUMID);
         if (ts_it != last_it->second.end())
-          reply_age = millis() - ts_it->second;
+          reply_age = infinitesp_core::age_ms_sat(now64_(), ts_it->second);
       }
       break;
     }
@@ -2726,6 +2902,16 @@ bool InfinitESPComponent::command_setpoint_half(uint8_t zone, bool is_heat, floa
   auto *row = get_register(ADDR_THERMOSTAT, comfort_reg_for_zone(zone));
   if (!row || row->size() < COMFORT_ACTIVITY_COUNT * COMFORT_ENTRY_SIZE)
     return false;
+  // R4 (registry C19): the cached row IS the write — validate
+  // the base before either the immediate or the deferred send.
+  // This row is half-degrees C on this bus (issue #49), so the
+  // setpoint window is 9-74, not 40-99. Refused, not repaired.
+  infinitesp_core::RowValidation row_valid = infinitesp_core::comfort_row_valid_for_rmw(*row, true);
+  if (row_valid != infinitesp_core::RowValidation::kOk) {
+    ESP_LOGW("InfinitESP", "Zone %d manual row write refused: cached comfort row failed validation (%s)",
+             zone, infinitesp_core::row_validation_reason(row_valid));
+    return false;
+  }
   std::vector<uint8_t> new_row = *row;
   uint8_t off = COMFORT_MANUAL * COMFORT_ENTRY_SIZE + (is_heat ? 0 : 1);
   new_row[off] = (uint8_t) roundf(target_c * 2.0f);
@@ -2757,8 +2943,11 @@ void InfinitESPComponent::defer_manual_row_write_(uint16_t reg, const std::vecto
                                                   uint32_t delay_ms) {
   std::vector<uint8_t> payload = {0x00, (uint8_t) (reg >> 8), (uint8_t) (reg & 0xFF)};
   payload.insert(payload.end(), row.begin(), row.end());
+  // R2: a deferred row write is a 400A row write, so it is sent once
+  // (zero retries) like every other guarded row write — its only
+  // repeat is the read-back one on a VERIFY MISMATCH.
   PendingRetransmit r{ADDR_THERMOSTAT, 0x01, FUNC_WRITE, payload,
-                      millis() + delay_ms, (uint8_t) (WRITE_ATTEMPTS - 1)};
+                      millis() + delay_ms, 0, false, now64_()};
   pending_retransmits_.push_back(r);
 }
 
@@ -2781,26 +2970,33 @@ void InfinitESPComponent::defer_manual_row_write_(uint16_t reg, const std::vecto
 //      row; writing from a stale snapshot could resurrect bytes the
 //      wall has changed. The dedicated comfort poll (45 s cadence)
 //      keeps the base inside the ceiling on a healthy bus.
-//   5. Equality: if every provided byte already equals the stored
+//   5. Base-row validation (R4, registry C19): the cached row
+//      itself must be plausible — every setpoint 40-99 °F, every
+//      fan byte 0-3, and no embedded valid frame inside the row
+//      (a glued frame, upstream infinitesp #48: two frames'
+//      bytes concatenated, the parser taking a wrong boundary).
+//      A row that fails is refused, not repaired: the next poll
+//      refreshes the cache.
+//   6. Equality: if every provided byte already equals the stored
 //      byte, success WITHOUT a frame and without consuming the
 //      rate-limit budget. This is also what makes the yaml read-back
 //      sync loop-proof: publishing a stored byte can never produce
 //      a write, even if it somehow re-entered this path.
-//   6. Deadband on the RESULTING pair — only when this write
+//   7. Deadband on the RESULTING pair — only when this write
 //      changes the heat or cool byte: cool >= heat + 3 °F, computed
 //      on the post-write row, so single-byte and pair writes of
 //      every activity are covered uniformly. A fan-only write skips
 //      it (the wall may hold a pair we did not write). The other byte is
 //      never silently clamped; a pair write lands both bytes in
 //      ONE frame or none.
-//   7. Bus-health gate (NEW in phase 5): the thermostat must have
+//   8. Bus-health gate (NEW in phase 5): the thermostat must have
 //      answered one of our polls within BUS_HEALTH_MAX_REPLY_AGE_MS
 //      (60 s). last_tstat_reply_ms_ is stamped ONLY in
 //      handle_reply_() on a real thermostat reply — never by our
 //      own write-through cache updates — so unlike guard 4 it
 //      cannot be self-sustained by our own writes while the bus
 //      is dead or disturbed.
-//   8. Global rate limit (NEW in phase 5): at most one queued
+//   9. Global rate limit (NEW in phase 5): at most one queued
 //      comfort write per COMFORT_WRITE_MIN_INTERVAL_MS (10 s),
 //      shared across all activities and all callers.
 // A passed call queues exactly ONE frame: full-row func-0x0C
@@ -2810,11 +3006,17 @@ void InfinitESPComponent::defer_manual_row_write_(uint16_t reg, const std::vecto
 // then updates the cache write-through (the next slow poll
 // reconciles it with the wall's stored row either way) and stamps
 // the rate limiter. A negative argument leaves that byte unchanged.
-//   9. Post-write verification (not a gate): the queued row is held
+//   10. Post-write verification (not a gate): the queued row is held
 //      and compared against the next real 400A reply in
-//      handle_reply_(); a mismatch is logged (this dialect has no
-//      write ACK, so the next poll is the only confirmation there
-//      is).
+//      handle_reply_() — on the WRITTEN bytes only (see the mask
+//      below), because the rest of the row is live. A mismatch is
+//      logged AND the row is re-queued (R2, at most once per 45 s:
+//      a lost frame with no retry is a silent stranded setpoint),
+//      so the verification is also the repeat trigger. This dialect
+//      has no write ACK, so the next poll is the only confirmation
+//      there is — and a queued write is never treated as proof the
+//      wall serves the bytes (the YAML adapters gate ownership and
+//      the dead-man on the verification, not on the queue).
 // ============================================================
 bool InfinitESPComponent::write_comfort_bytes_(uint8_t activity, int heat_f, int cool_f, int fan_mode,
                                                 bool deadband_exempt) {
@@ -2842,13 +3044,22 @@ bool InfinitESPComponent::write_comfort_bytes_(uint8_t activity, int heat_f, int
   if (heat_f < 0 && cool_f < 0 && fan_mode < 0)
     return true;  // nothing requested — vacuous no-op
   auto *row = get_register(ADDR_THERMOSTAT, comfort_reg_for_zone(1));
-  if (!row || row->size() < COMFORT_ACTIVITY_COUNT * COMFORT_ENTRY_SIZE) {
-    ESP_LOGW("InfinitESP", "400A write refused: zone-1 comfort row not in cache yet");
+  if (!row || row->size() != COMFORT_ACTIVITY_COUNT * COMFORT_ENTRY_SIZE) {
+    ESP_LOGW("InfinitESP", "400A write refused: zone-1 comfort row not in cache yet (or not the 35-byte layout)");
     return false;
   }
   if (!register_fresh_(ADDR_THERMOSTAT, comfort_reg_for_zone(1), MANUAL_WRITE_MAX_CACHE_AGE_MS)) {
     ESP_LOGW("InfinitESP", "400A write refused: comfort row cache older than %u s",
              (unsigned) (MANUAL_WRITE_MAX_CACHE_AGE_MS / 1000));
+    return false;
+  }
+  // R4 (registry C19): the cached row IS the write — a glued or
+  // corrupt base row would go back to the wall whole. Refuse it
+  // here, do not repair it: the next poll refreshes the cache.
+  infinitesp_core::RowValidation row_valid = infinitesp_core::comfort_row_valid_for_rmw(*row);
+  if (row_valid != infinitesp_core::RowValidation::kOk) {
+    ESP_LOGW("InfinitESP", "400A write refused: cached comfort row failed validation (%s)",
+             infinitesp_core::row_validation_reason(row_valid));
     return false;
   }
   std::vector<uint8_t> new_row = *row;
@@ -2860,6 +3071,12 @@ bool InfinitESPComponent::write_comfort_bytes_(uint8_t activity, int heat_f, int
       infinitesp_core::comfort_apply(new_row, activity, heat_f, cool_f, fan_mode);
   bool changed = applied.changed;
   bool pair_changed = applied.pair_changed;
+  // Mask of the entry bytes this write actually changed, for the
+  // read-back verification (see the arm block below). Computed HERE,
+  // before the write-through store below overwrites the cached row
+  // with new_row — after the store the two are identical and the
+  // mask would come out empty.
+  uint8_t verify_mask = infinitesp_core::comfort_verify_mask(*row, new_row, activity);
   if (!changed) {
     ESP_LOGI("InfinitESP", "400A %s entry already holds the requested bytes — no write", ACTIVITY_NAMES[activity]);
     return true;
@@ -2904,7 +3121,13 @@ bool InfinitESPComponent::write_comfort_bytes_(uint8_t activity, int heat_f, int
   last_comfort_write_ms_ = now;
   comfort_verify_row_ = new_row;
   comfort_verify_activity_ = activity;
+  // The verification compares only the bytes this write actually
+  // changed (mask over the activity entry): the other bytes of the
+  // entry are live — a manual setpoint the wall moved after our
+  // RMW base was read must not read as our write failing.
+  comfort_verify_mask_ = verify_mask;
   comfort_verify_pending_ = true;
+  comfort_verify_armed_seq_++;  // this arming owns the next completion; a stale OK never counts
   ESP_LOGI("InfinitESP", "400A %s entry write queued (heat %u, cool %u, fan %u)", ACTIVITY_NAMES[activity],
            new_row[base + 0], new_row[base + 1], new_row[base + 2]);
   return true;
@@ -2922,6 +3145,9 @@ bool InfinitESPComponent::write_comfort_bytes_(uint8_t activity, int heat_f, int
 // °F range, no deadband): SAM on -> mode in range -> row cached
 // -> row cache fresh (<= MANUAL_WRITE_MAX_CACHE_AGE_MS; the row
 // holds live bytes, a stale base would write them back) ->
+// base-row validation (R4, registry C19: mode byte 0-4, no
+// embedded valid frame inside the row — a glued base row would
+// go back to the wall whole, so it is refused, not repaired) ->
 // equality no-op -> bus-health gate -> rate limit -> queue +
 // write-through cache + arm byte-8 verification.
 bool InfinitESPComponent::write_sysctrl_mode_(uint8_t mode) {
@@ -2935,13 +3161,22 @@ bool InfinitESPComponent::write_sysctrl_mode_(uint8_t mode) {
     return false;
   }
   auto *row = get_register(ADDR_THERMOSTAT, REG_TSTAT_SYSCTRL);
-  if (!row || row->size() <= 8) {
-    ESP_LOGW("InfinitESP", "4605 write refused: SYSCTRL row not in cache yet");
+  if (!row || row->size() != infinitesp_core::kSysctrlRowSize) {
+    ESP_LOGW("InfinitESP", "4605 write refused: SYSCTRL row not in cache yet (or not the 35-byte layout)");
     return false;
   }
   if (!register_fresh_(ADDR_THERMOSTAT, REG_TSTAT_SYSCTRL, MANUAL_WRITE_MAX_CACHE_AGE_MS)) {
     ESP_LOGW("InfinitESP", "4605 write refused: SYSCTRL row cache older than %u s",
              (unsigned) (MANUAL_WRITE_MAX_CACHE_AGE_MS / 1000));
+    return false;
+  }
+  // R4 (registry C19): the cached row IS the write — a glued or
+  // corrupt base row would go back to the wall whole. Refuse it
+  // here, do not repair it: the next poll refreshes the cache.
+  infinitesp_core::RowValidation row_valid = infinitesp_core::sysctrl_row_valid_for_rmw(*row);
+  if (row_valid != infinitesp_core::RowValidation::kOk) {
+    ESP_LOGW("InfinitESP", "4605 write refused: cached SYSCTRL row failed validation (%s)",
+             infinitesp_core::row_validation_reason(row_valid));
     return false;
   }
   if (infinitesp_core::sysctrl_mode(*row) == (int) mode) {
@@ -2965,7 +3200,8 @@ bool InfinitESPComponent::write_sysctrl_mode_(uint8_t mode) {
     return false;
   }
   std::vector<uint8_t> new_row = *row;
-  infinitesp_core::sysctrl_with_mode(new_row, mode);
+  if (!infinitesp_core::sysctrl_with_mode(new_row, mode))
+    return false;
   std::vector<uint8_t> payload = {0x00, (uint8_t) (REG_TSTAT_SYSCTRL >> 8),
                                   (uint8_t) (REG_TSTAT_SYSCTRL & 0xFF)};
   payload.insert(payload.end(), new_row.begin(), new_row.end());
@@ -2976,6 +3212,7 @@ bool InfinitESPComponent::write_sysctrl_mode_(uint8_t mode) {
   last_sysctrl_write_ms_ = now;
   sysctrl_verify_row_ = new_row;
   sysctrl_verify_pending_ = true;
+  sysctrl_verify_armed_seq_++;  // this arming owns the next completion; a stale OK never counts
   ESP_LOGI("InfinitESP", "4605 mode write queued (mode %s)", MODE_NAMES[mode]);
   return true;
 }
@@ -2996,7 +3233,7 @@ uint32_t InfinitESPComponent::get_sysctrl_cache_age_ms() const {
   auto reg_it = dev_it->second.find(REG_TSTAT_SYSCTRL);
   if (reg_it == dev_it->second.end())
     return UINT32_MAX;
-  return (uint32_t) (millis() - reg_it->second);
+  return infinitesp_core::age_ms_sat(now64_(), reg_it->second);
 }
 
 // PRODUCTION (phase3-control build, 2026-10-30 — NOT part of upstream
@@ -3043,7 +3280,7 @@ uint32_t InfinitESPComponent::get_comfort_cache_age_ms() const {
   auto reg_it = dev_it->second.find(comfort_reg_for_zone(1));
   if (reg_it == dev_it->second.end())
     return UINT32_MAX;
-  return (uint32_t) (millis() - reg_it->second);
+  return infinitesp_core::age_ms_sat(now64_(), reg_it->second);
 }
 
 // PHASE 4 (phase4-sensor build, 2026-11-03 — NOT part of upstream
@@ -3100,6 +3337,57 @@ bool InfinitESPComponent::write_activity_fan(uint8_t activity, uint8_t fan_mode)
   return write_comfort_bytes_(activity, -1, -1, (int) fan_mode);
 }
 
+// R2: (re-)queue an armed 400A/4605 row after its read-back
+// verification mismatched. Throttled to one repeat per row per
+// VERIFY_REPEAT_MIN_INTERVAL_MS (45 s): a wall that refuses a
+// row must not be hammered with it every poll cycle, and a
+// mismatch that arrives twice in quick succession (slow poll +
+// dedicated poll both answering) must not double-send. Returns
+// false when the throttle blocks; the caller then keeps the
+// verify armed so the next poll reply retries the repeat.
+bool InfinitESPComponent::queue_verify_repeat_(uint16_t reg_key, const std::vector<uint8_t> &row,
+                                               uint32_t &last_repeat_ms) {
+  uint32_t now = millis();
+  if (!infinitesp_core::verify_repeat_due(now, last_repeat_ms, VERIFY_REPEAT_MIN_INTERVAL_MS))
+    return false;
+  std::vector<uint8_t> payload = {0x00, (uint8_t) (reg_key >> 8), (uint8_t) (reg_key & 0xFF)};
+  payload.insert(payload.end(), row.begin(), row.end());
+  send_write_frame_(ADDR_THERMOSTAT, 0x01, payload);
+  last_repeat_ms = now;
+  return true;
+}
+
+// R2 read-back gates for the YAML adapters: a write counts only
+// once the wall verifiably serves the written bytes, and only
+// when the verification that matched belongs to the currently
+// armed write — a stale OK from an earlier write never counts
+// (verify_currently_ok: done_seq == armed_seq). The served row
+// of the last completed verification is the evidence; the
+// write-through cache is NOT evidence (it says what we asked
+// for, not what the wall serves).
+bool InfinitESPComponent::comfort_pair_verified(uint8_t activity, uint8_t heat_f, uint8_t cool_f) const {
+  if (!infinitesp_core::verify_currently_ok(comfort_verify_last_ok_, comfort_verify_armed_seq_,
+                                            comfort_verify_done_seq_))
+    return false;
+  return infinitesp_core::comfort_heat_f(comfort_verify_last_row_, activity) == (int) heat_f &&
+         infinitesp_core::comfort_cool_f(comfort_verify_last_row_, activity) == (int) cool_f;
+}
+
+bool InfinitESPComponent::comfort_fan_verified(uint8_t activity, uint8_t fan_mode) const {
+  if (!infinitesp_core::verify_currently_ok(comfort_verify_last_ok_, comfort_verify_armed_seq_,
+                                            comfort_verify_done_seq_))
+    return false;
+  return infinitesp_core::comfort_fan(comfort_verify_last_row_, activity) == (int) fan_mode;
+}
+
+bool InfinitESPComponent::comfort_verify_armed_for(uint8_t activity, uint8_t heat_f,
+                                                   uint8_t cool_f) const {
+  if (!comfort_verify_pending_)
+    return false;
+  return infinitesp_core::comfort_heat_f(comfort_verify_row_, activity) == (int) heat_f &&
+         infinitesp_core::comfort_cool_f(comfort_verify_row_, activity) == (int) cool_f;
+}
+
 int InfinitESPComponent::get_activity_heat_f(uint8_t activity) const {
   auto *row = get_register(ADDR_THERMOSTAT, comfort_reg_for_zone(1));
   if (!row)
@@ -3124,7 +3412,7 @@ int InfinitESPComponent::get_activity_fan(uint8_t activity) const {
 uint32_t InfinitESPComponent::get_tstat_reply_age_ms() const {
   if (last_tstat_reply_ms_ == 0)
     return UINT32_MAX;
-  return (uint32_t) (millis() - last_tstat_reply_ms_);
+  return infinitesp_core::age_ms_sat(now64_(), last_tstat_reply_ms_);
 }
 
 bool InfinitESPComponent::bus_healthy() const {

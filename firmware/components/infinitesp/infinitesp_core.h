@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -31,7 +32,7 @@ namespace infinitesp_core {
 // text sensor and prints it in the boot log, so the build the
 // live node runs is visible in HA. Pinned by
 // tests/test_node_version.cpp.
-inline constexpr int kNodeFwVersion = 35;
+inline constexpr int kNodeFwVersion = 37;
 
 // ------------------------------------------------------------
 // Frame codec (ABCD bus).
@@ -144,8 +145,11 @@ constexpr uint8_t kFanLow = 1;
 constexpr uint8_t kFanMed = 2;
 constexpr uint8_t kFanHigh = 3;
 
+// Exact layout only (N1): the wall zero-fills what a short write does not
+// cover, and an over-long row is a different (unknown) layout that the
+// full-row read-modify-write would send back whole.
 inline bool comfort_row_usable(const std::vector<uint8_t> &row, uint8_t activity) {
-  return activity < kComfortActivityCount && row.size() >= kComfortRowSize;
+  return activity < kComfortActivityCount && row.size() == kComfortRowSize;
 }
 
 // Entry getters: -1 when the row/activity cannot be read.
@@ -210,6 +214,7 @@ inline bool comfort_pair_ok(int heat_f, int cool_f) { return cool_f - heat_f >= 
 // preserves byte-for-byte (full-row read-modify-write).
 // ------------------------------------------------------------
 constexpr size_t kSysctrlModeOffset = 8;
+constexpr size_t kSysctrlRowSize = 35;
 constexpr uint8_t kModeAuto = 0;
 constexpr uint8_t kModeHeat = 1;
 constexpr uint8_t kModeCool = 2;
@@ -224,9 +229,11 @@ inline int sysctrl_mode(const std::vector<uint8_t> &row) {
 }
 
 // Set byte 8 on a row copy; every other byte is preserved.
-// Returns false when the row is too short.
+// Returns false unless the row is exactly the 35-byte layout (N1): a
+// short cached row would become a short write, which the wall
+// zero-fills.
 inline bool sysctrl_with_mode(std::vector<uint8_t> &row, uint8_t mode) {
-  if (row.size() <= kSysctrlModeOffset)
+  if (row.size() != kSysctrlRowSize)
     return false;
   row[kSysctrlModeOffset] = mode;
   return true;
@@ -246,6 +253,130 @@ inline uint8_t sysctrl_mode_to_emulator(uint8_t mode) {
   return mode;
 }
 inline uint8_t emulator_mode_to_sysctrl(uint8_t mode) { return sysctrl_mode_to_emulator(mode); }
+
+// ------------------------------------------------------------
+// RMW base-row validation (R4 / registry C19).
+// A full-row read-modify-write sends the cached row back to
+// the wall byte-for-byte except for the byte(s) this write
+// changes — so the cached row IS the write, and a corrupt base
+// row would be written back whole. Upstream infinitesp #48: a
+// CRC-valid "glued" frame can appear inside a 35-byte row —
+// two frames' bytes concatenated in the RX buffer, the parser
+// taking a wrong boundary, so the row holds the tail of one
+// frame and the head of the next with runs of zeros where the
+// parser skipped bytes. Length alone (F1's == 35) cannot catch
+// that: a glued row is exactly 35 bytes long. So before any
+// RMW write the cached row must pass three checks, in this
+// order:
+//   1. exact size (35);
+//   2. no embedded valid frame: at some offset inside the row
+//      a second frame header whose len byte fits inside the row
+//      and whose Modbus CRC-16 over header + payload matches
+//      the two bytes after it;
+//   3. every structured byte in its plausible range: comfort
+//      setpoints 40–99 °F (whole °F; on a Celsius bus the row
+//      holds half-degrees °C, 9–74 — the same 40–99 °F window,
+//      issue #49), fan 0–3; sysctrl mode byte 0–4.
+// The scan runs before the range checks so the refusal names
+// the mechanism (a glued frame's bytes are meaningless as
+// setpoints) instead of the symptom. A row that fails is
+// refused for RMW — the write is dropped, never attempted with
+// a repaired row — exactly like the existing "row cache stale"
+// refusal: the next poll refreshes the cache and the next
+// write attempt re-validates.
+// What this does NOT cover: a truncated glued frame (its CRC
+// never arrives, so no scan can prove it), and the unstructured
+// bytes of a row (comfort bytes 3–6 of each entry, most of the
+// 4605 row) — those have no proven range to check against, so
+// garbage there passes unless it happens to form a valid
+// embedded frame. The 4605 dictionary ranges
+// (WRITE-4605-SEMANTICS.md §2) are not enforced either: the
+// field meanings behind them are unestablished, and a wrong
+// range would refuse legitimate mode writes.
+// ------------------------------------------------------------
+
+// Plausible setpoint window, verified against the write-core's
+// own guards (infinitesp.cpp: write_comfort_bytes_ refuses a
+// requested heat/cool outside 40–99 °F): the cached row must
+// hold nothing outside the window the wall itself accepts.
+constexpr uint8_t kSetpointMinF = 40;
+constexpr uint8_t kSetpointMaxF = 99;
+// Same window on a Celsius bus, in the row's half-degree °C
+// units: 40 °F = 4.4 °C -> 9; 99 °F = 37.2 °C -> 74.
+constexpr uint8_t kSetpointMinCHalf = 9;
+constexpr uint8_t kSetpointMaxCHalf = 74;
+
+enum class RowValidation { kOk, kBadSize, kGluedFrame, kBadSetpoint, kBadFan, kBadMode };
+
+inline const char *row_validation_reason(RowValidation v) {
+  switch (v) {
+    case RowValidation::kOk: return "ok";
+    case RowValidation::kBadSize: return "row is not 35 bytes";
+    case RowValidation::kGluedFrame: return "embedded valid frame inside the row (glued frame)";
+    case RowValidation::kBadSetpoint: return "setpoint byte outside 40-99 F (9-74 half-degrees C)";
+    case RowValidation::kBadFan: return "fan byte outside 0-3";
+    case RowValidation::kBadMode: return "mode byte outside 0-4";
+  }
+  return "unknown";
+}
+
+// True when some offset inside the row starts a complete frame:
+// the len byte at offset+4 fits the rest of the row, and the
+// Modbus CRC-16 over header + payload matches the two bytes
+// after it. A run of zeros is not a frame: a real frame's dst
+// and src are bus addresses, never 0x00 — without that guard a
+// 10-byte zero run (len 0, and the CRC of all-zero bytes is
+// 0x0000) would read as a valid empty frame, and a genuine row
+// can hold long zero runs in its unstructured bytes.
+inline bool row_contains_embedded_frame(const std::vector<uint8_t> &row) {
+  if (row.size() < kFrameMinSize)
+    return false;
+  for (size_t i = 0; i + kFrameMinSize <= row.size(); i++) {
+    if (row[i] == 0 && row[i + 2] == 0)
+      continue;
+    size_t frame_len = kFrameHeaderSize + (size_t) row[i + 4] + kFrameCrcSize;
+    if (i + frame_len > row.size())
+      continue;
+    if (frame_crc_valid(row.data() + i, frame_len))
+      return true;
+  }
+  return false;
+}
+
+// Comfort row (400A family) as an RMW base. `celsius` selects
+// the row's units: whole °F, or half-degrees °C on a Celsius
+// bus. Every activity is checked, not just the one being
+// written — the whole row goes back to the wall.
+inline RowValidation comfort_row_valid_for_rmw(const std::vector<uint8_t> &row, bool celsius = false) {
+  if (row.size() != kComfortRowSize)
+    return RowValidation::kBadSize;
+  if (row_contains_embedded_frame(row))
+    return RowValidation::kGluedFrame;
+  uint8_t lo = celsius ? kSetpointMinCHalf : kSetpointMinF;
+  uint8_t hi = celsius ? kSetpointMaxCHalf : kSetpointMaxF;
+  for (uint8_t a = 0; a < kComfortActivityCount; a++) {
+    size_t base = (size_t) a * kComfortEntrySize;
+    if (row[base + 0] < lo || row[base + 0] > hi || row[base + 1] < lo || row[base + 1] > hi)
+      return RowValidation::kBadSetpoint;
+    if (row[base + 2] > kFanHigh)
+      return RowValidation::kBadFan;
+  }
+  return RowValidation::kOk;
+}
+
+// SYSCTRL row (4605) as an RMW base: only byte 8 has a proven
+// range (the mode, 0–4, live 2026-12-01); the rest of the row
+// is live wall data with no proven range, so the glued-frame
+// scan is the only check that covers it.
+inline RowValidation sysctrl_row_valid_for_rmw(const std::vector<uint8_t> &row) {
+  if (row.size() != kSysctrlRowSize)
+    return RowValidation::kBadSize;
+  if (row_contains_embedded_frame(row))
+    return RowValidation::kGluedFrame;
+  if (row[kSysctrlModeOffset] > kModeFanOnly)
+    return RowValidation::kBadMode;
+  return RowValidation::kOk;
+}
 
 // ------------------------------------------------------------
 // Furnace operating state (IDU tables 0306 / 0316 / 0305).
@@ -362,13 +493,149 @@ inline int idu_burner_active(const std::vector<uint8_t> &status0306,
 inline bool cache_stamp_on_store(bool from_response) { return from_response; }
 
 // Fresh = a stamp exists and its age is within the ceiling.
-// Millisecond subtraction is unsigned-wraparound safe, as in
-// the component's register_fresh_.
-inline bool cache_is_fresh(bool has_stamp, uint32_t now_ms, uint32_t stamp_ms,
-                           uint32_t max_age_ms) {
+// 32-bit arguments keep the unsigned-wraparound subtraction. When
+// either clock is 64-bit (Clock64, N6) the age is exact: a stamp
+// one full millis() cycle (~49.7 days) old no longer looks young.
+template <typename Now, typename Stamp>
+inline bool cache_is_fresh(bool has_stamp, Now now_ms, Stamp stamp_ms, uint32_t max_age_ms) {
   if (!has_stamp)
     return false;
-  return (uint32_t) (now_ms - stamp_ms) <= max_age_ms;
+  if (sizeof(Now) > 4 || sizeof(Stamp) > 4) {
+    const uint64_t n = (uint64_t) now_ms, s = (uint64_t) stamp_ms;
+    return n >= s && (n - s) <= max_age_ms;
+  }
+  return (uint32_t) ((uint32_t) now_ms - (uint32_t) stamp_ms) <= max_age_ms;
+}
+
+// 32-bit millis() extended to a monotonic 64-bit clock. extend() must
+// run at least once per wrap period (~49.7 days); loop() calls it
+// every iteration.
+struct Clock64 {
+  uint32_t last{0};
+  uint64_t high{0};
+  uint64_t extend(uint32_t now32) {
+    if (now32 < last)
+      high += (uint64_t) 1 << 32;
+    last = now32;
+    return high | now32;
+  }
+};
+
+// Age in ms for the 32-bit getters (UINT32_MAX is reserved for
+// "never"): saturates one below it, and never goes negative.
+inline uint32_t age_ms_sat(uint64_t now_ms, uint64_t stamp_ms) {
+  if (stamp_ms >= now_ms)
+    return 0;
+  const uint64_t age = now_ms - stamp_ms;
+  return age >= UINT32_MAX ? UINT32_MAX - 1 : (uint32_t) age;
+}
+
+// TX-time verdict for a queued guarded write (400A / 4605). The
+// write-core checks its guards at enqueue, but the frame goes out
+// later (bus-idle gate, install-discovery holdoff up to 180 s), so the
+// row snapshot and the bus health it relied on can be stale by then
+// (N2/N4). reply_age_ms: age of the thermostat's last reply to our
+// poll, UINT32_MAX = never.
+enum class WriteTxVerdict : uint8_t { kSend, kDropStale, kDropBusDown };
+inline WriteTxVerdict write_tx_verdict(bool already_sent, uint64_t queued_age_ms,
+                                       uint32_t reply_age_ms, uint32_t max_queue_age_ms,
+                                       uint32_t bus_max_reply_age_ms) {
+  if (!already_sent && queued_age_ms > max_queue_age_ms)
+    return WriteTxVerdict::kDropStale;
+  if (reply_age_ms == UINT32_MAX || reply_age_ms > bus_max_reply_age_ms)
+    return WriteTxVerdict::kDropBusDown;
+  return WriteTxVerdict::kSend;
+}
+
+// ------------------------------------------------------------
+// Post-write read-back (R2, 2026-12-15). This dialect has no
+// write ACK, so the next poll reply is the only proof a row
+// write landed — and it is the ONLY trigger for a repeat.
+// A queued 400A/4605 write is sent exactly once (no blind
+// retransmits: a repeat that fires before the wall has even
+// answered would re-assert bytes the wall may already hold,
+// and on a lost frame it only triples the bus traffic). A
+// repeat is queued only when the verifying reply does NOT
+// contain the written bytes, at most once per 45 s per row.
+// ------------------------------------------------------------
+// Written-byte mask for one comfort entry: bit 0 heat, bit 1
+// cool, bit 2 fan. Only the bytes the write actually changed
+// are its proof: the rest of the entry (and the other
+// activities) is live — the wall may legitimately move it
+// (a manual setpoint edited at the wall, a profile change)
+// — so a full-row comparison would cry mismatch on a write
+// that landed and repeat a stale snapshot over the wall's own
+// change. A short row on either side proves nothing, so it
+// reads as a mismatch (the repeat path, not the verified one).
+constexpr uint8_t kVerifyMaskHeat = 0x01;
+constexpr uint8_t kVerifyMaskCool = 0x02;
+constexpr uint8_t kVerifyMaskFan = 0x04;
+
+// Mask of the entry bytes that differ between the row a write was
+// built on and the row it produced: the bytes the write changed,
+// which are the only bytes its read-back verification may judge.
+// A short row on either side yields mask 0 (nothing provable).
+inline uint8_t comfort_verify_mask(const std::vector<uint8_t> &old_row,
+                                   const std::vector<uint8_t> &new_row, uint8_t activity) {
+  size_t base = (size_t) activity * kComfortEntrySize;
+  if (old_row.size() < base + 3 || new_row.size() < base + 3)
+    return 0;
+  uint8_t mask = 0;
+  if (old_row[base + 0] != new_row[base + 0])
+    mask |= kVerifyMaskHeat;
+  if (old_row[base + 1] != new_row[base + 1])
+    mask |= kVerifyMaskCool;
+  if (old_row[base + 2] != new_row[base + 2])
+    mask |= kVerifyMaskFan;
+  return mask;
+}
+
+inline bool comfort_entry_matches(const std::vector<uint8_t> &served,
+                                  const std::vector<uint8_t> &written, uint8_t activity,
+                                  uint8_t mask) {
+  size_t base = (size_t) activity * kComfortEntrySize;
+  if (served.size() < base + 3 || written.size() < base + 3)
+    return false;
+  if ((mask & kVerifyMaskHeat) && served[base + 0] != written[base + 0])
+    return false;
+  if ((mask & kVerifyMaskCool) && served[base + 1] != written[base + 1])
+    return false;
+  if ((mask & kVerifyMaskFan) && served[base + 2] != written[base + 2])
+    return false;
+  return true;
+}
+
+// 4605 verification compares byte 8 ONLY: the rest of the row
+// is live (byte 21 flaps) and may legitimately differ from the
+// row the write was built on. A short row on either side reads
+// as a mismatch.
+inline bool sysctrl_mode_matches(const std::vector<uint8_t> &served,
+                                 const std::vector<uint8_t> &written) {
+  if (served.size() <= kSysctrlModeOffset || written.size() <= kSysctrlModeOffset)
+    return false;
+  return served[kSysctrlModeOffset] == written[kSysctrlModeOffset];
+}
+
+// Repeat throttle: at most one repeat per min_interval_ms per
+// row. last_repeat_ms == 0 means this row has never been
+// repeated, so the first repeat is always due. Unsigned
+// subtraction keeps the age correct across the millis() wrap.
+inline bool verify_repeat_due(uint32_t now_ms, uint32_t last_repeat_ms, uint32_t min_interval_ms) {
+  if (last_repeat_ms == 0)
+    return true;
+  return (uint32_t) (now_ms - last_repeat_ms) >= min_interval_ms;
+}
+
+// Whether the last completed verification may bless a write
+// that is still awaiting its own read-back. Each arming gets a
+// sequence number and each completion records the arming it
+// judged: a stale OK — a previous write that verified, before
+// a newer write was queued — must never count for the newer
+// one (otherwise the dead-man would mark an outage handled,
+// or circulation would claim a LOW, on a write the wall never
+// served). Only done_seq == armed_seq with a match counts.
+inline bool verify_currently_ok(bool last_ok, uint32_t armed_seq, uint32_t done_seq) {
+  return last_ok && armed_seq != 0 && done_seq == armed_seq;
 }
 
 // ------------------------------------------------------------
@@ -439,6 +706,130 @@ inline SteerThresholds steer_sanitize_thresholds(float on_off, float off_off) {
   if (steer_thresholds_sane(on_off, off_off))
     return {on_off, off_off};
   return {kSteerOnOffsetDefault, kSteerOffOffsetDefault};
+}
+
+// ------------------------------------------------------------
+// Steering sensor-input validation (D12 + B7, owner 2026-12-15).
+// The law only ever sees a nursery reading that passed this
+// gate. A reading outside -10..50 C is DISCARDED as invalid:
+// the law stays silent exactly as if there were no temperature
+// at all — no pair writes, same as a stale or NaN reading.
+// The bounds are inclusive: -10 and 50 are accepted,
+// -10.1 / 50.1 are rejected. (B7's original recommendation
+// was 5..40 C; the owner approved -10..50 C instead.) The
+// 900 s staleness gate is unchanged.
+// The reason is the value the thermostat.yaml steering lambda
+// records for the R1 steering-status text sensor, so a discard
+// is visible in HA as "BLE out of range" instead of silence.
+// Precedence when several faults apply: NaN > unsynced clock
+// > stale > out of range.
+// ------------------------------------------------------------
+constexpr float kBleTempMinC = -10.0f;
+constexpr float kBleTempMaxC = 50.0f;
+constexpr int kSteerSensorMaxAgeS = 900;
+constexpr int kSteerClockMinEpoch = 1700000000;
+
+// Plausibility only: NaN and anything outside -10..50 C fails.
+// (Staleness and the clock are the validation function's job,
+// not this predicate's.)
+inline bool steer_sensor_plausible_c(float t_c) {
+  return !std::isnan(t_c) && t_c >= kBleTempMinC && t_c <= kBleTempMaxC;
+}
+
+enum class SteerSensorReason : uint8_t {
+  kOk = 0,             // reading usable
+  kOff = 1,            // nursery switch off (law disabled, not a sensor fault)
+  kNan = 2,            // reading is NaN
+  kClockUnsynced = 3,  // wall clock not synced yet
+  kStale = 4,          // reading older than kSteerSensorMaxAgeS
+  kOutOfRange = 5,     // outside kBleTempMinC..kBleTempMaxC (B7)
+  // R1 (2026-12-15): the two silences B7 does not cover. The
+  // values 0-5 are B7's and never move — the YAML global
+  // steer_sensor_reason stores the raw int, and a renumber
+  // would silently reinterpret a stale reason. The law writes
+  // the 400A manual pair from the poll cache, so a missing or
+  // too-old row base is a different silence from a bad sensor
+  // reading, and a guard refusal after the checks pass is a
+  // third one: each needs its own reason or the C1 diagnosis
+  // ("why did the law not move the pair at 03:47?") is
+  // unanswerable from the status entity.
+  kRowCacheStale = 6,  // 400A manual row not cached yet, or its cache older than the 90 s write ceiling
+  kWriteRefused = 7,   // row cache fresh, but the hub write-core refused the law's write
+};
+
+inline SteerSensorReason steer_sensor_reason(float t_c, int ble_age_s, int now_ts) {
+  if (std::isnan(t_c))
+    return SteerSensorReason::kNan;
+  if (now_ts < kSteerClockMinEpoch)
+    return SteerSensorReason::kClockUnsynced;
+  if (ble_age_s > kSteerSensorMaxAgeS)
+    return SteerSensorReason::kStale;
+  if (!steer_sensor_plausible_c(t_c))
+    return SteerSensorReason::kOutOfRange;
+  return SteerSensorReason::kOk;
+}
+
+// Display name for the log line and the R1 steering-status
+// text sensor. kOff is "off" — the switch state, not a fault.
+inline const char *steer_sensor_reason_name(SteerSensorReason r) {
+  switch (r) {
+    case SteerSensorReason::kOk:
+      return "ok";
+    case SteerSensorReason::kOff:
+      return "off";
+    case SteerSensorReason::kNan:
+      return "BLE NaN";
+    case SteerSensorReason::kClockUnsynced:
+      return "clock unsynced";
+    case SteerSensorReason::kStale:
+      return "BLE stale";
+    case SteerSensorReason::kOutOfRange:
+      return "BLE out of range";
+    case SteerSensorReason::kRowCacheStale:
+      return "row cache stale";
+    case SteerSensorReason::kWriteRefused:
+      return "write refused";
+  }
+  return "unknown";
+}
+
+// Text for the HA steering-status text sensor (R1): the same
+// reason as steer_sensor_reason_name(), except a stale BLE
+// reading carries its age ("BLE stale 912 s") — the C1
+// diagnosis ("was the sensor silent for minutes or for
+// hours?") is answered by the entity itself, not by digging
+// through logs — and NaN shows as plain "NaN" on the entity
+// rather than the log's "BLE NaN".
+inline std::string steer_status_text(SteerSensorReason r, int ble_age_s) {
+  if (r == SteerSensorReason::kStale)
+    return "BLE stale " + std::to_string(ble_age_s) + " s";
+  if (r == SteerSensorReason::kNan)
+    return "NaN";
+  return steer_sensor_reason_name(r);
+}
+
+// R3 (owner, 2026-12-15) — dead-man vs nursery steering mutual
+// exclusion. Both write the manual pair through the same
+// write_activity_pair(): the dead-man writes the baseline 68/78
+// when the HA heartbeat goes stale, the steering law writes its
+// own pair every 30 s. Without a rule the dead-man can kill a
+// call the law just started (a heat call at target 73 parks
+// heat at 74, outside the dead-man's safe band, so the dead-man
+// would "rescue" it back to 68) — and the law would then rewrite
+// its pair one tick later, so the two would fight once per
+// outage. The rule: while steering is enabled AND its sensor
+// reading is usable, steering owns the pair and the dead-man
+// stands down. The sensor test matters, not just the switch: a
+// live sensor is what makes the law able to govern, and the BLE
+// sensor is read by the node itself, so it usually stays live
+// through an HA outage. When the sensor is unusable (stale, NaN,
+// out of range, clock unsynced) the law is silent and the
+// dead-man may write — a stranded pair is exactly what it exists
+// to rescue. Standing down must NOT consume the dead-man's
+// once-per-outage shot (the caller leaves deadman_fired clear),
+// so a sensor that goes stale later still gets a rescue.
+inline bool deadman_may_write(bool steering_on, SteerSensorReason sensor_reason) {
+  return !(steering_on && sensor_reason == SteerSensorReason::kOk);
 }
 
 // Next call state. Adoption runs first: a call the equipment is

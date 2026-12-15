@@ -38,10 +38,13 @@ rests on them, not the other way around.
   target, start/stop thresholds.
 - Cache freshness semantics: a write never refreshes a row's timestamp.
 - Write guards: deadband, rate limit, bus-health gate.
-- Fan circulation ownership: ownership is claimed only on an
-  accepted LOW write and dropped only on an accepted AUTO
-  restore (or when the byte no longer holds our Low) — a
-  refused restore keeps ownership and retries next tick.
+- Fan circulation ownership: ownership is claimed only on a
+  read-back-verified LOW write and dropped only on a
+  read-back-verified AUTO restore (or when the byte no longer
+  holds our Low) — a refused restore keeps ownership and
+  retries next tick. (R2: a merely queued write never settles
+  ownership; the YAML adapter passes the machine a 1 only once
+  the wall serves the byte.)
 - Furnace operating state: the 0316 heat-stage decode (0/1/2)
   and the 0306 burner word (02 A8 = burning) gated on the
   steady-state 0305 marker — including the commissioning
@@ -55,4 +58,59 @@ rests on them, not the other way around.
   post-write verification is observed end to end; the fake wall
   also plays the furnace (0305/0306/0316 rows per phase) and the
   hub's burner/stage/blower read-back is verified idle, burning
-  and commissioning.
+  and commissioning. Read-back repeat (R2): with the wall
+  refusing 400A writes, a pair write goes out exactly once, the
+  next reply logs VERIFY MISMATCH, the component repeats only
+  then, and once a repeat lands and verifies, no further 400A
+  frame appears.
+- Post-write read-back (R2): a 400A/4605 row write is sent
+  exactly once and repeated only when the next poll reply does
+  not contain the written bytes (VERIFY MISMATCH), at most once
+  per 45 s per row; the verification compares only the bytes
+  the write changed. Fan-circulation ownership and the dead-man
+  "handled" flag settle only on a verified read-back, never on
+  a queued write. Pinned by `tests/test_verify_repeat.cpp` and
+  the host scenario.
+- RMW base-row validation (R4): before any full-row
+  read-modify-write the cached base row must be exactly 35
+  bytes, hold no embedded valid frame (glued frame), and keep
+  every structured byte in range (comfort 40–99 °F / 9–74
+  half-degrees °C, fan 0–3, SYSCTRL mode 0–4). Pinned by
+  `tests/test_rmw_validation.cpp`.
+- Core fixes F1–F5: exact 35-byte rows only (short/long rows
+  refused), 64-bit monotonic timestamps, TX-time verdict
+  (queue age ≤30 s), no poll-miss row discard, REG? bus-busy
+  gate. Pinned by `tests/test_core_fixes.cpp` and
+  `tests/test_write_guards.cpp`.
+- Nursery sensor plausibility (B7): readings outside −10…50 °C
+  are discarded (bounds inclusive); on discard the law writes
+  nothing and the reason is `kOutOfRange`. Pinned by
+  `tests/test_steering2.cpp` (`steer_b7_*`).
+- Steering visibility (R1): the eight status reasons and their
+  display strings (`steer_status_text`), boot-line state.
+  Pinned by `tests/test_steering2.cpp`.
+- Dead-man vs steering (R3): the dead-man stands down while
+  steering is live with a usable sensor, without spending its
+  once-per-outage shot; it still rescues when the law is silent.
+  Pinned by `tests/test_deadman_steering.cpp` and the
+  `regr_deadman_steering_*` model tests in
+  `tests/test_regression.cpp`.
+- Log ring buffer (R7): 200 lines × 120 bytes, RAM budget
+  pinned by test; only `steering` / `InfinitESP` tags are
+  captured. Pinned by `tests/test_log_ring.cpp`.
+- PTY/replay shell tests (R8): `tests/host/run_r8.sh` drives
+  the unmodified component over a PTY against the JSONL corpus
+  — row writes go out exactly once with no blind retransmit
+  (R2: phases A/B/C were rewritten when R2 removed the 3×
+  retransmit for row writes; the repeat-on-mismatch half of R2
+  is pinned by the host scenario, not here), ACK is a no-op
+  for row writes, queue order with no head-of-line block,
+  90 s cache gate, 645-frame replay with no CRC failures.
+- Config guard (R6): `bus_jsonl.uart_id` must not be the bus
+  UART — config-time schema failure and boot-time pointer
+  check. Pinned by `tests/test_bus_jsonl_guard.py` (7 tests).
+
+Current counts (2026-12-15, combined node release): unit suite
+**307 tests / 18,819 checks / 0 failed**; host scenario all
+checks passed; R8 replay driver 29/29; config-guard suite 7/7;
+known-bugs suite OK (4 tests, 3 expected failures).

@@ -47,6 +47,7 @@ The live installation uses different IDs — see
 | `sensor.diy_thermostat_home_fan_mode` / `away` / `sleep` / `wake` / `manual_fan_mode` | Mirror of the 400A fan byte per activity: 0 Auto, 1 Low, 2 Med, 3 High; −1 = row not cached yet. Read-only, update every 60 s. |
 | `sensor.diy_thermostat_bus_reply_age` | Age of the last bus reply, seconds (diagnostic); −1 = none yet. |
 | `text_sensor.diy_thermostat_node_firmware_version` | Node firmware version, e.g. `node-fw build 31` (PR #31; constant `kNodeFwVersion`, bumped per node PR). Diagnostic — proves which build the live node runs. Expected live ID: `text_sensor.korridor_diy_thermostat_node_firmware_version` (not yet confirmed in live HA: the node has not been flashed with PR #31 yet). |
+| `text_sensor.diy_thermostat_steering_status` | Steering status (R1): why the nursery law did / did not move the manual pair on the last 30 s tick — `ok` / `off` / `BLE stale N s` / `BLE out of range` / `clock unsynced` / `NaN` / `row cache stale` / `write refused`. Diagnostic, published from the 30 s tick. Expected live ID: `text_sensor.korridor_diy_thermostat_steering_status` (prefix unconfirmed in live HA). |
 
 ### Binary sensors
 
@@ -90,10 +91,16 @@ stored bytes, not a live bus re-read on demand.
 | Entity (repo-predicted) | What it is |
 |---|---|
 | `select.diy_thermostat_hvac_mode` | Wall system mode: Off / Heat / Cool / Auto / Fan Only. One guarded 4605 write (byte 8) per choice; the 30 s publisher mirrors the mode the thermostat actually serves, so a wall-side flip lands here within ~45 s. Fan Only was not separately live-tested. |
-| `switch.diy_thermostat_nursery_temperature_control` | Nursery Temperature Control (D12). `RESTORE_DEFAULT_OFF`: after any reboot it stays off until turned on. Turning it **off** writes the mode-aware switch-off reset pair once (Heat: heat = target; Cool: cool = target; otherwise target / target + 3). One-shot, no retry. |
+| `switch.diy_thermostat_nursery_temperature_control` | Nursery Temperature Control (D12). `RESTORE_DEFAULT_OFF` restores the last saved state from flash — a switch left ON comes back ON — and defaults to OFF only when nothing was ever saved (ESPHome 2026.10.0); it does NOT mean "stays off after every reboot" (correction 2026-12-15, proven from ESPHome source). Turning it **off** writes the mode-aware switch-off reset pair once (Heat: heat = target; Cool: cool = target; otherwise target / target + 3). One-shot, no retry. |
 | `switch.diy_thermostat_fan_circulation` | Fan circulation gate. Hidden while automations are off. |
 | `switch.diy_thermostat_fan_control_enable` | First-test gate for the 400A fan byte. Hidden while automations are off. |
 | `switch.diy_thermostat_deadman_return` | Arms the dead-man return. Hidden while automations are off. |
+
+### Buttons
+
+| Entity (repo-predicted) | What it is |
+|---|---|
+| `button.diy_thermostat_dump_log` | "Dump Log" (R7). Replays the last ~200 `steering` / `InfinitESP` log lines (RAM ring, ~23.4 KiB worst case, no SD/Flash) to the ESPHome log, oldest first, so a silent steering exit — like the 2026-12-12 03:47 no-heat — can be read after the fact. Diagnostic; writes nothing to the bus and changes no state. |
 
 ### Hub-spawned telemetry (not in the YAML)
 

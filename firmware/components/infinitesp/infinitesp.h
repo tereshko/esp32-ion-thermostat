@@ -29,6 +29,11 @@
 // ESPHome shell over it — do not re-implement core logic here.
 #include "infinitesp_core.h"
 
+// Recent-log ring (R7): fixed-capacity RAM store for the last 200
+// `steering` / `InfinitESP` log lines, replayed by dump_log_ring().
+// Pure C++, pinned by tests/test_log_ring.cpp (see log_ring.h).
+#include "log_ring.h"
+
 namespace esphome {
 namespace sensor {
 class Sensor;
@@ -676,6 +681,11 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // Attach the bus_jsonl stream (see BusFrameSink above). Single sink; a
   // second bus_jsonl block in yaml would silently replace the first.
   void set_bus_jsonl(BusFrameSink *sink) { frame_sink_ = sink; }
+  // R6 (upstream #60): the bus UART pointer, so a bus_jsonl tap can refuse
+  // to run on it at boot if config validation was ever bypassed. The
+  // config-time FINAL_VALIDATE_SCHEMA in bus_jsonl/__init__.py is the
+  // primary guard; this is the second layer.
+  uart::UARTComponent *get_bus_uart() const { return parent_; }
   void set_zc_address(uint8_t addr) { zc_address_ = addr; }
   uint8_t get_zc_address() const { return zc_address_; }
   bool zc_enabled() const { return zc_address_ != 0; }
@@ -887,6 +897,24 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   bool write_activity_cool(uint8_t activity, uint8_t fahrenheit, bool deadband_exempt = false);
   bool write_activity_pair(uint8_t activity, uint8_t heat_f, uint8_t cool_f);
   bool write_activity_fan(uint8_t activity, uint8_t fan_mode);
+  // R2 read-back gates for the YAML adapters (thermostat.yaml).
+  // A write that only queued is NOT proof the wall serves the
+  // bytes — these answer only from a completed verification, and
+  // only when that verification belongs to the currently armed
+  // write (a stale OK from an earlier write never counts):
+  //   comfort_verify_pending(): a 400A write is awaiting its
+  //     read-back (a no-op write arms nothing, so this also tells
+  //     the caller a write went out as a frame);
+  //   comfort_pair_verified() / comfort_fan_verified(): the last
+  //     completed 400A verification matched AND its served row
+  //     holds the given pair / fan byte at the activity;
+  //   comfort_verify_armed_for(): the armed (still pending) 400A
+  //     write targets the given pair — the caller must not queue
+  //     another one on top of it.
+  bool comfort_verify_pending() const { return comfort_verify_pending_; }
+  bool comfort_pair_verified(uint8_t activity, uint8_t heat_f, uint8_t cool_f) const;
+  bool comfort_fan_verified(uint8_t activity, uint8_t fan_mode) const;
+  bool comfort_verify_armed_for(uint8_t activity, uint8_t heat_f, uint8_t cool_f) const;
   // Read-back getters for any activity (row bytes from the poll
   // cache; -1 while the row is not cached yet).
   int get_activity_heat_f(uint8_t activity) const;
@@ -916,6 +944,15 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   }
   infinitesp_core::SteerOffReset steer_off_reset(int mode, float target_f) const {
     return infinitesp_core::steer_off_reset(mode, target_f);
+  }
+  // Steering sensor-input validation (D12 + B7): why the law
+  // stays silent on a tick. The thermostat.yaml steering lambda
+  // records the reason so the R1 steering-status text sensor
+  // can show it ("BLE out of range"); kOk means the reading is
+  // usable. Pinned by tests/test_steering2.cpp.
+  infinitesp_core::SteerSensorReason steer_sensor_reason(float t_c, int ble_age_s,
+                                                         int now_ts) const {
+    return infinitesp_core::steer_sensor_reason(t_c, ble_age_s, now_ts);
   }
   // ============================================================
   // FAN CIRCULATION OWNERSHIP — thin wrapper over the pure core
@@ -1015,6 +1052,14 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // hooks may call this.
   bool sync_clock_from_source(std::string &detail);
   const std::string &get_last_clock_sync_result() const { return last_clock_sync_result_; }
+
+  // Log ring (R7, 2026-12-15): replay the kept log lines to the
+  // ESPHome log, oldest first, for the HA "Dump Log" button — the
+  // 2026-12-12 03:47 no-heat could not be diagnosed because the
+  // lines were gone by morning. The dump's own tag ("log_ring") is
+  // deliberately NOT a captured tag, so the dump never feeds itself.
+  // Pressing the button when the ring is empty prints that fact.
+  void dump_log_ring();
 
   // --- Vacation (SAM 3B04) domain methods ---
   // Each setter updates the vacation_* member (the source of truth for entity
@@ -1318,11 +1363,22 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   void push_vacation_frame_(uint8_t flag, uint8_t off, uint8_t val);
 
   // Queue a comfort-row write to fire delay_ms from now (drained by the
-  // write queue's scan-for-due loop, bus-idle gated, WRITE_ATTEMPTS retries).
+  // write queue's scan-for-due loop, bus-idle gated, sent once — a
+  // 400A row write never blind-retransmits, R2).
   // Used by command_setpoint_half's no-hold path so the row write lands after
   // the thermostat's manual-entry regeneration, without blocking younger
   // urgent writes in the queue.
   void defer_manual_row_write_(uint16_t reg, const std::vector<uint8_t> &row, uint32_t delay_ms);
+
+  // R2: (re-)queue an armed 400A/4605 row after its read-back
+  // verification mismatched. Throttled to one repeat per row per
+  // VERIFY_REPEAT_MIN_INTERVAL_MS (45 s): returns false when the
+  // throttle blocks, and the caller then keeps the verify armed so
+  // the next poll reply retries the repeat instead of dropping it.
+  // The frame itself goes through send_write_frame_(), so it is
+  // still sent once and still passes the TX-time verdict.
+  bool queue_verify_repeat_(uint16_t reg_key, const std::vector<uint8_t> &row,
+                            uint32_t &last_repeat_ms);
 
   // PRODUCTION (phase3-control build): shared core of write_manual_cool /
   // write_manual_heat. is_heat selects row offset 28, cool offset 29.
@@ -1366,16 +1422,35 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   static constexpr uint32_t COMFORT_WRITE_MIN_INTERVAL_MS = 10000;   // global, all 400A writes
   static constexpr uint32_t BUS_HEALTH_MAX_REPLY_AGE_MS = 60000;     // thermostat must have answered a poll this recently
   static constexpr uint32_t EQUIP_STATE_MAX_AGE_MS = 120000;         // staleness ceiling for the passive equipment getters
-  uint32_t last_tstat_reply_ms_{0};     // millis() of the last thermostat reply to our poll (0 = never)
+  uint64_t last_tstat_reply_ms_{0};     // now64_() of the last thermostat reply to our poll (0 = never)
   uint32_t last_comfort_write_ms_{0};   // millis() of the last queued comfort write (0 = never)
   uint32_t last_comfort_poll_ms_{0};    // millis() of the last dedicated zone-1 comfort-row poll (0 = never)
   static constexpr uint32_t COMFORT_POLL_INTERVAL_MS = 45000;  // dedicated 400A refresh, keeps the RMW base < 90 s old
   // Post-write verification (this dialect has no write ACK): the row a
   // comfort write queued, held until the next real 400A reply lands in
-  // handle_reply_() and is compared against it; a mismatch is logged.
+  // handle_reply_() and is compared against it — on the WRITTEN bytes
+  // only (comfort_verify_mask_: a full-row comparison would cry
+  // mismatch on live bytes the wall legitimately moved). A mismatch
+  // does not just log: R2 re-queues the row (once per 45 s, see
+  // VERIFY_REPEAT_MIN_INTERVAL_MS), because a lost frame with no
+  // retry is a silent stranded setpoint — the 2026-12-12 no-heat
+  // suspect. The last completed verification is kept (row + outcome
+  // + arming sequence) so the YAML adapters can gate on it: fan
+  // circulation claims ownership, and the dead-man marks an outage
+  // handled, ONLY once the wall verifiably serves the written bytes.
+  // A stale OK never counts: verify_currently_ok() requires the
+  // completed verification to belong to the currently armed write
+  // (done_seq == armed_seq).
   std::vector<uint8_t> comfort_verify_row_;
   uint8_t comfort_verify_activity_{0};
+  uint8_t comfort_verify_mask_{0};  // kVerifyMask* bits of the bytes this write changed
   bool comfort_verify_pending_{false};
+  std::vector<uint8_t> comfort_verify_last_row_;  // served row of the last completed verification
+  bool comfort_verify_last_ok_{false};            // that verification matched
+  uint32_t comfort_verify_armed_seq_{0};          // arming counter, bumped on every arm
+  uint32_t comfort_verify_done_seq_{0};           // arming the last completed verification judged
+  uint32_t last_comfort_repeat_ms_{0};            // millis() of the last R2 repeat of this row (0 = never)
+  static constexpr uint32_t VERIFY_REPEAT_MIN_INTERVAL_MS = 45000;  // at most one R2 repeat per row per 45 s
 
   // System-mode write-core (4605): sibling of write_comfort_bytes_()
   // with the same guard order minus the setpoint-only ones (no °F
@@ -1384,7 +1459,10 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // no-op -> bus-health gate -> rate limit -> queue ONE full-row
   // func-0x0C RMW frame + write-through cache + arm verification.
   // The verification compares ONLY byte 8: other row bytes are
-  // live and may legitimately differ on the verifying reply.
+  // live and may legitimately differ on the verifying reply. A
+  // mismatch re-queues the row (R2, once per 45 s) exactly like
+  // the comfort row; the last completed verification is kept
+  // (row + outcome + arming sequence) for the same reason.
   bool write_sysctrl_mode_(uint8_t mode);
   static constexpr uint32_t SYSCTRL_WRITE_MIN_INTERVAL_MS = 10000;  // mode writes, own stamp
   static constexpr uint32_t SYSCTRL_POLL_INTERVAL_MS = 45000;       // dedicated 4605 refresh, comfort-row cadence
@@ -1392,6 +1470,11 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   uint32_t last_sysctrl_poll_ms_{0};    // millis() of the last dedicated 4605 poll (0 = never)
   std::vector<uint8_t> sysctrl_verify_row_;
   bool sysctrl_verify_pending_{false};
+  std::vector<uint8_t> sysctrl_verify_last_row_;  // served row of the last completed verification
+  bool sysctrl_verify_last_ok_{false};            // that verification matched (byte 8)
+  uint32_t sysctrl_verify_armed_seq_{0};          // arming counter, bumped on every arm
+  uint32_t sysctrl_verify_done_seq_{0};           // arming the last completed verification judged
+  uint32_t last_sysctrl_repeat_ms_{0};            // millis() of the last R2 repeat of this row (0 = never)
 
   // Vacation config (members). vacation_hours_ is the commanded value between
   // a write and the next 3B04 slow-poll reply, then the served (adopted) value.
@@ -1741,6 +1824,19 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   };
   std::deque<HoldEvent> hold_events_;
 
+  // Recent-log ring (R7, 2026-12-15): the last 200 `steering` /
+  // `InfinitESP` log lines, RAM-only (24,008 bytes worst case, see
+  // log_ring.h). Kept so a silent steering exit can be read after
+  // the fact — the 2026-12-12 03:47 no-heat had no log left by
+  // morning. setup() feeds it from the logger callback; the HA
+  // "Dump Log" button replays it via dump_log_ring(). Lines logged
+  // before setup() runs are not captured.
+  infinitesp_core::LogRing log_ring_;
+  // Logger-callback sink for the ring: forwards wanted lines only.
+  // Runs inside the log call — never log from here (recursion) and
+  // never allocate; LogRing::push does neither.
+  void on_log_ring_(uint8_t level, const char *tag, const char *message, size_t message_len);
+
   uint16_t compute_crc_(const uint8_t *data, uint16_t len) const;
 
   // Per-device register storage: address → (register_key → data)
@@ -1748,7 +1844,12 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // millis() stamp of the last store_register_() from a real bus frame per
   // (addr, register_key), for freshness-gated sources (outdoor temperature
   // repoint, issue #53). Write-through updates never advance this stamp.
-  std::map<uint8_t, std::map<uint16_t, uint32_t>> register_last_ms_;
+  std::map<uint8_t, std::map<uint16_t, uint64_t>> register_last_ms_;
+
+  // Monotonic 64-bit clock over millis() (N6): the freshness stamps and
+  // the thermostat reply stamp must not look young after a 49.7-day wrap.
+  mutable infinitesp_core::Clock64 clock64_;
+  uint64_t now64_() const { return clock64_.extend(millis()); }
 
   // Table names learned by probing each observed device's 0xNN01 tabledef
   // register as ADDR_FAKESAM (0x93). Keyed by (device addr, table number).
@@ -1956,8 +2057,14 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
     uint32_t fire_ms;
     uint8_t attempts_left;
     bool sent = false;
+    uint64_t queued_ms = 0;  // now64_() at enqueue, for the TX-time verdict
   };
   std::deque<PendingRetransmit> pending_retransmits_;
+
+  // A guarded write (400A/4605) waiting longer than this in the queue is
+  // dropped at TX instead of sent from a stale row snapshot (N2/N4). Above
+  // the 10 s deferred row write, well under the 90 s row-freshness ceiling.
+  static constexpr uint32_t WRITE_TX_MAX_QUEUE_AGE_MS = 30000;
 
   // Deferred mode-write adoption check: armed when the retransmit queue
   // drains a 3B02 mode write, checked MODE_ADOPT_VERIFY_MS later against

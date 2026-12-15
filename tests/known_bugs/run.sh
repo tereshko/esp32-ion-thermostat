@@ -10,12 +10,7 @@ cd "$(dirname "$0")"
 CXX="${CXX:-g++}"
 PYTHON="${PYTHON:-python3}"
 mkdir -p build
-"$CXX" -std=c++17 -O1 -Wall -Wextra \
-  -I../../firmware/components/infinitesp \
-  -I.. \
-  xfail_main.cpp \
-  test_node_known_bugs.cpp \
-  -o build/run_known_bugs
-
-./build/run_known_bugs
+# The node (C++) known-bugs N1/N6 are fixed and promoted to
+# tests/test_core_fixes.cpp; add new XFAIL files here and to this
+# compile line when a new open node finding needs one.
 "$PYTHON" -m unittest -v test_tools_known_bugs
