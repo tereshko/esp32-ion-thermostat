@@ -39,8 +39,9 @@ below.
 - **Node: live on the bus since 2026-11-30.** The unified firmware
   (`firmware/thermostat.yaml`) is flashed and validated: guarded 400A
   setpoint writes, nursery steering from a BLE room sensor, and full bus
-  telemetry in Home Assistant. The node is powered from the bus through
-  an isolated supply.
+  telemetry in Home Assistant. The node is powered over USB; bus power
+  is not in use (owner, 2026-12-15 — an earlier claim of bus power
+  from 2026-11-30 was wrong).
 - **HVAC mode control proven 2026-12-01:** the system mode (Auto / Heat /
   Cool / Off) is written through table 4605 and switched live from Home
   Assistant.

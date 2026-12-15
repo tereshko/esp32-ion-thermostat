@@ -27,8 +27,10 @@ in `firmware-history/`; the decision log is `STATUS-AND-PLAN.md`.
 - 2026-11-26 — this repository created (public). The unified node
   firmware becomes the single codebase.
 - 2026-11-30 — the unified build is live: 10 setpoints in HA, OAT
-  from the outdoor unit, both room sensors steering. The node runs
-  on bus power (Mornsun chain) from this date.
+  from the outdoor unit, both room sensors steering. The node is
+  powered over USB; bus power is not in use (corrected 2026-12-15 —
+  the earlier "bus power (Mornsun chain)" claim was wrong; whether
+  the chain was ever fitted is unrecorded).
 
 ## December 2026 — the node
 
