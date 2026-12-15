@@ -79,6 +79,7 @@ extern lv_obj_t *g_scr[SCR_COUNT];
 extern lv_obj_t *g_settings_scroll_list, *g_about_scroll_list;
 
 bool build_all_screens(bool show_progress = false);
+void ui_set_menu_tap_allowed(bool allowed);
 void startup_screen_show(bool new_firmware);
 void startup_screen_progress(int percent, const char *stage);
 void startup_screen_remove(void);

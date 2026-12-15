@@ -123,12 +123,14 @@ merges.
 
 ## Next steps
 
-1. Open the panel build 30 PR. Review CI and the host-rendered frames.
-2. Flash the separate build 31 benchmark to the display panel on the
-   existing wiring at 26.7 MHz. Compare with build 30 in Settings and
-   About. Check both swipe directions, false taps, screen transitions
-   and visible artifacts. Verify BLE search, room naming and the numeric
-   keyboard on-device. Use the results to decide what to change next.
+1. Review the panel build 30 PR and the follow-up for the current
+   native FSPI harness and gesture fixes.
+2. Verify build 38 at 40 MHz on the panel. Check fast swipes and touches
+   that interrupt inertial scrolling, then ordinary taps and both list
+   edges. Verify BLE search, room naming and the numeric keyboard
+   on-device. Build 36 ran at 40 MHz without visible artifacts on the
+   native harness. Build 37 at 80 MHz produced a black display and was
+   rolled back.
 3. After the panel is verified, take the node review items below one at
    a time. Use the host bus emulator before testing on the live node.
 

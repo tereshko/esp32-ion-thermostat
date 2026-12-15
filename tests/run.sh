@@ -31,6 +31,7 @@ mkdir -p build
   test_panel_units.cpp \
   test_panel_ble.cpp \
   test_panel_scroll.cpp \
+  test_panel_touch.cpp \
   -o build/run_tests
 
 ./build/run_tests
