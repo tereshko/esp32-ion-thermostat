@@ -54,6 +54,7 @@ The live installation uses different IDs — see
 |---|---|
 | `binary_sensor.diy_thermostat_device_status` | ESPHome status platform: node online. |
 | `binary_sensor.diy_thermostat_bus_healthy` | Bus-health gate input, published every 30 s. |
+| `binary_sensor.diy_thermostat_burner_active` | Burner Active (PR #35, `device_class: heat`), published from the 30 s interval only when known. Furnace reply `0306` bytes [5..6]: `02 A8` burning vs `00 C8` otherwise; forced 0 while the thermostat's `0305` marker byte [11] is `0x00` (commissioning transient). 120 s freshness gate — stale/missing reads unknown, never a frozen ON. Live ID: `binary_sensor.korridor_diy_thermostat_burner_active`. Stage (0306/0316), blower RPM and airflow CFM are hub-spawned sensors, see below. |
 
 ### Numbers — the ten setpoint numbers
 
@@ -110,8 +111,6 @@ passively-snooped bus values — read-only.
 
 ### Not present
 
-- No firmware-version sensor in `main` yet (planned as a separate
-  change; no entity ID to quote until it lands).
 - No climate entity, no wall-temperature entity (by design, §6).
 
 ## The HA package (`firmware/home-assistant.yaml`) — NOT installed
@@ -176,27 +175,25 @@ max 2 columns) built on
   - "Держать по детской" — the nursery control switch.
   - "Тепло вручную" / "Холод вручную" — manual heat/cool setpoint
     numbers, slider display.
+  - "Включение (сдвиг)" / "Выключение (сдвиг)" — nursery on/off
+    offset numbers (PR #29), slider display.
+- **Печь (Furnace) grid** (PR #35): "Горелка" — Burner Active;
+  "Ступень нагрева" — IDU heat stage (0/1/2, accepted demand, not
+  flame proof); "Вентилятор" — blower RPM; "Расход воздуха" —
+  airflow CFM.
 - **Комнаты (Rooms) chips**: Room 1 temperature, Room 1 humidity,
-  Room 2 temperature, heat source text, bus-healthy chip.
+  Room 2 temperature, heat source text, bus-healthy chip, node
+  firmware version chip (PR #31, e.g. `node-fw build 35`).
+
+Post-flash sequence for these cards: `docs/UPDATE-CHECKLIST.md`.
 
 ### Not in the dashboard yet
 
-The dashboard predates PR #29: it has no cards for the nursery
-on/off offset numbers. To add them, append two number cards (live
-IDs — see below):
-
-```yaml
-- type: custom:mushroom-number-card
-  entity: number.korridor_diy_thermostat_nursery_on_offset_f
-  name: Включение (сдвиг)
-  icon: mdi:thermometer-plus
-  display_mode: slider
-- type: custom:mushroom-number-card
-  entity: number.korridor_diy_thermostat_nursery_off_offset_f
-  name: Выключение (сдвиг)
-  icon: mdi:thermometer-minus
-  display_mode: slider
-```
+Nothing known — the offset cards (PR #29), the furnace section
+(PR #35) and the firmware-version chip (PR #31) all landed in the
+repo dashboard. The dashboard still predates the pending core fixes
+F1–F5 and the steering-status sensor (R1): those have no cards yet
+because they have no entities yet.
 
 A second workspace file, `ha-simple-thermostat-card.yaml` (not in
 this repo), is a plain Tile-card stack using the **repo-predicted**
@@ -222,6 +219,13 @@ repo names would break the live dashboard.
 | `number.korridor_diy_thermostat_manual_cool_setpoint` | `number.diy_thermostat_manual_cool_setpoint` | ✗ prefix differs — live ID is `korridor_` |
 | `sensor.korridor_diy_thermostat_room_2_temperature` | `sensor.diy_thermostat_room_2_temperature` | ✗ prefix differs — live ID is `korridor_` |
 | `binary_sensor.korridor_diy_thermostat_bus_healthy` | `binary_sensor.diy_thermostat_bus_healthy` | ✗ prefix differs — live ID is `korridor_` |
+| `number.korridor_diy_thermostat_nursery_on_offset_f` | `number.diy_thermostat_nursery_on_offset_f` | ✗ prefix differs — live ID is `korridor_` (PR #29) |
+| `number.korridor_diy_thermostat_nursery_off_offset_f` | `number.diy_thermostat_nursery_off_offset_f` | ✗ prefix differs — live ID is `korridor_` (PR #29) |
+| `text_sensor.korridor_diy_thermostat_node_firmware_version` | `text_sensor.diy_thermostat_node_firmware_version` | ✗ prefix differs — live ID is `korridor_` (PR #31; expected, not yet confirmed live) |
+| `binary_sensor.korridor_diy_thermostat_burner_active` | `binary_sensor.diy_thermostat_burner_active` | ✗ prefix differs — live ID is `korridor_` (PR #35) |
+| `sensor.korridor_diy_thermostat_idu_heat_stage` | `sensor.diy_thermostat_idu_heat_stage` | ✗ prefix differs — live ID is `korridor_` (PR #35, hub-spawned) |
+| `sensor.korridor_diy_thermostat_blower_rpm` | `sensor.diy_thermostat_blower_rpm` | ✗ prefix differs — live ID is `korridor_` (PR #35, hub-spawned) |
+| `sensor.korridor_diy_thermostat_airflow_cfm` | `sensor.diy_thermostat_airflow_cfm` | ✗ prefix differs — live ID is `korridor_` (PR #35, hub-spawned) |
 
 Why:
 
