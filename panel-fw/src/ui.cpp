@@ -6,6 +6,8 @@
  * handlers only mutate PanelState, call refresh_ui(true) and go().
  * No screen is ever created or deleted after boot. */
 #include "ui.h"
+#include "panel_touch.h"
+#include "panel_reference.h"
 #include "fonts.h"
 #include "theme.h"
 #include "net.h"
@@ -902,6 +904,10 @@ static void make_bottom_bar(lv_obj_t *scr, int active) {
 static lv_point_t g_guard_press_pt;
 static lv_obj_t *g_guard_scroll_obj;
 static int32_t g_guard_scroll_y;
+static bool g_guard_dragged;
+static bool g_menu_tap_allowed = true;
+
+void ui_set_menu_tap_allowed(bool allowed) { g_menu_tap_allowed = allowed; }
 
 static void row_guard_pressed(lv_event_t *e) {
   lv_indev_t *indev = lv_event_get_indev(e);
@@ -909,6 +915,7 @@ static void row_guard_pressed(lv_event_t *e) {
   else g_guard_press_pt = {0, 0};
   g_guard_scroll_obj = nullptr;
   g_guard_scroll_y = 0;
+  g_guard_dragged = false;
   lv_obj_t *o = lv_event_get_target_obj(e);
   for (lv_obj_t *p = o ? lv_obj_get_parent(o) : nullptr; p; p = lv_obj_get_parent(p)) {
     if (lv_obj_is_scrollable(p)) {
@@ -919,18 +926,26 @@ static void row_guard_pressed(lv_event_t *e) {
   }
 }
 static bool row_guard_is_drag(lv_event_t *e) {
-  lv_indev_t *indev = lv_event_get_indev(e);
-  if (indev) {
+  if (auto *indev = lv_event_get_indev(e)) {
     lv_point_t point;
     lv_indev_get_point(indev, &point);
-    if (LV_ABS(point.x - g_guard_press_pt.x) > 14 ||
-        LV_ABS(point.y - g_guard_press_pt.y) > 14) return true;
+    g_guard_dragged |= panel_touch::moved(g_guard_press_pt.x, g_guard_press_pt.y, point.x, point.y);
   }
-  return g_guard_scroll_obj &&
-         lv_obj_get_scroll_y(g_guard_scroll_obj) != g_guard_scroll_y;
+  g_guard_dragged |= g_guard_scroll_obj &&
+                     lv_obj_get_scroll_y(g_guard_scroll_obj) != g_guard_scroll_y;
+  return g_guard_dragged;
 }
+
+static void row_guard_pressing(lv_event_t *e) {
+  row_guard_is_drag(e);
+}
+
+static bool row_guard_blocks_action(lv_event_t *e) {
+  return row_guard_is_drag(e) || (lv_event_get_indev(e) && !g_menu_tap_allowed);
+}
+
 static void row_guard_release(lv_event_t *e) {
-  if (!row_guard_is_drag(e)) return;
+  if (!row_guard_blocks_action(e)) return;
   /* Stopping the release also skips the class handler's one
    * legitimate job — clearing the PRESSED state — so do that
    * part here; the checkable flip is what is being blocked. */
@@ -938,10 +953,11 @@ static void row_guard_release(lv_event_t *e) {
   lv_event_stop_processing(e);
 }
 static void row_guard_click(lv_event_t *e) {
-  if (row_guard_is_drag(e)) lv_event_stop_processing(e);
+  if (row_guard_blocks_action(e)) lv_event_stop_processing(e);
 }
 static void row_guard_attach(lv_obj_t *o) {
   lv_obj_add_event_cb(o, row_guard_pressed, LV_EVENT_PRESSED, NULL);
+  lv_obj_add_event_cb(o, row_guard_pressing, LV_EVENT_PRESSING, NULL);
   lv_obj_add_event_cb(o, row_guard_release,
                       (lv_event_code_t)(LV_EVENT_RELEASED | LV_EVENT_PREPROCESS), NULL);
   lv_obj_add_event_cb(o, row_guard_click,
@@ -959,11 +975,10 @@ static lv_obj_t *make_list(lv_obj_t *scr) {
   lv_obj_set_pos(list, 0, 78);
   style_plain_obj(list);
   lv_obj_set_scrollable(list, true);
-  /* B3 (review 2026-12-08): no elastic overshoot on the lists.
-   * The rubber-band return at the edges is a second animation
-   * system fighting the finger and it reads as bounce, not as
-   * feedback, on a settings menu. Momentum (throw) stays. */
-  lv_obj_set_scroll_elastic(list, false);
+  lv_obj_set_scroll_dir(list, LV_DIR_VER);
+  // Intentionally allow the same pull and return at both ends.
+  lv_obj_set_scroll_elastic(list, true);
+  lv_obj_set_scroll_chain(list, false);
   /* No visible scrollbar on the menu/list pages (UI report
    * 2026-12-07: the Settings list showed a scrollbar although
    * the page is a menu, not a document). Scrolling itself is
@@ -1430,7 +1445,7 @@ static lv_obj_t *step_val(lv_obj_t *p, int x, int y, int w, const lv_font_t *f, 
 }
 
 /* ================= dynamic widget handles (refresh targets) ================= */
-static lv_obj_t *lbl_mode_pill, *lbl_hum, *lbl_big, *lbl_main_prof;
+static lv_obj_t *lbl_mode_pill, *lbl_hum, *lbl_big, *lbl_main_room, *lbl_main_prof;
 static lv_obj_t *mode_pill_btn, *mode_pill_half_l, *mode_pill_half_r;
 static Picker pk_main_mode, pk_sys_mode, pk_sys_com, pk_fan_circ;
 static lv_obj_t *sp_pill, *sp_icon, *sp_val;
@@ -1447,7 +1462,7 @@ static lv_obj_t *sen_names[BLE_SLOT_COUNT];
 static lv_obj_t *sen_vals[BLE_SLOT_COUNT + 2], *sen_chks[BLE_SLOT_COUNT + 2];
 static lv_obj_t *sen_rows[BLE_SLOT_COUNT + 2];
 
-static int room_source(int slot) { return slot < 2 ? slot : slot + 2; }
+using panel_reference::room_source;
 static lv_obj_t *lbl_vac_days, *lbl_vac_h, *lbl_vac_c;
 static lv_obj_t *lbl_filter_val, *bar_filter, *lbl_wd_noheat, *lbl_wd_long, *lbl_alert_low, *lbl_alert_hum;
 static lv_obj_t *lbl_lux_val, *set_val_bright, *set_val_vol, *lbl_bright_val, *set_val_time;
@@ -1627,6 +1642,9 @@ static void build_main(void) {
    * ecobee shows the bare number — no degree sign (owner photo).
    * font_huge is 128 px now: "73" = 154 px wide (photo ~146). */
   lbl_big = LctrW(scr, 0, 196, 320, &font_huge, C_TEXT, "--");
+  lbl_main_room = LctrW(scr, 20, 306, 280, F_VALUE, C_MUT, "");
+  lv_label_set_long_mode(lbl_main_room, LV_LABEL_LONG_MODE_DOTS);
+  lv_obj_set_hidden(lbl_main_room, true);
 
   lv_obj_t *tap = ghost_btn(scr, 20, 182, 280, 190);
   /* no pressed fill here (owner, 2026-12-10): on a 280x190 zone
@@ -2189,7 +2207,7 @@ static void sensor_ble_cb(lv_event_t *e) {
 static void sensor_remove_cb(lv_event_t *e) {
   int slot = (int)(intptr_t)lv_event_get_user_data(e);
   if (!ble_clear(slot)) return;
-  if (S.ref_source == room_source(slot)) S.ref_source = 2;  /* wall */
+  if (S.ref_source == room_source(slot)) S.ref_source = panel_reference::kAverage;
   refresh_ui(true);
 }
 static void build_sensors(void) {
@@ -2219,6 +2237,7 @@ static void build_sensors(void) {
     lv_obj_set_style_bg_opa(remove, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(remove, 0, 0);
     Lctr(remove, &font_18, C_MUT, "Remove");
+    row_guard_attach(remove);
     lv_obj_add_event_cb(remove, sensor_remove_cb, LV_EVENT_CLICKED, (void *)(intptr_t)slot);
   }
   for (int source = 2; source <= 3; ++source) {
@@ -2698,6 +2717,7 @@ static void build_blesens(void) {
     ble_row_name[i] = stack_name(r, "");
     name_cap(ble_row_name[i], 248);
     ble_row_val[i] = stack_value(r, "");
+    name_cap(ble_row_val[i], 248);
     sig_bars_make(r, LV_ALIGN_TOP_RIGHT, -16, (STACK_INFO_H - WIFI_SIGNAL_H) / 2, ble_row_bar[i]);
     set_hidden_if(r, true);
     lv_obj_add_event_cb(r, ble_row_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
@@ -3670,8 +3690,22 @@ static int derived_profile(void) {
 void refresh_ui(bool force) {
   char buf[256];
   float rtc = g_temp_c;
-  bool sht_ok = !isnan(rtc) && rtc > -40.0f;
+  bool sht_ok = isfinite(rtc) && rtc > -40.0f;
   float rtf = sht_ok ? rtc * 9.0f / 5.0f + 32.0f : 0.0f;
+  panel_reference::Readings readings;
+  if (sht_ok) readings.wall = rtc;
+  const uint32_t sample_time = millis();
+  for (int slot = 0; slot < BLE_SLOT_COUNT; ++slot) {
+    if (!ble_slot_has(slot)) continue;
+    readings.names[slot] = ble_room_name(slot);
+    ble_slot_temp_c(slot, &readings.rooms[slot], sample_time);
+  }
+  const auto ambient = readings.display(S.ref_source);
+  const bool ambient_ok = isfinite(ambient.temperature);
+  char display_temp[8] = "--";
+  if (ambient_ok)
+    panel_temp::format_measured_c(display_temp, sizeof(display_temp),
+                                  ambient.temperature, units_c(), 0, false);
   float hum = g_hum;
   bool hum_ok = !isnan(hum);
   float luxv = g_lux;
@@ -3768,6 +3802,10 @@ void refresh_ui(bool force) {
         for (; *p; p++) sig = sig * 33UL + (unsigned char)*p;
         sig = sig * 131UL + 1UL;   /* terminator: "ab"+"c" != "a"+"bc" */
       };
+      mix_str(display_temp);
+      if (act == g_scr[SCR_MAIN]) mix_str(ambient.room_name);
+      if (act == g_scr[SCR_STANDBY] && ambient_ok && units_c())
+        mix((long)lroundf(ambient.temperature * 10.0f));
       if (act == g_scr[SCR_WIFI] || act == g_scr[SCR_WIFINETS] ||
           act == g_scr[SCR_ABOUT] || act == g_scr[SCR_MENU]) {
         mix(g_wifi_connected);
@@ -3787,8 +3825,8 @@ void refresh_ui(bool force) {
         mix((long)g_ble_gen);
         mix(ble_scanning());
         for (int s = 0; s < BLE_SLOT_COUNT; s++) {
-          float tc;
-          mix(ble_slot_temp_c(s, &tc, millis()) ? (long)lroundf(tc * 10.0f) : -9999L);
+          const float tc = readings.rooms[s];
+          mix(isfinite(tc) ? (long)lroundf(tc * 10.0f) : -9999L);
         }
       }
       if (act == g_scr[SCR_TIME]) mix_str(g_wx_zip);
@@ -3808,11 +3846,8 @@ void refresh_ui(bool force) {
      * point at one persistent buffer via set_text_static — the
      * 1 Hz temperature path never reallocates a label buffer. */
     static char bar_buf[8] = "";
-    char tb[8];
-    if (sht_ok) panel_temp::format_measured_c(tb, sizeof(tb), rtc, units_c(), 0, false);
-    else snprintf(tb, sizeof(tb), "--");
-    if (strcmp(tb, bar_buf) != 0) {
-      snprintf(bar_buf, sizeof(bar_buf), "%s", tb);
+    if (strcmp(display_temp, bar_buf) != 0) {
+      snprintf(bar_buf, sizeof(bar_buf), "%s", display_temp);
       for (int i = 0; i < bar_temp_count; i++)
         lv_label_set_text_static(bar_temp_lbls[i], bar_buf);
     }
@@ -3866,22 +3901,12 @@ void refresh_ui(bool force) {
     else snprintf(buf, sizeof(buf), "--");
     set_text_if(lbl_main_wx, buf);
     set_text_if(lbl_main_prof, S.vac_on ? "Vacation" : prof_names[dprof]);
-    { /* B4: the main digits and the standby digits are the same
-       * string — one persistent buffer, set_text_static, no
-       * realloc on the 1 Hz path. Both labels are written ONLY
-       * here (and at build), so the static text is never mixed
-       * with an allocating write. */
+    set_text_if(lbl_main_room, ambient.room_name);
+    set_hidden_if(lbl_main_room, !ambient.room_name[0]);
+    {
       static char big_buf[8] = "";
-      char tb[8];
-      /* whole degrees in both units: the display-numeral
-       * fonts have no '.' glyph (host-render catch, build 28)
-       * and the ecobee main number is whole-degree anyway;
-       * tenths live on the Sensors screen. */
-      if (sht_ok) panel_temp::format_measured_c(tb, sizeof(tb), rtc, units_c(),
-                                                0, false);
-      else snprintf(tb, sizeof(tb), "--");
-      if (strcmp(tb, big_buf) != 0) {
-        snprintf(big_buf, sizeof(big_buf), "%s", tb);
+      if (strcmp(display_temp, big_buf) != 0) {
+        snprintf(big_buf, sizeof(big_buf), "%s", display_temp);
         lv_label_set_text_static(lbl_big, big_buf);
         lv_label_set_text_static(sb_big, big_buf);
       }
@@ -3937,9 +3962,9 @@ void refresh_ui(bool force) {
   }
   if (act == g_scr[SCR_STANDBY]) {
     /* ---------- STANDBY (real clock since 2026-12-11) ---------- */
-    if (sht_ok) {
+    if (ambient_ok) {
       char tb[16];
-      panel_temp::format_measured_c(tb, sizeof(tb), rtc, units_c(),
+      panel_temp::format_measured_c(tb, sizeof(tb), ambient.temperature, units_c(),
                                     units_c() ? 1 : 0, false);
       snprintf(buf, sizeof(buf), "%s · %s", mode_sb[m], tb);
     }
@@ -4107,48 +4132,39 @@ void refresh_ui(bool force) {
   }
   if (act == g_scr[SCR_SENSORS]) {
     /* ---------- SENSORS ---------- */
-    /* Wall (SHT40) and the average of every source that has
-     * a live reading; a picked BLE sensor that went silent
-     * reads "--" and drops out of the average. */
-    double sum_f = 0.0;
-    int n_f = 0;
     if (sht_ok) {
       fmt_meas_f(buf, sizeof(buf), (double)rtf, 1);
-      set_text_if(sen_vals[2], buf);
-      sum_f += rtf;
-      n_f++;
+      set_text_if(sen_vals[panel_reference::kWall], buf);
     }
-    set_hidden_if(sen_rows[2], !sht_ok);
+    set_hidden_if(sen_rows[panel_reference::kWall], !sht_ok);
     for (int s = 0; s < BLE_SLOT_COUNT; ++s) {
       const int source = room_source(s);
-      bool assigned = ble_slot_has(s);
+      const bool assigned = readings.names[s] != nullptr;
       set_hidden_if(sen_rows[source], !assigned);
-      if (assigned) {
-        set_text_if(sen_names[s], ble_room_name(s));
-        float tc;
-        if (ble_slot_temp_c(s, &tc, millis())) {
-          double tf = (double)tc * 9.0 / 5.0 + 32.0;
-          fmt_meas_f(buf, sizeof(buf), tf, 1);
-          set_text_if(sen_vals[source], buf);
-          sum_f += tf;
-          n_f++;
-        } else if (ble_last_display_temp_c(s, &tc)) {
-          char last[32];
-          fmt_meas_f(last, sizeof(last), (double)tc * 9.0 / 5.0 + 32.0, 1);
-          snprintf(buf, sizeof(buf), "Last %s", last);
-          set_text_if(sen_vals[source], buf);
-        } else {
-          set_text_if(sen_vals[source], "Waiting for sensor");
-        }
+      if (!assigned) continue;
+
+      set_text_if(sen_names[s], readings.names[s]);
+      float tc = readings.rooms[s];
+      if (isfinite(tc)) {
+        panel_temp::format_measured_c(buf, sizeof(buf), tc, units_c(), 1, true);
+        set_text_if(sen_vals[source], buf);
+      } else if (ble_last_display_temp_c(s, &tc)) {
+        char last[32];
+        panel_temp::format_measured_c(last, sizeof(last), tc, units_c(), 1, true);
+        snprintf(buf, sizeof(buf), "Last %s", last);
+        set_text_if(sen_vals[source], buf);
+      } else {
+        set_text_if(sen_vals[source], "Waiting for sensor");
       }
     }
-    set_hidden_if(sen_rows[3], n_f < 2);
-    if (n_f >= 2) {
-      fmt_meas_f(buf, sizeof(buf), sum_f / n_f, 1);
-      set_text_if(sen_vals[3], buf);
+    const auto average = readings.average();
+    set_hidden_if(sen_rows[panel_reference::kAverage], average.count == 0);
+    if (average.count) {
+      panel_temp::format_measured_c(buf, sizeof(buf), average.temperature, units_c(), 1, true);
+      set_text_if(sen_vals[panel_reference::kAverage], buf);
     }
     for (int i = 0; i < BLE_SLOT_COUNT + 2; ++i)
-      set_hidden_if(sen_chks[i], S.ref_source != i);
+      set_hidden_if(sen_chks[i], ambient.source != i);
   }
   if (act == g_scr[SCR_BLESENS]) {
     ble_shown_count = ble_search_results(ble_shown);
@@ -4169,14 +4185,16 @@ void refresh_ui(bool force) {
         continue;
       }
       set_hidden_if(ble_rows[i], false);
-      char name[BLE_SENSOR_NAME_SIZE];
-      sensor_display_name(ble_shown[i], name);
-      set_text_if(ble_row_name[i], name);
-      double tf = (double)ble_shown[i].temp_c * 9.0 / 5.0 + 32.0;
-      char tb[16];
-      fmt_meas_f(tb, sizeof(tb), tf, 1);
       const BleDiscovered &sensor = ble_shown[i];
-      if (sensor.name[0]) {
+      const int room = ble_room_slot(sensor.mac);
+      char name[BLE_SENSOR_NAME_SIZE];
+      sensor_display_name(sensor, name);
+      set_text_if(ble_row_name[i], room >= 0 ? ble_room_name(room) : name);
+      char tb[16];
+      panel_temp::format_measured_c(tb, sizeof(tb), sensor.temp_c, units_c(), 1, true);
+      if (room >= 0) {
+        snprintf(buf, sizeof(buf), "Assigned  ·  %s  %d%%", tb, (int)sensor.battery_pct);
+      } else if (sensor.name[0]) {
         snprintf(buf, sizeof(buf), "%s  %d%%   %02X:%02X:%02X", tb, (int)sensor.battery_pct,
                  (unsigned)sensor.mac[3], (unsigned)sensor.mac[4], (unsigned)sensor.mac[5]);
       } else {

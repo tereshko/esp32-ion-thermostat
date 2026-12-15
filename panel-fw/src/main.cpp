@@ -95,6 +95,7 @@
 #include <lvgl.h>
 #include <math.h>
 #include "ui.h"
+#include "panel_touch.h"
 #include "panel_update.h"
 #include "net.h"
 #include "ble_sensors.h"
@@ -235,7 +236,27 @@ lv_result_t lv_mem_test_core(void) {
  * reverted in Build 1a — dark panel on the bench; those knobs
  * stay off. Raising the clock again waits for the final PCB
  * (short traces, native FSPI pins). */
+// The current panel harness uses the native SPI2 pin map. A legacy
+// harness can opt out and retains its original clock.
+#ifndef PANEL_LCD_NATIVE_PINS
+#define PANEL_LCD_NATIVE_PINS 1
+#endif
+#ifndef PANEL_LCD_SPI_HZ
+#if PANEL_LCD_NATIVE_PINS
+#define PANEL_LCD_SPI_HZ 40000000u
+#else
 #define PANEL_LCD_SPI_HZ 26666666u
+#endif
+#endif
+
+#if PANEL_LCD_NATIVE_PINS
+static constexpr int PIN_SCK = 12, PIN_MOSI = 11, PIN_CS = 10, PIN_DC = 5;
+static constexpr int PIN_RST = 18, PIN_LED = 21;
+#else
+static constexpr int PIN_SCK = 18, PIN_MOSI = 21, PIN_CS = 5, PIN_DC = 10;
+static constexpr int PIN_RST = 12, PIN_LED = 11;
+#endif
+
 
 #if PANEL_FLUSH_ESP_LCD_DMA
 #include "driver/gpio.h"
@@ -246,6 +267,7 @@ lv_result_t lv_mem_test_core(void) {
 #include "menu_damage.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/queue.h"
 #else
 #include <LovyanGFX.hpp>
 
@@ -262,22 +284,22 @@ public:
       auto cfg = _bus_instance.config();
       cfg.spi_host   = SPI2_HOST;
       cfg.spi_mode   = 0;
-      cfg.freq_write = 40000000;
+      cfg.freq_write = PANEL_LCD_SPI_HZ;
       cfg.freq_read  = 16000000;
       cfg.spi_3wire  = false;
       cfg.use_lock   = true;
       cfg.dma_channel = SPI_DMA_CH_AUTO;
-      cfg.pin_sclk = 18;
-      cfg.pin_mosi = 21;
+      cfg.pin_sclk = PIN_SCK;
+      cfg.pin_mosi = PIN_MOSI;
       cfg.pin_miso = -1;
-      cfg.pin_dc   = 10;
+      cfg.pin_dc   = PIN_DC;
       _bus_instance.config(cfg);
       _panel_instance.setBus(&_bus_instance);
     }
     { /* Panel ST7796, native 320x480 */
       auto cfg = _panel_instance.config();
-      cfg.pin_cs   = 5;
-      cfg.pin_rst  = 12;
+      cfg.pin_cs   = PIN_CS;
+      cfg.pin_rst  = PIN_RST;
       cfg.pin_busy = -1;
       cfg.panel_width  = 320;
       cfg.panel_height = 480;
@@ -295,7 +317,7 @@ public:
     }
     { /* Backlight PWM */
       auto cfg = _light_instance.config();
-      cfg.pin_bl = 11;
+      cfg.pin_bl = PIN_LED;
       cfg.invert = false;
       cfg.freq   = 44100;
       cfg.pwm_channel = 7;
@@ -358,7 +380,11 @@ static const uint32_t SCR_H = 480;
  * same 25 600 B into TWO 20-line buffers so rendering and DMA
  * overlap; the total internal SRAM is identical either way. */
 #if PANEL_FLUSH_ESP_LCD_DMA && PANEL_FLUSH_ASYNC
-static const uint32_t BUF_LINES = 20;   /* per buffer; two buffers */
+#ifndef PANEL_DMA_BUFFER_LINES
+#define PANEL_DMA_BUFFER_LINES 20
+#endif
+static const uint32_t BUF_LINES = PANEL_DMA_BUFFER_LINES;
+static_assert(BUF_LINES == 20 || BUF_LINES == 40);
 #else
 static const uint32_t BUF_LINES = 40;   /* single buffer */
 #endif
@@ -373,8 +399,6 @@ static uint32_t g_lcd_bands = 0, g_lcd_winfail = 0, g_lcd_heals = 0;
 
 #if PANEL_FLUSH_ESP_LCD_DMA
 /* ================= esp_lcd SPI + DMA queue (panel-dma-fw backend C) ================= */
-static const int PIN_SCK = 18, PIN_MOSI = 21, PIN_CS = 5, PIN_DC = 10;
-static const int PIN_RST = 12, PIN_LED = 11;
 static const int PIN_T_SDA = 8, PIN_T_SCL = 9, PIN_T_INT = 13, PIN_T_RST = 14;
 
 static esp_lcd_panel_io_handle_t g_io = nullptr;
@@ -438,7 +462,7 @@ static bool IRAM_ATTR lcd_done_cb(esp_lcd_panel_io_handle_t io,
   return hp_task_woken == pdTRUE;
 }
 
-/* --- backlight on GPIO11 via LEDC (this path has no LovyanGFX
+/* --- backlight via LEDC (this path has no LovyanGFX
  * Light_PWM): same pin, channel 7 as in the LGFX config.
  * Resolution/frequency (C4, external review 2026-12-08): 10-bit
  * duty. 44,100 Hz does not divide cleanly at 10 bits from the
@@ -522,7 +546,7 @@ static void lcd_cmd(uint8_t cmd, const uint8_t *data, size_t n, uint32_t delay_m
  * here, before the panel IO exists, so the done callback can
  * post to it from the first color transfer on. */
 static void esp_panel_init(uint32_t pclk_hz) {
-  /* hardware reset on GPIO12 (active low) */
+  /* Display hardware reset, active low. */
   pinMode(PIN_RST, OUTPUT);
   digitalWrite(PIN_RST, HIGH); delay(5);
   digitalWrite(PIN_RST, LOW);  delay(20);
@@ -626,30 +650,20 @@ static void ft6336_init(void) {
   delay(300);                                     /* vendor post-reset settle */
 }
 
-/* Three-state result (A4, external review 2026-12-08): a failed
- * I2C transaction is NOT the same as "no touch". The old bool
- * reader collapsed both into false, and touch_read turned that
- * into a hard RELEASED — one glitched read in the middle of a
- * scroll drag manufactured a release (and, with LVGL's
- * scroll_obj still NULL, a CLICKED on the row under the starting
- * finger: the owner's "a scroll opens the row" bug). FT_ERR now
- * means "this sample says nothing"; touch_read decides. The bus
- * runs at 400 kHz (ft6336_init above) — verified, A4's clock
- * requirement already met. */
-enum FtState : uint8_t { FT_DOWN, FT_NONE, FT_ERR };
-static FtState ft6336_read(uint16_t *px, uint16_t *py) {
+/* A failed I2C read does not indicate a lift. */
+static panel_touch::Contact ft6336_read(uint16_t *px, uint16_t *py) {
   Wire.beginTransmission(0x38);
   Wire.write(0x02);                               /* TD_STATUS, then point 1 follows */
-  if (Wire.endTransmission(false) != 0) return FT_ERR;
-  if (Wire.requestFrom(0x38, 5) != 5) return FT_ERR;
+  if (Wire.endTransmission(false) != 0) return panel_touch::Contact::Error;
+  if (Wire.requestFrom(0x38, 5) != 5) return panel_touch::Contact::Error;
   uint8_t b[5];
   for (int i = 0; i < 5; i++) b[i] = Wire.read();
-  if ((b[0] & 0x0F) == 0) return FT_NONE;
+  if ((b[0] & 0x0F) == 0) return panel_touch::Contact::Up;
   uint32_t x = (((uint32_t)b[1] & 0x0F) << 8) | b[2];
   uint32_t y = (((uint32_t)b[3] & 0x0F) << 8) | b[4];
   *px = (uint16_t)(x > 319 ? 319 : x);
   *py = (uint16_t)(y > 479 ? 479 : y);
-  return FT_DOWN;
+  return panel_touch::Contact::Down;
 }
 #endif /* PANEL_FLUSH_ESP_LCD_DMA */
 
@@ -850,33 +864,67 @@ static void disp_flush(lv_display_t *display, const lv_area_t *area, uint8_t *da
 }
 #endif /* PANEL_FLUSH_ESP_LCD_DMA */
 
+#if PANEL_FLUSH_ESP_LCD_DMA
+static QueueHandle_t touch_queue = nullptr;
+
+static bool sample_touch(panel_touch::Filter &filter, panel_touch::Sample &sample) {
+  uint16_t x = 0, y = 0;
+  const auto contact = ft6336_read(&x, &y);
+  return filter.update(contact, millis(), x, y, sample);
+}
+
+static void touch_sampler_task(void *) {
+  panel_touch::Filter filter;
+  TickType_t next = xTaskGetTickCount();
+  for (;;) {
+    panel_touch::Sample sample;
+    if (sample_touch(filter, sample) && xQueueSend(touch_queue, &sample, 0) != pdPASS) {
+      // On overflow, cancel the current press and wait for a real lift.
+      // Stale movement must never become a tap after the queue fills.
+      filter.cancel(millis(), sample);
+      xQueueReset(touch_queue);
+      xQueueSend(touch_queue, &sample, 0);
+    }
+    if (xTaskDelayUntil(&next, pdMS_TO_TICKS(panel_touch::kSampleMs)) == pdFALSE)
+      next = xTaskGetTickCount();
+  }
+}
+
+static void start_touch_sampler() {
+  touch_queue = xQueueCreate(64, sizeof(panel_touch::Sample));
+  if (touch_queue && xTaskCreate(touch_sampler_task, "panel-touch", 3072,
+                                nullptr, 2, nullptr) == pdPASS) {
+    Serial.println("[touch] background sampling ready");
+    return;
+  }
+  if (touch_queue) vQueueDelete(touch_queue);
+  touch_queue = nullptr;
+  Serial.println("[touch] background sampler unavailable; using inline reads");
+}
+#endif
+
 static void touch_read(lv_indev_t *indev, lv_indev_data_t *data) {
+#if PANEL_FLUSH_ESP_LCD_DMA
+  static panel_touch::Sample last{};
+  static panel_touch::Filter inline_filter;
+  static panel_touch::TapGate tap_gate;
+  panel_touch::Sample next;
+  const bool fresh = touch_queue ? xQueueReceive(touch_queue, &next, 0) == pdPASS
+                                 : sample_touch(inline_filter, next);
+  if (fresh) {
+    tap_gate.update(next, lv_indev_get_scroll_obj(indev) != nullptr);
+    ui_set_menu_tap_allowed(tap_gate.allowed());
+    last = next;
+    if (next.cancelled) lv_indev_wait_release(indev);
+    data->timestamp = next.at;
+    data->continue_reading = touch_queue && uxQueueMessagesWaiting(touch_queue) > 0;
+  }
+  data->state = last.pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+  data->point.x = last.x;
+  data->point.y = last.y;
+#else
   (void)indev;
   uint16_t x = 0, y = 0;
-#if PANEL_FLUSH_ESP_LCD_DMA
-  static bool s_pressed = false;
-  static uint16_t s_x = 0, s_y = 0;
-  static uint8_t s_err = 0;
-  switch (ft6336_read(&x, &y)) {
-    case FT_DOWN:
-      s_err = 0;
-      s_pressed = true;
-      s_x = x;
-      s_y = y;
-      break;
-    case FT_NONE:
-      s_err = 0;
-      s_pressed = false;
-      break;
-    case FT_ERR:
-      if (s_err < 255) s_err++;
-      if (s_err > 5) s_pressed = false;
-      break;
-  }
-  data->state = s_pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
-  data->point.x = s_x;
-  data->point.y = s_y;
-#else
   if (tft.getTouch(&x, &y)) {
     data->state = LV_INDEV_STATE_PRESSED;
     data->point.x = x;
@@ -1414,6 +1462,8 @@ void setup(void) {
 #if PANEL_FLUSH_ESP_LCD_DMA
   bl_ledc_init();                        /* GPIO11 PWM ready, duty 0 until panel init */
   ft6336_init();                         /* touch: raw FT6336 on Wire (SDA 8, SCL 9) */
+  Serial.printf("[panel-fw] LCD pins SCK=%d MOSI=%d CS=%d DC=%d RST=%d LED=%d\n",
+                PIN_SCK, PIN_MOSI, PIN_CS, PIN_DC, PIN_RST, PIN_LED);
   Serial.printf("[panel-fw][cp] backlight+touch ready (esp_lcd path; panel IO after display create)\n");
 #else
   tft.init();
@@ -1528,8 +1578,8 @@ void setup(void) {
   lv_indev_t *indev = lv_indev_create();
   lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
   lv_indev_set_read_cb(indev, touch_read);
-  lv_indev_set_scroll_limit(indev, 14);
-  lv_timer_set_period(lv_indev_get_read_timer(indev), 10);
+  lv_indev_set_scroll_limit(indev, panel_touch::kScrollThreshold);
+  lv_timer_set_period(lv_indev_get_read_timer(indev), panel_touch::kSampleMs);
 
   Serial.printf("[panel-fw][cp] display+buffers+indev ready, building screens\n");
   startup_screen_progress(60, "Preparing screens");
@@ -1567,6 +1617,9 @@ void setup(void) {
     }
   }
   backlight_tick();
+#if PANEL_FLUSH_ESP_LCD_DMA
+  start_touch_sampler();
+#endif
   Serial.printf("[panel-fw] UI ready, free heap %u, free psram %u\n",
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));

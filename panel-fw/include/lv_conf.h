@@ -100,6 +100,8 @@
 #define LV_LOG_PRINTF 0
 #define LV_USE_ASSERT_NULL 1
 #define LV_USE_ASSERT_MALLOC 1
+#ifndef LV_USE_ASSERT_OBJ
 #define LV_USE_ASSERT_OBJ 1
+#endif
 
 #endif /* LV_CONF_H */

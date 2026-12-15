@@ -357,9 +357,21 @@ int main(int argc, char **argv) {
   g_wifi_rssi = connected.rssi;
   if (!render_screen(SCR_WIFI, out_dir + "/wifi_connected.png")) return 29;
   if (!render_screen(SCR_WIFINETS, out_dir + "/wifinets.png")) return 28;
-  /* The host scan finds two sensors and one is assigned to Nursery. */
+  /* Search shows one assigned room and one unassigned device. */
   if (!render_screen(SCR_SENSORS, out_dir + "/sensors.png")) return 44;
   if (!render_screen(SCR_BLESENS, out_dir + "/blesens.png")) return 43;
+  /* Verify the home layout with BLE temperatures and no wall sensor. */
+  const float saved_wall = g_temp_c;
+  const int saved_source = S.ref_source;
+  g_temp_c = NAN;
+  if (ble_assign(demo_sensors[1].mac, "Bedroom") != BLE_ROOM_SAVED) return 45;
+  S.ref_source = 3;
+  if (!render_screen(SCR_MAIN, out_dir + "/main_sensor_average.png")) return 46;
+  S.ref_source = 1;
+  if (!render_screen(SCR_MAIN, out_dir + "/main_sensor_room.png")) return 47;
+  if (!ble_clear(1)) return 48;
+  g_temp_c = saved_wall;
+  S.ref_source = saved_source;
   /* Clock frames (2026-12-11): standby invalid, then a fixed
    * 19:05 wall time in 12-hour (AM/PM group) and 24-hour, and
    * the Time settings screen in Auto and Manual. TZ is pinned
