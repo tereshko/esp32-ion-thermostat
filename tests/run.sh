@@ -44,6 +44,12 @@ mkdir -p build
   -o build/run_panel_ble_service
 ./build/run_panel_ble_service
 
+# Exercise the real OTA server with a fake HTTP transport and flash writer.
+"$CXX" -std=c++17 -O1 -Wall -Wextra -Ipanel_ota_fakes \
+  test_main.cpp test_panel_ota.cpp ../panel-fw/src/panel_update.cpp \
+  -o build/run_panel_ota
+./build/run_panel_ota
+
 # Optional: use the same cJSON release as the ESP32 SDK.
 if [ -n "${CJSON_SOURCE_DIR:-}" ]; then
   "${CC:-cc}" -O1 -c "$CJSON_SOURCE_DIR/cJSON.c" -o build/cJSON.o

@@ -11,5 +11,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Fetch cJSON 1.7.19 used by the panel SDK
+        uses: actions/checkout@v4
+        with:
+          repository: DaveGamble/cJSON
+          ref: c859b25da02955fef659d658b8f324b5cde87be3
+          path: tests/build/cjson
+          persist-credentials: false
       - name: Run host unit tests
+        env:
+          CJSON_SOURCE_DIR: ${{ github.workspace }}/tests/build/cjson
         run: bash tests/run.sh
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Run panel OTA page tests
+        run: node --test tests/test_panel_ota_page.cjs
