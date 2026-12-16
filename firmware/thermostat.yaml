@@ -225,10 +225,10 @@ globals:
     restore_value: false
     initial_value: 'true'
   # --- Dead-man state (RAM only) ---
-  - id: ha_heartbeat_epoch
-    type: int
+  - id: ha_heartbeat_received_ms
+    type: uint64_t
     restore_value: false
-    initial_value: '0'
+    initial_value: 'UINT64_MAX'
   - id: deadman_fired
     type: bool
     restore_value: false
@@ -756,14 +756,9 @@ number:
 # the steering settings above: these numbers only REMEMBER
 # values, they never touch the bus.
 # "HA Heartbeat": Home Assistant writes the current epoch
-# seconds into it every 5 min (home-assistant.yaml). The set_action
-# stores the value into a global - that is the ONLY thing it
-# does. restore_value is FALSE on purpose: after a reboot the
-# heartbeat reads 0 ("never received") until HA writes again,
-# so the dead-man can never arm on a remembered value.
-# Precision note: the value travels as a float; at ~1.79e9 the
-# float32 spacing is 128 s, so the stored epoch can be off by
-# up to ~64 s. The dead-man limit is in hours - irrelevant.
+# seconds into it every 5 min (home-assistant.yaml). Keep the
+# entity and its payload for HA compatibility. A positive value
+# stamps local receipt; zero clears it. A reboot starts unarmed.
 # ============================================================
   - platform: template
     name: "HA Heartbeat"
@@ -778,7 +773,9 @@ number:
     mode: box
     set_action:
       - lambda: |-
-          id(ha_heartbeat_epoch) = (int) x;
+          id(ha_heartbeat_received_ms) = x > 0 ? id(infinitesp_hub).monotonic_ms() : UINT64_MAX;
+          id(deadman_fired) = false;
+          id(deadman_requested) = false;
           id(ha_heartbeat).publish_state(x);
 
   - platform: template
@@ -1387,8 +1384,8 @@ interval:
 # consume the once-per-outage shot. When steering is off, or its
 # sensor is unusable and the law is silent, the dead-man may
 # write: a stranded pair is exactly what it exists to rescue.
-# The age is judged on the SNTP clock,
-# independent of HA. The heartbeat must have been received at
+# The age is measured from receipt on the node's monotonic clock.
+# The heartbeat must have been received at
 # least once since boot, so a node whose HA package was never
 # installed can never fire. All hub guards still apply: on a
 # dead bus the write is refused and retried next tick.
@@ -1402,19 +1399,17 @@ interval:
             id(deadman_requested) = false;
             return;
           }
-          int now_ts = (int) id(sntp_time).now().timestamp;
-          if (now_ts < 1700000000) return;  // SNTP not synced yet
-          int hb = id(ha_heartbeat_epoch);
-          if (hb == 0) return;  // never armed: no heartbeat since boot
-          int age = now_ts - hb;
-          int limit = (int) id(deadman_hours).state * 3600;
+          auto *hub = id(infinitesp_hub);
+          const int age = infinitesp_core::deadman_heartbeat_age_seconds(
+              hub->monotonic_ms(), id(ha_heartbeat_received_ms));
+          if (age < 0) return;
+          const int limit = (int) id(deadman_hours).state * 3600;
           if (age < limit) {
             id(deadman_fired) = false;
             id(deadman_requested) = false;
             return;
           }
           if (id(deadman_fired)) return;  // once per outage
-          auto *hub = id(infinitesp_hub);
           const auto &readback = hub->comfort_readback();
           const auto action = infinitesp_core::deadman_baseline_action(
               id(deadman_requested), readback.pair_since(id(deadman_request_reply), 4, 68, 78),
@@ -1442,6 +1437,7 @@ interval:
           // a rescue on the next tick.
           bool steering_on = id(steering_switch).state;
           if (steering_on) {
+            const int now_ts = (int) id(sntp_time).now().timestamp;
             float t_s = id(room1_temp).state;
             int ble_age = infinitesp_core::ble_sample_age_seconds(
                 id(infinitesp_hub).monotonic_ms(), id(ble_last_seen_ms));

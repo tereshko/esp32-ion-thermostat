@@ -19,6 +19,7 @@ mkdir -p build
   test_steering.cpp \
   test_steering2.cpp \
   test_deadman_steering.cpp \
+  test_deadman_heartbeat.cpp \
   test_write_guards.cpp \
   test_core_fixes.cpp \
   test_rmw_validation.cpp \
