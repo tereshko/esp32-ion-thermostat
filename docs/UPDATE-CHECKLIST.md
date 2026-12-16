@@ -3,9 +3,11 @@
 What to do, in order, after PRs #29 (nursery offsets), #31 (node
 firmware version), #33 (tests), #34 (panel BLE picker), #35 (furnace
 telemetry), #37 (docs), the combined node release (F1–F5, B7
-node, R1–R4, R6–R8) and PR #50 (verify-record fixes) have merged.
+node, R1–R4, R6–R8), PR #50 (verify-record fixes), PRs #51–#52
+(readback evidence) and PRs #53–#54 (queue/age/telemetry guards,
+monotonic heartbeat) have merged.
 The device flash is Anton's job (OTA); this file is the HA side.
-PR #50 adds no entities and no dashboard changes — the checks
+PRs #50–#54 add no entities and no dashboard changes — the checks
 below are unchanged except the version number in §4.1.
 
 ## 1. Flash the node (OTA)
@@ -66,7 +68,7 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
 ## 4. Verify after flashing
 
 1. **Version:** `text_sensor.korridor_diy_thermostat_node_firmware_version`
-   reads `node-fw build 48`. If it reads an older build, the flash
+   reads `node-fw build 51`. If it reads an older build, the flash
    did not land — do not trust the new entities yet.
 2. **Offsets move the law:** set nursery target 72, On Offset 0.8,
    Off Offset 0.2, steering on. Heat must start at 71.2 °F and stop
