@@ -89,7 +89,12 @@ Entity ids the package expects on the node side (check at install):
   `BLE stale N s` / `BLE out of range` / `row cache stale` /
   `write refused`); "Node Firmware Version"
   (`text_sensor.diy_thermostat_node_firmware_version`, PR #31) —
-  `node-fw build N`.
+  `node-fw build N`. Live HA (2026.8.3) exposes ESPHome text
+  sensors as `sensor` entities: live IDs are
+  `sensor.korridor_diy_thermostat_steering_status` (state `off`,
+  2026-12-16) and
+  `sensor.korridor_diy_thermostat_node_firmware_version` (state
+  `node-fw build 47`, 2026-12-16).
 - Buttons (diagnostic): "Dump Log"
   (`button.diy_thermostat_dump_log`, R7) — replays the last ~100
   `steering` / `InfinitESP` log lines from the RAM ring buffer
@@ -103,10 +108,15 @@ Entity ids the package expects on the node side (check at install):
   ("Blower RPM", 0306 [1..2]), `sensor.diy_thermostat_airflow_cfm`
   ("Airflow CFM", 0316 [4..5]) — all auto-spawned — plus the YAML
   `binary_sensor.diy_thermostat_burner_active` ("Burner Active",
-  PR #35). Live HA uses the `korridor_diy_thermostat_*` prefix
-  for the same entities (see `docs/HOME-ASSISTANT.md` for the
-  mismatch). The two ids the HA package depends on are listed in the CHECK note
-  above; the full spawn set is the component's entity reference.
+  PR #35). Live HA keeps the `diy_` prefix for the hub-spawned
+  sensors (confirmed 2026-12-16); only the YAML template burner is
+  `binary_sensor.korridor_diy_thermostat_burner_active` (confirmed
+  2026-12-16, state `off`). The earlier claim that all of them use
+  the `korridor_` prefix live was wrong — PR #49 corrected it from
+  the live States list. See `docs/HOME-ASSISTANT.md` for the
+  mismatch table. The two ids the HA package depends on are listed
+  in the CHECK note above; the full spawn set is the component's
+  entity reference.
   The package also hard-depends on three node **numbers** — verify
   these ids after pairing, exactly like the CHECK pair:
   `number.diy_thermostat_manual_heat_setpoint`,
