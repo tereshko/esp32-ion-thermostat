@@ -912,6 +912,7 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   //     write targets the given pair — the caller must not queue
   //     another one on top of it.
   bool comfort_verify_pending() const { return comfort_verify_pending_; }
+  uint64_t monotonic_ms() const { return now64_(); }
   const infinitesp_core::ComfortReadback &comfort_readback() const { return comfort_readback_; }
   uint32_t comfort_write_sequence() const { return comfort_verify_armed_seq_; }
   bool comfort_pair_verified(uint8_t activity, uint8_t heat_f, uint8_t cool_f) const;
@@ -1370,7 +1371,8 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // Used by command_setpoint_half's no-hold path so the row write lands after
   // the thermostat's manual-entry regeneration, without blocking younger
   // urgent writes in the queue.
-  void defer_manual_row_write_(uint16_t reg, const std::vector<uint8_t> &row, uint32_t delay_ms);
+  void defer_manual_row_write_(uint16_t reg, const std::vector<uint8_t> &row, uint32_t delay_ms,
+                               uint8_t setpoint_offset);
 
   // R2: (re-)queue an armed 400A/4605 row after its read-back
   // verification mismatched. Throttled to one repeat per row per
@@ -1471,6 +1473,7 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // normal path applied at enqueue (off-reset in Heat/Cool is exempt).
   bool comfort_verify_pending_{false};
   bool comfort_verify_sent_{false};  // PR #50 (issue 1): the armed row was transmitted
+  uint32_t comfort_verify_tx_seq_{};
   std::vector<uint8_t> comfort_verify_last_row_;  // served row of the last completed verification
   bool comfort_verify_last_ok_{false};            // that verification matched
   uint32_t comfort_verify_armed_seq_{0};          // arming counter, bumped on every arm
@@ -1497,6 +1500,7 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   std::vector<uint8_t> sysctrl_verify_row_;
   bool sysctrl_verify_pending_{false};
   bool sysctrl_verify_sent_{false};  // PR #50 (issue 1): the armed row was transmitted
+  uint32_t sysctrl_verify_tx_seq_{};
   std::vector<uint8_t> sysctrl_verify_last_row_;  // served row of the last completed verification
   bool sysctrl_verify_last_ok_{false};            // that verification matched (byte 8)
   uint32_t sysctrl_verify_armed_seq_{0};          // arming counter, bumped on every arm
@@ -1754,7 +1758,8 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
 
   void handle_read_request_();
   void handle_write_request_();
-  void handle_reply_();
+  void handle_reply_(bool own_poll_matched = false, uint32_t poll_tx_seq = 0);
+  bool pending_guarded_poll_(uint16_t reg) const;
   void handle_discovery_reply_();
   void handle_metric_units_reply_(uint8_t device_addr, uint16_t reg_key, const std::vector<uint8_t> &data);
   void poll_metric_units_();
@@ -2085,8 +2090,11 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
     uint8_t attempts_left;
     bool sent = false;
     uint64_t queued_ms = 0;  // now64_() at enqueue, for the TX-time verdict
+    uint32_t base_revision = 0;
+    int8_t deferred_setpoint_offset = -1;
   };
   std::deque<PendingRetransmit> pending_retransmits_;
+  std::map<uint16_t, infinitesp_core::WriteRowBase> guarded_write_bases_;
 
   // A guarded write (400A/4605) waiting longer than this in the queue is
   // dropped at TX instead of sent from a stale row snapshot (N2/N4). Above

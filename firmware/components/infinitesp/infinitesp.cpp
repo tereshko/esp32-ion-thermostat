@@ -85,6 +85,9 @@ static const uint8_t DISCOVERY_MISS_LIMIT = 3;
 // Thermostat comfort rows, zones 1-8 (slow_poll_owns_).
 static const uint16_t COMFORT_ROW_FIRST = 0x400A;
 static const uint16_t COMFORT_ROW_LAST = 0x4011;
+static bool guarded_row(uint16_t reg) {
+  return reg == REG_TSTAT_SYSCTRL || (reg >= COMFORT_ROW_FIRST && reg <= COMFORT_ROW_LAST);
+}
 
 // Install-discovery holdoff. The thermostat transmits as ADDR_DISCOVERY
 // (0x1F) only while running system discovery/commissioning. In steady state
@@ -449,8 +452,10 @@ void InfinitESPComponent::loop() {
       // queue age for the first send) at TX; never push a stale row snapshot
       // onto the wall or retransmit into a dead bus.
       bool drop_write = false;
-      if (r.dst == ADDR_THERMOSTAT &&
-          (rk == REG_TSTAT_SYSCTRL || (rk >= COMFORT_ROW_FIRST && rk <= COMFORT_ROW_LAST))) {
+      if (r.dst == ADDR_THERMOSTAT && guarded_row(rk)) {
+        const auto base = guarded_write_bases_.find(rk);
+        const bool base_current = base != guarded_write_bases_.end() &&
+                                  base->second.revision == r.base_revision;
         const uint64_t queued_age_ms = now64_() - r.queued_ms;
         const uint32_t reply_age_ms = get_tstat_reply_age_ms();
         const infinitesp_core::WriteTxVerdict verdict = infinitesp_core::write_tx_verdict(
@@ -461,10 +466,32 @@ void InfinitESPComponent::loop() {
                    verdict == infinitesp_core::WriteTxVerdict::kDropStale ? "queued too long, row snapshot stale"
                                                                            : "bus unhealthy",
                    (unsigned) (queued_age_ms / 1000), (unsigned) (reply_age_ms / 1000));
-          // PR #50 (issue 1): the verification armed for this write
-          // dies with it — the next poll reply must not "verify" a
-          // write that never went out, nor resurrect it by repeat.
+        } else if (r.deferred_setpoint_offset >= 0) {
+          // The preceding 3B03 deliberately regenerates the manual entry.
+          // Reapply just the half-degree byte to the wall's latest row.
+          const size_t offset = static_cast<size_t>(r.deferred_setpoint_offset);
+          if (base == guarded_write_bases_.end() ||
+              infinitesp_core::comfort_row_valid_for_rmw(base->second.row, true) !=
+                  infinitesp_core::RowValidation::kOk ||
+              !register_fresh_(r.dst, rk, MANUAL_WRITE_MAX_CACHE_AGE_MS) ||
+              offset >= base->second.row.size() || r.payload.size() != 3 + base->second.row.size()) {
+            drop_write = true;
+            ESP_LOGW("InfinitESP", "TX WRITE %04X dropped: no valid wall row for deferred setpoint", rk);
+          } else {
+            const uint8_t setpoint = r.payload[3 + offset];
+            std::copy(base->second.row.begin(), base->second.row.end(), r.payload.begin() + 3);
+            r.payload[3 + offset] = setpoint;
+          }
+        } else if (!base_current) {
+          drop_write = true;
+          ESP_LOGW("InfinitESP", "TX WRITE %04X dropped: wall row changed before TX", rk);
+        }
+        if (drop_write) {
           disarm_verify_for_dropped_(rk, r.payload);
+          const auto *cached = get_register(r.dst, rk);
+          if (base != guarded_write_bases_.end() && cached != nullptr &&
+              std::equal(cached->begin(), cached->end(), r.payload.begin() + 3, r.payload.end()))
+            store_register_(r.dst, rk, base->second.row, false);
         }
       }
       if (!drop_write) {
@@ -561,13 +588,13 @@ void InfinitESPComponent::loop() {
     for (uint8_t zone = 1; zone <= 8; zone++) {
       if (active & (1 << (zone - 1))) {
         uint16_t key = comfort_reg_for_zone(zone);
-        if (!poll_target_dropped_(ADDR_THERMOSTAT, key))
+        if (!poll_target_dropped_(ADDR_THERMOSTAT, key) && !pending_guarded_poll_(key))
           cand[n_cand++] = key;
       }
     }
     for (uint8_t i = 0; i < SLOW_POLL_REG_COUNT; i++) {
       uint16_t key = (SLOW_POLL_REGS[i][0] << 8) | SLOW_POLL_REGS[i][1];
-      if (!poll_target_dropped_(ADDR_THERMOSTAT, key))
+      if (!poll_target_dropped_(ADDR_THERMOSTAT, key) && !pending_guarded_poll_(key))
         cand[n_cand++] = key;
     }
     if (n_cand > 0) {
@@ -599,7 +626,8 @@ void InfinitESPComponent::loop() {
   // old — wall-side edits land in the cache within one refresh cycle.
   if (!discovery_holdoff && sam_enabled() && !fast_poll_sent && !retransmit_sent && !tstat_slow_sent &&
       bus_online_ && (now - last_comfort_poll_ms_ >= COMFORT_POLL_INTERVAL_MS) && bus_idle_ms > 50 &&
-      !poll_target_dropped_(ADDR_THERMOSTAT, comfort_reg_for_zone(1))) {
+      !poll_target_dropped_(ADDR_THERMOSTAT, comfort_reg_for_zone(1)) &&
+      !pending_guarded_poll_(comfort_reg_for_zone(1))) {
     uint16_t creg = comfort_reg_for_zone(1);
     PendingPoll cpp;
     cpp.sent_ms = millis();
@@ -622,7 +650,8 @@ void InfinitESPComponent::loop() {
   // is the hard gate, this poll is what keeps the base fresh.
   if (!discovery_holdoff && sam_enabled() && !fast_poll_sent && !retransmit_sent && !tstat_slow_sent &&
       bus_online_ && (now - last_sysctrl_poll_ms_ >= SYSCTRL_POLL_INTERVAL_MS) && bus_idle_ms > 50 &&
-      !poll_target_dropped_(ADDR_THERMOSTAT, REG_TSTAT_SYSCTRL)) {
+      !poll_target_dropped_(ADDR_THERMOSTAT, REG_TSTAT_SYSCTRL) &&
+      !pending_guarded_poll_(REG_TSTAT_SYSCTRL)) {
     PendingPoll spp2;
     spp2.sent_ms = millis();
     spp2.dest = ADDR_THERMOSTAT;
@@ -945,16 +974,19 @@ void InfinitESPComponent::dispatch_frame_(uint16_t frame_len) {
     }
   }
 
-  // Reply matching: if this is a REPLY addressed to us, check against pending polls
+  // Match only our own reads. A guarded register has at most one
+  // outstanding periodic poll, so an older reply cannot verify a new write.
+  bool own_poll_matched = false;
+  uint32_t poll_tx_seq = 0;
   if (!diag_claimed && current_frame_.func == FUNC_REPLY && to_us) {
     diag_reply_received_++;
     if (current_frame_.payload.size() >= 3) {
       uint16_t reply_reg = (current_frame_.payload[1] << 8) | current_frame_.payload[2];
-      // Find matching pending poll (most recent match)
-      bool matched = false;
+      // Retain most-recent matching for the other telemetry registers.
       for (auto it = pending_polls_.rbegin(); it != pending_polls_.rend(); ++it) {
         if (it->dest == current_frame_.src && it->reg_key == reply_reg) {
           uint32_t rtt = millis() - it->sent_ms;
+          poll_tx_seq = it->tx_seq;
           ESP_LOGD("InfinitESP", "REPLY MATCHED: rx_seq=%" PRIu32 " matched tx_seq=%" PRIu32 " dest=%02X reg=%04X rtt=%" PRIu32 "ms",
                    diag_rx_seq_, it->tx_seq, it->dest, it->reg_key, rtt);
           // Erase by converting reverse iterator to forward iterator
@@ -964,11 +996,11 @@ void InfinitESPComponent::dispatch_frame_(uint16_t frame_len) {
           pending_polls_.erase(fwd);
           // Any reply resets that pair's no-reply miss count.
           reset_poll_misses_(mdest, mreg);
-          matched = true;
+          own_poll_matched = rtt <= POLL_REPLY_TIMEOUT_MS;
           break;
         }
       }
-      if (!matched) {
+      if (!own_poll_matched) {
         ESP_LOGW("InfinitESP", "REPLY UNMATCHED: rx_seq=%" PRIu32 " from=%02X reg=%04X (pending=%zu)",
                  diag_rx_seq_, current_frame_.src, reply_reg, pending_polls_.size());
       }
@@ -983,7 +1015,7 @@ void InfinitESPComponent::dispatch_frame_(uint16_t frame_len) {
   bool reply_handled = false;
   if (current_frame_.src == ADDR_THERMOSTAT && current_frame_.func == FUNC_REPLY &&
       current_frame_.dst != ADDR_FAKESAM) {
-    handle_reply_();
+    handle_reply_(own_poll_matched, poll_tx_seq);
     reply_handled = true;
   }
 
@@ -1334,11 +1366,17 @@ void InfinitESPComponent::send_write_frame_(uint8_t dst, uint8_t dst_bus,
   uint8_t attempts = (uint8_t) (WRITE_ATTEMPTS - 1);
   if (payload.size() >= 3) {
     uint16_t reg_key = (uint16_t) ((payload[1] << 8) | payload[2]);
-    if (reg_key == REG_TSTAT_SYSCTRL || (reg_key >= COMFORT_ROW_FIRST && reg_key <= COMFORT_ROW_LAST))
+    if (guarded_row(reg_key))
       attempts = 0;
   }
   pending_retransmits_.push_back({dst, dst_bus, FUNC_WRITE, payload, millis(),
                                    attempts, false, now64_()});
+  if (dst == ADDR_THERMOSTAT && payload.size() >= 3) {
+    const uint16_t reg = (uint16_t) ((payload[1] << 8) | payload[2]);
+    const auto base = guarded_write_bases_.find(reg);
+    if (base != guarded_write_bases_.end())
+      pending_retransmits_.back().base_revision = base->second.revision;
+  }
   zero_echoed_hold_durations_(pending_retransmits_.back().payload);
 }
 
@@ -1497,7 +1535,7 @@ void InfinitESPComponent::handle_write_request_() {
   notify_entities_(dest, reg_key);
 }
 
-void InfinitESPComponent::handle_reply_() {
+void InfinitESPComponent::handle_reply_(bool own_poll_matched, uint32_t poll_tx_seq) {
   if (current_frame_.payload.size() < 3)
     return;
 
@@ -1523,6 +1561,8 @@ void InfinitESPComponent::handle_reply_() {
   if (current_frame_.payload.size() > 3) {
     std::vector<uint8_t> data(current_frame_.payload.begin() + 3, current_frame_.payload.end());
     store_register_(current_frame_.src, reg_key, data);
+    if (current_frame_.src == ADDR_THERMOSTAT && guarded_row(reg_key))
+      guarded_write_bases_[reg_key].observe(data);
     if (current_frame_.src == ADDR_THERMOSTAT && reg_key == comfort_reg_for_zone(1))
       comfort_readback_.observe(data, bus_uses_celsius());
 
@@ -1542,7 +1582,9 @@ void InfinitESPComponent::handle_reply_() {
     // just served, so a setpoint the wall moved meanwhile is not
     // overwritten by our stale snapshot; it is throttled to once
     // per 45 s per row.
-    if (comfort_verify_pending_ && comfort_verify_sent_ && current_frame_.src == ADDR_THERMOSTAT &&
+    if (comfort_verify_pending_ && comfort_verify_sent_ && own_poll_matched &&
+        infinitesp_core::poll_after_write(poll_tx_seq, comfort_verify_tx_seq_) &&
+        current_frame_.src == ADDR_THERMOSTAT &&
         reg_key == comfort_reg_for_zone(1)) {
       comfort_verify_pending_ = false;
       comfort_verify_sent_ = false;
@@ -1615,7 +1657,9 @@ void InfinitESPComponent::handle_reply_() {
     // mismatch is logged AND the row is re-queued (R2, at most once
     // per 45 s), mirroring the comfort row: the repeat re-asserts
     // only byte 8 on top of the row the wall just served.
-    if (sysctrl_verify_pending_ && sysctrl_verify_sent_ && current_frame_.src == ADDR_THERMOSTAT &&
+    if (sysctrl_verify_pending_ && sysctrl_verify_sent_ && own_poll_matched &&
+        infinitesp_core::poll_after_write(poll_tx_seq, sysctrl_verify_tx_seq_) &&
+        current_frame_.src == ADDR_THERMOSTAT &&
         reg_key == REG_TSTAT_SYSCTRL) {
       sysctrl_verify_pending_ = false;
       sysctrl_verify_sent_ = false;
@@ -1809,6 +1853,13 @@ void InfinitESPComponent::handle_reply_() {
 }
 
 // --- Polling ---
+
+bool InfinitESPComponent::pending_guarded_poll_(uint16_t reg) const {
+  return guarded_row(reg) && std::any_of(pending_polls_.begin(), pending_polls_.end(),
+                                        [reg](const PendingPoll &poll) {
+    return poll.dest == ADDR_THERMOSTAT && poll.reg_key == reg;
+  });
+}
 
 void InfinitESPComponent::poll_thermostat_() {
   const auto &reg = POLL_REGS[poll_index_ % POLL_REG_COUNT];
@@ -2467,6 +2518,7 @@ void InfinitESPComponent::mirror_damper_to_0319_(uint8_t addr, const std::vector
 
 void InfinitESPComponent::poll_register(uint8_t table, uint8_t row) {
   uint16_t reg_key = (table << 8) | row;
+  if (pending_guarded_poll_(reg_key)) return;
   ESP_LOGI("InfinitESP", "Manual poll: register %02X%02X", table, row);
 
   PendingPoll pp;
@@ -2974,14 +3026,14 @@ bool InfinitESPComponent::command_setpoint_half(uint8_t zone, bool is_heat, floa
   // write follows once the thermostat has regenerated the manual entry from
   // it (observed regeneration completing well inside one poll cycle; 10 s
   // clears it with margin).
-  defer_manual_row_write_(comfort_reg_for_zone(zone), new_row, 10000);
+  defer_manual_row_write_(comfort_reg_for_zone(zone), new_row, 10000, off);
   ESP_LOGI("InfinitESP", "Zone %d manual row %s = %.1f °C deferred 10 s (no hold yet)",
            zone, is_heat ? "heat" : "cool", target_c);
   return false;
 }
 
 void InfinitESPComponent::defer_manual_row_write_(uint16_t reg, const std::vector<uint8_t> &row,
-                                                  uint32_t delay_ms) {
+                                                  uint32_t delay_ms, uint8_t setpoint_offset) {
   std::vector<uint8_t> payload = {0x00, (uint8_t) (reg >> 8), (uint8_t) (reg & 0xFF)};
   payload.insert(payload.end(), row.begin(), row.end());
   // R2: a deferred row write is a 400A row write, so it is sent once
@@ -2989,6 +3041,7 @@ void InfinitESPComponent::defer_manual_row_write_(uint16_t reg, const std::vecto
   // repeat is the read-back one on a VERIFY MISMATCH.
   PendingRetransmit r{ADDR_THERMOSTAT, 0x01, FUNC_WRITE, payload,
                       millis() + delay_ms, 0, false, now64_()};
+  r.deferred_setpoint_offset = static_cast<int8_t>(setpoint_offset);
   pending_retransmits_.push_back(r);
 }
 
@@ -3396,10 +3449,14 @@ void InfinitESPComponent::mark_verify_sent_(uint16_t reg_key, const std::vector<
   if (payload.size() < 3)
     return;
   std::vector<uint8_t> row(payload.begin() + 3, payload.end());
-  if (reg_key == comfort_reg_for_zone(1) && comfort_verify_pending_ && row == comfort_verify_row_)
+  if (reg_key == comfort_reg_for_zone(1) && comfort_verify_pending_ && row == comfort_verify_row_) {
     comfort_verify_sent_ = true;
-  if (reg_key == REG_TSTAT_SYSCTRL && sysctrl_verify_pending_ && row == sysctrl_verify_row_)
+    comfort_verify_tx_seq_ = diag_tx_seq_;
+  }
+  if (reg_key == REG_TSTAT_SYSCTRL && sysctrl_verify_pending_ && row == sysctrl_verify_row_) {
     sysctrl_verify_sent_ = true;
+    sysctrl_verify_tx_seq_ = diag_tx_seq_;
+  }
 }
 
 // PR #50 (issue 1): a queued write the TX-time verdict dropped never
