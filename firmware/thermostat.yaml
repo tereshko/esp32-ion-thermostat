@@ -1327,14 +1327,14 @@ interval:
             auto d = id(infinitesp_hub).circ_step(window_active, fan, owned, call_active, pending, write_result);
             if (d.action == infinitesp_core::CircAction::kWriteLow ||
                 d.action == infinitesp_core::CircAction::kWriteAuto) {
-              auto &hub = id(infinitesp_hub);
+              auto *hub = id(infinitesp_hub);
               const int want_fan = d.action == infinitesp_core::CircAction::kWriteLow ? 1 : 0;
-              const uint32_t sequence = hub.comfort_write_sequence();
-              if (hub.write_activity_fan(4, (uint8_t) want_fan) && hub.comfort_write_sequence() != sequence) {
+              const uint32_t sequence = hub->comfort_write_sequence();
+              if (hub->write_activity_fan(4, (uint8_t) want_fan) && hub->comfort_write_sequence() != sequence) {
                 id(circ_pending_action) = want_fan == 1 ? 1 : 2;
                 id(circ_pending_fan) = want_fan;
                 id(circ_pending_since) = millis();
-                id(circ_pending_reply) = hub.comfort_readback().generation();
+                id(circ_pending_reply) = hub->comfort_readback().generation();
                 break;
               }
               // Equality in the optimistic cache can return success without a frame.
@@ -1413,11 +1413,11 @@ interval:
             return;
           }
           if (id(deadman_fired)) return;  // once per outage
-          auto &hub = id(infinitesp_hub);
-          const auto &readback = hub.comfort_readback();
+          auto *hub = id(infinitesp_hub);
+          const auto &readback = hub->comfort_readback();
           const auto action = infinitesp_core::deadman_baseline_action(
               id(deadman_requested), readback.pair_since(id(deadman_request_reply), 4, 68, 78),
-              hub.comfort_verify_armed_for(4, 68, 78), readback.heat(4), readback.cool(4));
+              hub->comfort_verify_armed_for(4, 68, 78), readback.heat(4), readback.cool(4));
           if (action == infinitesp_core::DeadmanBaselineAction::kSettled) {
             id(deadman_requested) = false;
             id(deadman_fired) = true;
@@ -1450,9 +1450,9 @@ interval:
               return;
             }
           }
-          const uint32_t sequence = hub.comfort_write_sequence();
-          if (hub.write_activity_pair(4, 68, 78)) {
-            if (hub.comfort_write_sequence() != sequence) {
+          const uint32_t sequence = hub->comfort_write_sequence();
+          if (hub->write_activity_pair(4, 68, 78)) {
+            if (hub->comfort_write_sequence() != sequence) {
               id(deadman_requested) = true;
               id(deadman_request_reply) = readback.generation();
               ESP_LOGW(TAG, "heartbeat %d s old (limit %d s): manual pair %d/%d outside safe band -> baseline 68/78 queued, awaiting read-back",
