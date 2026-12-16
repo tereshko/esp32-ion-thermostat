@@ -187,13 +187,13 @@ globals:
     type: int
     restore_value: false
     initial_value: '-1'
-  # PR #50 (issue 3): SNTP epoch second the pending fan write was
-  # parked. The tick settles on the served row or times the park
-  # out after 120 s — a pending action with no timestamp could park
-  # the tick forever when another writer overwrote the shared
-  # verify record. RAM only like the other circ_pending_* globals.
+  # Monotonic enqueue time and reply generation for the fan write.
   - id: circ_pending_since
-    type: int
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  - id: circ_pending_reply
+    type: uint32_t
     restore_value: false
     initial_value: '0'
   - id: steer_episode_active
@@ -233,6 +233,14 @@ globals:
     type: bool
     restore_value: false
     initial_value: 'false'
+  - id: deadman_requested
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  - id: deadman_request_reply
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
   - id: circ_credit_min
     type: int
     restore_value: false
@@ -1225,7 +1233,7 @@ interval:
             id(circ_credit_min) = 0;
             id(circ_ran_min) = 0;
           }
-          int fan = id(infinitesp_hub).get_activity_fan(4);
+          int fan = id(infinitesp_hub).comfort_readback().fan(4);
           if (fan < 0) return;  // row not cached yet
           int comp = id(infinitesp_hub).get_compressor_state();
           int rpm = id(infinitesp_hub).get_blower_rpm();
@@ -1262,28 +1270,11 @@ interval:
           // re-decides on the next tick.
           if (id(circ_pending_action) != 0) {
             int want_fan = id(circ_pending_fan);
-            // PR #50 (issue 3): settle on the SERVED row, not only on
-            // the shared verify record — steering rewrites the pair
-            // every 30 s and overwrites that record, so the fan
-            // write's verification can be lost while the byte itself
-            // landed. The cached fan byte counts only when a real poll
-            // reply refreshed the row after the write was parked: the
-            // write-through store updates row data but not its
-            // freshness stamp, so a refresh after parking proves the
-            // wall serves the byte. Ages in seconds (the stamp age in
-            // ms divided down); a refresh inside the same second as
-            // the park may read as not-refreshed — the next tick
-            // retries, nothing is claimed early.
-            bool served = false;
-            if (want_fan >= 0 && fan == want_fan && id(circ_pending_since) != 0 &&
-                now_ts > id(circ_pending_since)) {
-              uint32_t comfort_age_ms = id(infinitesp_hub).get_comfort_cache_age_ms();
-              if (comfort_age_ms != UINT32_MAX &&
-                  (uint32_t) (now_ts - id(circ_pending_since)) > comfort_age_ms / 1000)
-                served = true;
-            }
-            if (want_fan >= 0 && (id(infinitesp_hub).comfort_fan_verified(4, (uint8_t) want_fan) || served)) {
-              auto d = id(infinitesp_hub).circ_step(window_active, fan, owned, call_active,
+            // A newer real reply must contain the requested fan byte.
+            // A write-through update can replace the cached byte without a reply.
+            if (want_fan >= 0 && id(infinitesp_hub).comfort_readback().fan_since(
+                                    id(circ_pending_reply), 4, (uint8_t) want_fan)) {
+              auto d = id(infinitesp_hub).circ_step(window_active, want_fan, owned, call_active,
                   id(circ_pending_action) == 1 ? infinitesp_core::CircAction::kWriteLow
                                                : infinitesp_core::CircAction::kWriteAuto, 1);
               id(circ_pending_action) = 0;
@@ -1314,9 +1305,8 @@ interval:
             // expiry clear the park and fall through so the machine
             // re-decides on the next tick — and re-issues the write
             // if the byte is still owed.
-            if (id(circ_pending_since) != 0 && now_ts - id(circ_pending_since) > 120) {
-              ESP_LOGW(TAG, "circulation settlement timeout (%d s): pending action %d cleared, re-deciding",
-                       now_ts - id(circ_pending_since), id(circ_pending_action));
+            if ((uint32_t) (millis() - id(circ_pending_since)) >= 120000) {
+              ESP_LOGW(TAG, "circulation settlement timed out: pending action %d cleared", id(circ_pending_action));
               id(circ_pending_action) = 0;
               id(circ_pending_fan) = -1;
               id(circ_pending_since) = 0;
@@ -1335,30 +1325,22 @@ interval:
           int write_result = -1;
           for (int i = 0; i < 4; i++) {
             auto d = id(infinitesp_hub).circ_step(window_active, fan, owned, call_active, pending, write_result);
-            if (d.action == infinitesp_core::CircAction::kWriteLow) {
-              bool queued = id(infinitesp_hub).write_activity_fan(4, 1);
-              if (queued && id(infinitesp_hub).comfort_verify_pending()) {
-                // Frame queued; ownership waits for the read-back.
-                id(circ_pending_action) = 1;
-                id(circ_pending_fan) = 1;
-                id(circ_pending_since) = now_ts;
+            if (d.action == infinitesp_core::CircAction::kWriteLow ||
+                d.action == infinitesp_core::CircAction::kWriteAuto) {
+              auto &hub = id(infinitesp_hub);
+              const int want_fan = d.action == infinitesp_core::CircAction::kWriteLow ? 1 : 0;
+              const uint32_t sequence = hub.comfort_write_sequence();
+              if (hub.write_activity_fan(4, (uint8_t) want_fan) && hub.comfort_write_sequence() != sequence) {
+                id(circ_pending_action) = want_fan == 1 ? 1 : 2;
+                id(circ_pending_fan) = want_fan;
+                id(circ_pending_since) = millis();
+                id(circ_pending_reply) = hub.comfort_readback().generation();
                 break;
               }
-              write_result = queued ? 1 : 0;
-              pending = infinitesp_core::CircAction::kWriteLow;
-              continue;
-            }
-            if (d.action == infinitesp_core::CircAction::kWriteAuto) {
-              bool queued = id(infinitesp_hub).write_activity_fan(4, 0);
-              if (queued && id(infinitesp_hub).comfort_verify_pending()) {
-                // Frame queued; release waits for the read-back.
-                id(circ_pending_action) = 2;
-                id(circ_pending_fan) = 0;
-                id(circ_pending_since) = now_ts;
-                break;
-              }
-              write_result = queued ? 1 : 0;
-              pending = infinitesp_core::CircAction::kWriteAuto;
+              // Equality in the optimistic cache can return success without a frame.
+              // Keep ownership as it was until the wall replies with the desired byte.
+              write_result = 0;
+              pending = d.action;
               continue;
             }
             if (d.action == infinitesp_core::CircAction::kClaim) {
@@ -1416,6 +1398,7 @@ interval:
           const char *TAG = "deadman";
           if (!id(automations_enabled) || !id(deadman_switch).state) {
             id(deadman_fired) = false;
+            id(deadman_requested) = false;
             return;
           }
           int now_ts = (int) id(sntp_time).now().timestamp;
@@ -1426,13 +1409,23 @@ interval:
           int limit = (int) id(deadman_hours).state * 3600;
           if (age < limit) {
             id(deadman_fired) = false;
+            id(deadman_requested) = false;
             return;
           }
           if (id(deadman_fired)) return;  // once per outage
-          int sh = id(infinitesp_hub).get_activity_heat_f(4);
-          int sc = id(infinitesp_hub).get_activity_cool_f(4);
-          if (sh < 0 || sc < 0) return;  // row not cached yet
-          if (sh >= 60 && sh <= 72 && sc >= 74 && sc <= 85) return;  // inside the safe band
+          auto &hub = id(infinitesp_hub);
+          const auto &readback = hub.comfort_readback();
+          const auto action = infinitesp_core::deadman_baseline_action(
+              id(deadman_requested), readback.pair_since(id(deadman_request_reply), 4, 68, 78),
+              hub.comfort_verify_armed_for(4, 68, 78), readback.heat(4), readback.cool(4));
+          if (action == infinitesp_core::DeadmanBaselineAction::kSettled) {
+            id(deadman_requested) = false;
+            id(deadman_fired) = true;
+            ESP_LOGW(TAG, "heartbeat %d s old (limit %d s): baseline pair 68/78 verified on the wall",
+                     age, limit);
+            return;
+          }
+          if (action != infinitesp_core::DeadmanBaselineAction::kWrite) return;
           // R3: steering owns the pair while it is live — the
           // nursery law writes its own pair every 30 s through
           // the same write_activity_pair(), so a baseline write
@@ -1457,49 +1450,13 @@ interval:
               return;
             }
           }
-          // R2: the outage counts as handled only once the wall
-          // serves the baseline pair on a poll read-back — a
-          // queued write is not proof (a lost frame used to set
-          // deadman_fired while the setpoint stayed stranded).
-          // While our baseline write (or its R2 repeat) is still
-          // awaiting its read-back, do not queue another one on
-          // top of it — check this FIRST: a write in flight must
-          // wait, even if an old verification still reads as
-          // matching (see below).
-          if (id(infinitesp_hub).comfort_verify_armed_for(4, 68, 78)) return;
-          // PR #50 (issue 4): a verification that matched is not
-          // enough on its own — the last completed verification
-          // never expires while no new write arms, so an old
-          // 68/78 confirmation would mark a NEW outage handled
-          // after the pair left the band again (the wall moved it,
-          // a refused or no-op write). The CURRENT cached pair
-          // must agree: the wall serves 68/78 now, not just once.
-          if (id(infinitesp_hub).comfort_pair_verified(4, 68, 78) && sh == 68 && sc == 78) {
-            id(deadman_fired) = true;
-            ESP_LOGW(TAG, "heartbeat %d s old (limit %d s): baseline pair 68/78 verified on the wall",
-                     age, limit);
-            return;
-          }
-          if (id(infinitesp_hub).write_activity_pair(4, 68, 78)) {
-            if (!id(infinitesp_hub).comfort_verify_pending()) {
-              // No-op: the pair is already in place (served row
-              // or a previously verified write) — nothing to
-              // wait for, the outage is handled.
-              id(deadman_fired) = true;
-              ESP_LOGW(TAG, "heartbeat %d s old (limit %d s): manual pair %d/%d outside safe band -> baseline 68/78 already in place",
-                       age, limit, sh, sc);
-            } else if (id(infinitesp_hub).comfort_verify_armed_for(4, 68, 78)) {
-              // Our baseline write went out; its read-back will
-              // mark the outage handled (see the verified branch).
+          const uint32_t sequence = hub.comfort_write_sequence();
+          if (hub.write_activity_pair(4, 68, 78)) {
+            if (hub.comfort_write_sequence() != sequence) {
+              id(deadman_requested) = true;
+              id(deadman_request_reply) = readback.generation();
               ESP_LOGW(TAG, "heartbeat %d s old (limit %d s): manual pair %d/%d outside safe band -> baseline 68/78 queued, awaiting read-back",
-                       age, limit, sh, sc);
-            } else {
-              // No-op while another write's read-back is in
-              // flight: the pair is already in place; the
-              // verified branch above fires once that read-back
-              // lands (or the next tick re-issues if it does not).
-              ESP_LOGW(TAG, "heartbeat %d s old (limit %d s): manual pair %d/%d outside safe band -> baseline 68/78 already in place, awaiting in-flight read-back",
-                       age, limit, sh, sc);
+                       age, limit, readback.heat(4), readback.cool(4));
             }
           } else {
             ESP_LOGW(TAG, "baseline write refused by a hub guard (heartbeat %d s old) - will retry", age);

@@ -247,6 +247,8 @@ class FakeWall(threading.Thread):
         # driver switches this off with the adopt trigger file to
         # prove the component repeats only on a VERIFY MISMATCH.
         self.adopt_comfort = True
+        self.short_comfort_after_write = False
+        self.comfort_reply_size = 35
         # Furnace script (scenario 3): the wall plays the furnace
         # too, emitting the thermostat<->furnace traffic the hub
         # passively snoops. Starts idle; the driver switches the
@@ -387,7 +389,7 @@ class FakeWall(threading.Thread):
             elif reg == 0x400A:
                 with self.lock:
                     self.comfort_reads += 1
-                    data = bytes(self.comfort_row)
+                    data = bytes(self.comfort_row[:self.comfort_reply_size])
                 self.reply(fr, data)
             else:
                 # Absent table on real hardware: FUNC 0x15 code 0x04.
@@ -407,6 +409,9 @@ class FakeWall(threading.Thread):
                     # old row keeps being served (VERIFY MISMATCH).
                     if self.adopt_comfort:
                         self.comfort_row = bytearray(fr.payload[3:3 + 35])
+                    if self.short_comfort_after_write:
+                        self.short_comfort_after_write = False
+                        self.comfort_reply_size = 31
         # Reads from the 0x93 discovery seat and everything else:
         # the wall stays silent, as it does for a foreign poller.
 
@@ -867,7 +872,29 @@ def main():
         print(f"[scenario-5] flood emitted {s5_flood_n} frames, "
               f"started {s5_flood_t0:.1f} (now {time.time():.1f})")
 
-        # Final wall contract over the whole run, both scenarios.
+        # 12. A short read-back with all three manual-entry bytes
+        # still present cannot authorize a full-row retry.
+        with wall.lock:
+            previous_writes = len([w for w in wall.writes if w.reg == 0x400A])
+            wall.adopt_comfort = False
+            wall.short_comfort_after_write = True
+        log_mark6 = len(log.snapshot())
+        with open(PAIR_TRIGGER, "w") as f:
+            f.write("74 78\n")
+
+        def short_reply_refused():
+            return any("400A write repeat REFUSED" in line and "row is not 35 bytes" in line
+                       for line in log.snapshot()[log_mark6:])
+
+        check(wait_for(short_reply_refused, 75, "400A short read-back rejected"),
+              "short 400A reply disarms verification instead of repeating an old row")
+        time.sleep(3)
+        with wall.lock:
+            new_writes = [w for w in wall.writes if w.reg == 0x400A][previous_writes:]
+        check(len(new_writes) == 1 and new_writes[0].payload[31:33] == bytes([74, 78]),
+              "short 400A reply leaves only the original setpoint write on the bus")
+
+        # Final wall contract over the whole run.
         other = [w for w in wall.writes if w.reg not in (0x4605, 0x400A)]
         check(not other, "no writes to registers other than 4605/400A "
                          f"over the whole run (saw: {[hex(w.reg) for w in other]})")

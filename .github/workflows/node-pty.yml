@@ -1,0 +1,35 @@
+name: node-pty
+
+on:
+  push:
+    paths:
+      - 'firmware/components/**'
+      - 'firmware/thermostat.yaml'
+      - 'tests/host/**'
+      - '.github/workflows/node-pty.yml'
+  pull_request:
+    paths:
+      - 'firmware/components/**'
+      - 'firmware/thermostat.yaml'
+      - 'tests/host/**'
+      - '.github/workflows/node-pty.yml'
+
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [run.sh, run_r8.sh]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install host build dependencies
+        run: |
+          python -m venv "$HOME/workspace/.venv-esphome"
+          "$HOME/workspace/.venv-esphome/bin/python" -m pip install esphome==2026.10.0
+      - name: Run PTY bus tests
+        run: bash "tests/host/${{ matrix.runner }}"

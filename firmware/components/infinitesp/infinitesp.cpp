@@ -1523,6 +1523,8 @@ void InfinitESPComponent::handle_reply_() {
   if (current_frame_.payload.size() > 3) {
     std::vector<uint8_t> data(current_frame_.payload.begin() + 3, current_frame_.payload.end());
     store_register_(current_frame_.src, reg_key, data);
+    if (current_frame_.src == ADDR_THERMOSTAT && reg_key == comfort_reg_for_zone(1))
+      comfort_readback_.observe(data, bus_uses_celsius());
 
     // Post-write verification (R2): this dialect has no write ACK, so the
     // first real comfort-row reply after a SENT write is compared
@@ -1547,33 +1549,20 @@ void InfinitESPComponent::handle_reply_() {
       comfort_verify_done_seq_ = comfort_verify_armed_seq_;
       comfort_verify_last_row_ = data;
       uint8_t vbase = comfort_verify_activity_ * COMFORT_ENTRY_SIZE;
-      if (infinitesp_core::comfort_entry_matches(data, comfort_verify_row_, comfort_verify_activity_,
+      if (infinitesp_core::comfort_row_valid_for_rmw(data) == infinitesp_core::RowValidation::kOk &&
+          infinitesp_core::comfort_entry_matches(data, comfort_verify_row_, comfort_verify_activity_,
                                                  comfort_verify_mask_)) {
         comfort_verify_last_ok_ = true;
         ESP_LOGI("InfinitESP", "400A write verified: thermostat serves the queued row");
       } else {
         comfort_verify_last_ok_ = false;
-        // Repeat the written bytes on top of the served row, so a
-        // setpoint the wall moved meanwhile is not overwritten by
-        // our stale snapshot; a too-short reply cannot be merged,
-        // so the armed row is repeated verbatim.
-        std::vector<uint8_t> repeat_row = comfort_verify_row_;
+        std::vector<uint8_t> repeat_row;
         if (data.size() > vbase + 2 && comfort_verify_row_.size() > vbase + 2) {
           ESP_LOGW("InfinitESP",
                    "400A write VERIFY MISMATCH (activity %u): wrote heat %u / cool %u / fan %u, "
                    "thermostat serves heat %u / cool %u / fan %u",
                    comfort_verify_activity_, comfort_verify_row_[vbase + 0], comfort_verify_row_[vbase + 1],
                    comfort_verify_row_[vbase + 2], data[vbase + 0], data[vbase + 1], data[vbase + 2]);
-          auto *served_row = get_register(ADDR_THERMOSTAT, comfort_reg_for_zone(1));
-          if (served_row != nullptr && served_row->size() == comfort_verify_row_.size()) {
-            repeat_row = *served_row;
-            if (comfort_verify_mask_ & infinitesp_core::kVerifyMaskHeat)
-              repeat_row[vbase + 0] = comfort_verify_row_[vbase + 0];
-            if (comfort_verify_mask_ & infinitesp_core::kVerifyMaskCool)
-              repeat_row[vbase + 1] = comfort_verify_row_[vbase + 1];
-            if (comfort_verify_mask_ & infinitesp_core::kVerifyMaskFan)
-              repeat_row[vbase + 2] = comfort_verify_row_[vbase + 2];
-          }
         } else {
           ESP_LOGW("InfinitESP", "400A write VERIFY MISMATCH (activity %u): reply row too short (%u bytes)",
                    comfort_verify_activity_, (unsigned) data.size());
@@ -1585,9 +1574,9 @@ void InfinitESPComponent::handle_reply_() {
         // the verification disarmed (no resurrection loop): the
         // steering tick re-issues from fresh cache on its next
         // cycle, and a manual writer can re-issue by hand.
-        infinitesp_core::RowValidation repeat_valid = infinitesp_core::verify_repeat_row_ok(
-            repeat_row, comfort_verify_activity_, comfort_verify_mask_,
-            comfort_verify_deadband_exempt_);
+        infinitesp_core::RowValidation repeat_valid = infinitesp_core::build_comfort_repeat(
+            data, comfort_verify_row_, comfort_verify_activity_, comfort_verify_mask_,
+            comfort_verify_deadband_exempt_, repeat_row);
         if (repeat_valid != infinitesp_core::RowValidation::kOk) {
           ESP_LOGW("InfinitESP",
                    "400A write repeat REFUSED after VERIFY MISMATCH (activity %u): %s — verification disarmed",
@@ -1632,20 +1621,16 @@ void InfinitESPComponent::handle_reply_() {
       sysctrl_verify_sent_ = false;
       sysctrl_verify_done_seq_ = sysctrl_verify_armed_seq_;
       sysctrl_verify_last_row_ = data;
-      if (infinitesp_core::sysctrl_mode_matches(data, sysctrl_verify_row_)) {
+      if (infinitesp_core::sysctrl_row_valid_for_rmw(data) == infinitesp_core::RowValidation::kOk &&
+          infinitesp_core::sysctrl_mode_matches(data, sysctrl_verify_row_)) {
         sysctrl_verify_last_ok_ = true;
         ESP_LOGI("InfinitESP", "4605 mode write verified: thermostat serves mode %u", data[8]);
       } else {
         sysctrl_verify_last_ok_ = false;
-        std::vector<uint8_t> repeat_row = sysctrl_verify_row_;
+        std::vector<uint8_t> repeat_row;
         if (data.size() > 8 && sysctrl_verify_row_.size() > 8) {
           ESP_LOGW("InfinitESP", "4605 mode write VERIFY MISMATCH: wrote mode %u, thermostat serves %u",
                    sysctrl_verify_row_[8], data[8]);
-          auto *served_row = get_register(ADDR_THERMOSTAT, REG_TSTAT_SYSCTRL);
-          if (served_row != nullptr && served_row->size() == sysctrl_verify_row_.size()) {
-            repeat_row = *served_row;
-            repeat_row[infinitesp_core::kSysctrlModeOffset] = sysctrl_verify_row_[infinitesp_core::kSysctrlModeOffset];
-          }
         } else {
           ESP_LOGW("InfinitESP", "4605 mode write VERIFY MISMATCH: reply row too short (%u bytes)",
                    (unsigned) data.size());
@@ -1655,7 +1640,7 @@ void InfinitESPComponent::handle_reply_() {
         // enforces (mode 0-4, no glued frame). A repeat that fails
         // here is refused and the verification disarmed.
         infinitesp_core::RowValidation sysctrl_repeat_valid =
-            infinitesp_core::sysctrl_row_valid_for_rmw(repeat_row);
+            infinitesp_core::build_sysctrl_repeat(data, sysctrl_verify_row_, repeat_row);
         if (sysctrl_repeat_valid != infinitesp_core::RowValidation::kOk) {
           ESP_LOGW("InfinitESP",
                    "4605 mode write repeat REFUSED after VERIFY MISMATCH: %s — verification disarmed",
@@ -3485,7 +3470,8 @@ bool InfinitESPComponent::comfort_fan_verified(uint8_t activity, uint8_t fan_mod
 
 bool InfinitESPComponent::comfort_verify_armed_for(uint8_t activity, uint8_t heat_f,
                                                    uint8_t cool_f) const {
-  if (!comfort_verify_pending_)
+  if (!comfort_verify_pending_ || comfort_verify_activity_ != activity ||
+      !(comfort_verify_mask_ & (infinitesp_core::kVerifyMaskHeat | infinitesp_core::kVerifyMaskCool)))
     return false;
   return infinitesp_core::comfort_heat_f(comfort_verify_row_, activity) == (int) heat_f &&
          infinitesp_core::comfort_cool_f(comfort_verify_row_, activity) == (int) cool_f;
