@@ -436,8 +436,8 @@ node build; `firmware/home-assistant.yaml` is its HA package.
   `BLE stale N s` / `BLE out of range` / `clock unsynced` /
   `NaN` / `row cache stale` / `write refused`), logs every early
   return, and the boot log states the restored steering state
-  (`steering = ON/OFF (restore)`). The last ~200 `steering` /
-  `InfinitESP` log lines sit in a RAM ring buffer (~23.4 KiB)
+  (`steering = ON/OFF (restore)`). The last ~100 `steering` /
+  `InfinitESP` log lines sit in a RAM ring buffer (~11.7 KiB)
   and replay to the log on the diagnostic "Dump Log" button
   (R7), so a silent exit can be read after the fact. Switching
   the control off writes the manual setpoint(s) back from the
@@ -501,7 +501,7 @@ visibility (R1 status sensor + per-exit logs + boot line), readback
 repeats (R2: one frame, repeat only on VERIFY MISMATCH, ≤1 per
 45 s), dead-man vs steering exclusion (R3), glued-frame RMW
 validation (R4), the `bus_jsonl.uart_id` config guard (R6), the
-~200-line log ring buffer with the "Dump Log" button (R7), and
+~100-line log ring buffer with the "Dump Log" button (R7), and
 PTY/replay shell tests (R8). The two F1 test replacements
 (short/overlong rows are now *refused*, not written/accepted)
 are spec changes approved by the owner as part of this package.

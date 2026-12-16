@@ -4,17 +4,19 @@
 // no-heat incident could not be diagnosed after the fact because the
 // log lines that explain a silent steering exit (sensor invalid, hub
 // guard refusal, write refused) were gone by morning. The node keeps
-// the last 200 `steering` / `InfinitESP` log lines in RAM so the HA
+// the last 100 `steering` / `InfinitESP` log lines in RAM so the HA
 // "Dump Log" button can replay them to the console on demand. No
 // SD/Flash: the node has neither wired up, and a diagnostic buffer
 // must never wear flash or block the bus loop on I/O.
 //
-// RAM cost (worst case, fixed at compile time, no heap): 200 lines x
-// 120 bytes = 24,000 bytes for the lines + head/count (8 bytes) =
-// 24,008 bytes, about 23.4 KiB. That is the whole cost: the ring
+// RAM cost (worst case, fixed at compile time, no heap): 100 lines x
+// 120 bytes = 12,000 bytes for the lines + head/count (8 bytes) =
+// 12,008 bytes, about 11.7 KiB. That is the whole cost: the ring
 // never grows, never allocates, and every line is truncated to fit,
 // so a chatty bus can never eat more than this.
 //
+// Capacity was 200 lines (~23.4 KiB) in PR #46; halved to 100 on
+// the owner's word (2026-12-15) after RAM hit 86.1% at that release.
 // Pure C++ (no ESPHome includes): the ring mechanics are pinned by
 // the host unit tests (tests/test_log_ring.cpp). The ESPHome side is
 // two thin pieces in the InfinitESP component: setup() registers a
@@ -33,10 +35,10 @@
 namespace infinitesp_core {
 
 // Last N log lines kept, and the longest stored line (bytes, NUL
-// included — 119 chars of text). 200 x 120 is the whole RAM budget
+// included — 119 chars of text). 100 x 120 is the whole RAM budget
 // (see the header comment); raise either number only with a fresh
 // RAM measurement on the node.
-inline constexpr size_t kLogRingCapacity = 200;
+inline constexpr size_t kLogRingCapacity = 100;
 inline constexpr size_t kLogRingLineMax = 120;
 
 // Which log tags the ring keeps. Only the two tags that diagnose a

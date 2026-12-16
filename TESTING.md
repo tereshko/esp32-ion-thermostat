@@ -95,7 +95,7 @@ rests on them, not the other way around.
   Pinned by `tests/test_deadman_steering.cpp` and the
   `regr_deadman_steering_*` model tests in
   `tests/test_regression.cpp`.
-- Log ring buffer (R7): 200 lines × 120 bytes, RAM budget
+- Log ring buffer (R7): 100 lines × 120 bytes, RAM budget
   pinned by test; only `steering` / `InfinitESP` tags are
   captured. Pinned by `tests/test_log_ring.cpp`.
 - PTY/replay shell tests (R8): `tests/host/run_r8.sh` drives

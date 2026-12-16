@@ -29,7 +29,7 @@
 // ESPHome shell over it — do not re-implement core logic here.
 #include "infinitesp_core.h"
 
-// Recent-log ring (R7): fixed-capacity RAM store for the last 200
+// Recent-log ring (R7): fixed-capacity RAM store for the last 100
 // `steering` / `InfinitESP` log lines, replayed by dump_log_ring().
 // Pure C++, pinned by tests/test_log_ring.cpp (see log_ring.h).
 #include "log_ring.h"
@@ -1824,8 +1824,8 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   };
   std::deque<HoldEvent> hold_events_;
 
-  // Recent-log ring (R7, 2026-12-15): the last 200 `steering` /
-  // `InfinitESP` log lines, RAM-only (24,008 bytes worst case, see
+  // Recent-log ring (R7, 2026-12-15): the last 100 `steering` /
+  // `InfinitESP` log lines, RAM-only (12,008 bytes worst case, see
   // log_ring.h). Kept so a silent steering exit can be read after
   // the fact — the 2026-12-12 03:47 no-heat had no log left by
   // morning. setup() feeds it from the logger callback; the HA

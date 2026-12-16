@@ -91,7 +91,7 @@ Entity ids the package expects on the node side (check at install):
   (`text_sensor.diy_thermostat_node_firmware_version`, PR #31) —
   `node-fw build N`.
 - Buttons (diagnostic): "Dump Log"
-  (`button.diy_thermostat_dump_log`, R7) — replays the last ~200
+  (`button.diy_thermostat_dump_log`, R7) — replays the last ~100
   `steering` / `InfinitESP` log lines from the RAM ring buffer
   to the ESPHome log, oldest first.
 - Hub-spawned telemetry (defined by the `infinitesp` component, not

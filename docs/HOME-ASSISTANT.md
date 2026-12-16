@@ -100,7 +100,7 @@ stored bytes, not a live bus re-read on demand.
 
 | Entity (repo-predicted) | What it is |
 |---|---|
-| `button.diy_thermostat_dump_log` | "Dump Log" (R7). Replays the last ~200 `steering` / `InfinitESP` log lines (RAM ring, ~23.4 KiB worst case, no SD/Flash) to the ESPHome log, oldest first, so a silent steering exit — like the 2026-12-12 03:47 no-heat — can be read after the fact. Diagnostic; writes nothing to the bus and changes no state. |
+| `button.diy_thermostat_dump_log` | "Dump Log" (R7). Replays the last ~100 `steering` / `InfinitESP` log lines (RAM ring, ~11.7 KiB worst case, no SD/Flash) to the ESPHome log, oldest first, so a silent steering exit — like the 2026-12-12 03:47 no-heat — can be read after the fact. Diagnostic; writes nothing to the bus and changes no state. |
 
 ### Hub-spawned telemetry (not in the YAML)
 

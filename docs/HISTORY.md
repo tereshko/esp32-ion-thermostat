@@ -93,6 +93,15 @@ in `firmware-history/`; the decision log is `STATUS-AND-PLAN.md`.
   approved by the owner. **Not flashed yet — one OTA flash by
   the owner after the merge; C1 closes only on a confirmed
   live heat call after it.**
+- 2026-12-15 — **PR #47 (halve R7 log ring buffer):** capacity
+  200 → 100 lines (100 × 120 bytes, worst case 12,008 bytes ≈
+  11.7 KiB) on the owner's word, after RAM hit 86.1% at PR #46.
+  Line width, wrap-around, Dump Log button and steering-status
+  behavior unchanged. `kNodeFwVersion` 46 → 47. Unit suite 327
+  tests / 35,374 checks / 0 failed; ESPHome 2026.10.0 compile
+  PASS (RAM 76.5%, Flash 73.0%). **Not flashed yet — one OTA
+  flash by the owner; this PR does not change any behavior
+  except the ring capacity.**
 
 > Note: PR #18–#28 (2026-12-06 → 2026-12-11: the knowledge-base
 > PR, Wi-Fi provisioning, panel builds 24–28) are not yet indexed

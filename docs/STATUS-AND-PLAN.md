@@ -105,7 +105,7 @@ Four statements in the 2026-11-26 text below are superseded:
   another hypothesis: the "Steering Status" text sensor shows
   the reason on the last tick, the boot log states
   `steering = ON/OFF (restore)`, and the "Dump Log" button
-  replays the last ~200 `steering` / `InfinitESP` lines after
+  replays the last ~100 `steering` / `InfinitESP` lines after
   the fact. Stays open in `OPEN-ITEMS.md` until the owner
   flashes the combined release and confirms a heat call.
   Detail: `OPEN-ITEMS.md`.
@@ -260,11 +260,12 @@ been flashed with it yet.
   and the `regr_deadman_steering_*` model tests.
 - **R4 RMW validation:** see the validation addendum in §6
   (D12). Pinned by `tests/test_rmw_validation.cpp`.
-- **R7 log ring buffer + "Dump log":** the last 200
+- **R7 log ring buffer + "Dump log":** the last 100
   `steering` / `InfinitESP` log lines sit in a fixed RAM ring
-  (200 × 120 bytes, worst case 24,008 bytes ≈ 23.4 KiB — RAM
-  86.0% at this release, up from 66.7%; the ring is the whole
-  delta). The diagnostic button "Dump Log"
+  (100 × 120 bytes, worst case 12,008 bytes ≈ 11.7 KiB — RAM
+  86.0% at PR #46, up from 66.7%; the ring was the whole delta.
+  Halved from 200 lines to 100 on the owner's word, 2026-12-15,
+  after RAM hit 86.1%; RAM 76.5% after the halving.) The diagnostic button "Dump Log"
   (`button.diy_thermostat_dump_log`, live `korridor_…`)
   replays the ring to the ESPHome log, oldest first. Lines
   logged before `setup()` runs are not captured; the dump

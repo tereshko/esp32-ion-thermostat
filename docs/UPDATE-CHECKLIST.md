@@ -34,7 +34,7 @@ automatically:
   why the nursery law did / did not move the manual pair on the
   last 30 s tick
 - `button.korridor_diy_thermostat_dump_log` (R7) — replays the
-  last ~200 `steering` / `InfinitESP` log lines to the ESPHome
+  last ~100 `steering` / `InfinitESP` log lines to the ESPHome
   log
 
 Check they exist: Settings → Devices & Services → ESPHome →
@@ -64,7 +64,7 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
 ## 4. Verify after flashing
 
 1. **Version:** `text_sensor.korridor_diy_thermostat_node_firmware_version`
-   reads `node-fw build 46`. If it reads an older build, the flash
+   reads `node-fw build 47`. If it reads an older build, the flash
    did not land — do not trust the new entities yet.
 2. **Offsets move the law:** set nursery target 72, On Offset 0.8,
    Off Offset 0.2, steering on. Heat must start at 71.2 °F and stop
