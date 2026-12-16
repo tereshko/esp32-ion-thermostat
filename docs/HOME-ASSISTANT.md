@@ -176,31 +176,39 @@ max 2 columns) built on
   Temperature Control is on, grey otherwise.
 - **Outdoor template card**: `sensor.diy_thermostat_outdoor_temperature`
   (hub-spawned ODU value), secondary text "Улица".
+- **Слежение и диагностика (Steering & diagnostics) grid** (PR #48,
+  build 47): \"Статус слежения за детской\" — Steering Status
+  template card, text is the status itself (`ok` / `off` /
+  `BLE stale N s` / `BLE out of range` / `clock unsynced` / `NaN` /
+  `row cache stale` / `write refused`); icon green when `ok`, grey
+  when `off`, red otherwise. \"Включение (сдвиг)\" / \"Выключение
+  (сдвиг)\" — nursery on/off offset numbers (PR #29, moved here from
+  Управление so all steering tuning sits in one place), slider
+  display. \"Dump Log\" — template card whose tap presses
+  `button.*_dump_log` (R7, replays the last ~100 log lines).
+  \"Прошивка узла\" — node firmware version entity card (PR #31,
+  moved here from the Rooms chips, e.g. `node-fw build 47`).
 - **Управление (Control) grid**:
   - Mode select — `select.*_hvac_mode`.
-  - "Цель в детской" — nursery target number, slider display.
-  - "Держать по детской" — the nursery control switch.
-  - "Тепло вручную" / "Холод вручную" — manual heat/cool setpoint
+  - \"Цель в детской\" — nursery target number, slider display.
+  - \"Держать по детской\" — the nursery control switch.
+  - \"Тепло вручную\" / \"Холод вручную\" — manual heat/cool setpoint
     numbers, slider display.
-  - "Включение (сдвиг)" / "Выключение (сдвиг)" — nursery on/off
-    offset numbers (PR #29), slider display.
-- **Печь (Furnace) grid** (PR #35): "Горелка" — Burner Active;
-  "Ступень нагрева" — IDU heat stage (0/1/2, accepted demand, not
-  flame proof); "Вентилятор" — blower RPM; "Расход воздуха" —
+- **Печь (Furnace) grid** (PR #35): \"Горелка\" — Burner Active;
+  \"Ступень нагрева\" — IDU heat stage (0/1/2, accepted demand, not
+  flame proof); \"Вентилятор\" — blower RPM; \"Расход воздуха\" —
   airflow CFM.
 - **Комнаты (Rooms) chips**: Room 1 temperature, Room 1 humidity,
-  Room 2 temperature, heat source text, bus-healthy chip, node
-  firmware version chip (PR #31, e.g. `node-fw build 35`).
+  Room 2 temperature, heat source text, bus-healthy chip.
 
 Post-flash sequence for these cards: `docs/UPDATE-CHECKLIST.md`.
 
 ### Not in the dashboard yet
 
 Nothing known — the offset cards (PR #29), the furnace section
-(PR #35) and the firmware-version chip (PR #31) all landed in the
-repo dashboard. The dashboard still predates the pending core fixes
-F1–F5 and the steering-status sensor (R1): those have no cards yet
-because they have no entities yet.
+(PR #35), the firmware-version card (PR #31) and the steering-status
+card, Dump Log button and offset move (PR #48, build 47) all landed
+in the repo dashboard.
 
 A second workspace file, `ha-simple-thermostat-card.yaml` (not in
 this repo), is a plain Tile-card stack using the **repo-predicted**
