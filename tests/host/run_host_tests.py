@@ -85,8 +85,25 @@ Scenario (read-back repeat, end to end — R2):
       the component wiring — single send, mismatch-triggered
       repeat, no repeat after verification.
 
+Scenario (queued write, end to end — PR #50, issue 1):
+  11. The driver floods the bus (400A replies every ~15 ms, so
+      the bus never idles 50 ms and the retransmit drain cannot
+      send) and arms a fresh pair write (76/79) while flooded.
+      The flood first serves the current row (75/78) so the write
+      arms as a real write; once the queued log is seen, the flood
+      switches to serving the armed pair. Those replies must NOT
+      log "400A write verified": the write never left the node.
+      After ~40 s the queued write is stale (>30 s queue age);
+      when the flood stops, the drain must drop it and log
+      "400A verification disarmed". The next real poll reply (the
+      wall still serves 75/78) must neither verify the dropped
+      write nor resurrect it with a repeat — no further 400A
+      frame may appear. The pure repeat validation is pinned by
+      tests/test_verify_fixes.cpp; this stage covers the
+      component wiring — sent flag, drop disarm.
+
 Exit code 0 = PASS. Real-time by design (the component's poll
-cadences are wall-clock): expect ~3-5 minutes.
+cadences are wall-clock): expect ~6-8 minutes.
 """
 
 import os
@@ -113,6 +130,7 @@ TRIGGER = os.path.join(WORKDIR, "select_trigger")
 PAIR_TRIGGER = os.path.join(WORKDIR, "pair_trigger")
 FURNACE_TRIGGER = os.path.join(WORKDIR, "furnace_trigger")
 ADOPT_TRIGGER = os.path.join(WORKDIR, "adopt_trigger")
+FLOOD_TRIGGER = os.path.join(WORKDIR, "flood_trigger")
 
 ADDR_TSTAT = 0x20
 ADDR_IDU = 0x44
@@ -235,6 +253,16 @@ class FakeWall(threading.Thread):
         # phase with the furnace trigger file.
         self.furnace_phase = "idle"
         self.next_furnace_emit = time.time() + 1.0
+        # Scenario 5 (PR #50, issue 1): bus flood. While flooding,
+        # the wall serves 400A replies for a given pair every
+        # ~15 ms, so the bus never idles 50 ms and the component's
+        # retransmit drain cannot send a queued write. Set with
+        # the flood trigger file ("HEAT COOL SECONDS").
+        self.flood_until = 0.0
+        self.flood_row = None
+        self.flood_started_at = 0.0
+        self.flood_emitted = 0
+        self.next_flood_emit = 0.0
 
     def _poll_furnace_trigger(self):
         if not os.path.exists(FURNACE_TRIGGER):
@@ -279,9 +307,55 @@ class FakeWall(threading.Thread):
             with self.lock:
                 self.adopt_comfort = (mode == "on")
 
+    def _poll_flood_trigger(self):
+        # Scenario 5: "HEAT COOL SECONDS" starts a bus flood
+        # serving 400A replies for that pair for SECONDS. The
+        # flood row is the pair the driver is about to arm as a
+        # write — the replies must serve the armed bytes, so a
+        # component that judges replies before the write is sent
+        # "verifies" a write that never left the node.
+        if not os.path.exists(FLOOD_TRIGGER):
+            return
+        try:
+            with open(FLOOD_TRIGGER) as f:
+                parts = f.read().strip().split()
+            os.unlink(FLOOD_TRIGGER)
+        except OSError:
+            return
+        if len(parts) != 3:
+            return
+        try:
+            heat, cool, seconds = int(parts[0]), int(parts[1]), float(parts[2])
+        except ValueError:
+            return
+        with self.lock:
+            row = bytearray(self.comfort_row)
+            row[28] = heat
+            row[29] = cool
+            self.flood_row = bytes(row)
+            self.flood_until = time.time() + seconds
+            self.flood_started_at = time.time()
+            self.flood_emitted = 0
+            self.next_flood_emit = 0.0
+
+    def _emit_flood_reply(self):
+        # One unsolicited 400A reply, thermostat -> SAM, serving
+        # the flood row. The component stores it like any poll
+        # reply — which is exactly the point: while the queued
+        # write is still waiting for a free bus, these replies
+        # must not count as its verification.
+        with self.lock:
+            row = self.flood_row
+        if row is None:
+            return
+        self.flood_emitted += 1
+        self.send(build_frame(ADDR_SAM, 0x01, ADDR_TSTAT, 0x01, FUNC_REPLY,
+                              bytes([0x00, 0x40, 0x0A]) + row))
+
     def _maybe_emit_furnace(self):
         self._poll_furnace_trigger()
         self._poll_adopt_trigger()
+        self._poll_flood_trigger()
         now = time.time()
         if now >= self.next_furnace_emit:
             self._emit_furnace()
@@ -339,7 +413,22 @@ class FakeWall(threading.Thread):
     def run(self):
         while not self.stop_flag:
             self._maybe_emit_furnace()
-            r, _, _ = select.select([self.fd], [], [], 0.2)
+            now = time.time()
+            # While flooding, a 400A reply every ~15 ms keeps the
+            # bus busy (the component's drain needs 50 ms of idle
+            # before it sends). The select timeout shrinks with it
+            # so the flood cadence holds. 15 ms, not 20: the first
+            # run at 20 ms flaked once when scheduling jitter
+            # opened a >50 ms gap and the drain fired through it;
+            # the ~15 ms cadence leaves a 3x margin to the gate.
+            if now < self.flood_until:
+                if now >= self.next_flood_emit:
+                    self._emit_flood_reply()
+                    self.next_flood_emit = now + 0.015
+                timeout = 0.005
+            else:
+                timeout = 0.2
+            r, _, _ = select.select([self.fd], [], [], timeout)
             if not r:
                 continue
             try:
@@ -461,6 +550,8 @@ def main():
         os.unlink(FURNACE_TRIGGER)
     if os.path.exists(ADOPT_TRIGGER):
         os.unlink(ADOPT_TRIGGER)
+    if os.path.exists(FLOOD_TRIGGER):
+        os.unlink(FLOOD_TRIGGER)
 
     master, slave = pty.openpty()
     slave_name = os.ttyname(slave)
@@ -704,6 +795,77 @@ def main():
             mode_frames = [w for w in wall.writes if w.reg == 0x4605]
         check(len(mode_frames) == 1,
               "4605 mode write was sent exactly once (no blind repeats)")
+
+        # 11. Issue 1 (PR #50): a reply must not verify a write
+        # that is still queued, and a dropped write must not be
+        # verified or resurrected. Flood the bus so the drain
+        # cannot send (the bus never idles 50 ms) and arm a fresh
+        # pair write (76/79) while flooded. The flood first serves
+        # the current row (75/78) so the write arms as a real
+        # write; once the queued log is seen, the flood switches
+        # to serving the armed pair — without the fix the first
+        # such reply "verifies" a write that never left the node.
+        # The flood runs ~40 s, so the queued write is stale
+        # (>30 s queue age) when the bus idles again: the drain
+        # must drop it and disarm the verification, and the next
+        # real poll reply (the wall still serves 75/78) must
+        # neither verify it nor resurrect it with a repeat.
+        with wall.lock:
+            s5_base = len([w for w in wall.writes if w.reg == 0x400A])
+            s5_reads = wall.comfort_reads
+        log_mark5 = len(log.snapshot())
+        with open(FLOOD_TRIGGER, "w") as f:
+            f.write("75 78 60\n")
+        time.sleep(2.0)  # let the flood start and the bus go busy
+        with open(PAIR_TRIGGER, "w") as f:
+            f.write("76 79\n")
+
+        def s5_log_has(needle):
+            return any(needle in ln for ln in log.snapshot()[log_mark5:])
+
+        ok = wait_for(lambda: s5_log_has(
+            "400A manual entry write queued (heat 76, cool 79, fan 0)"), 30,
+            "scenario-5 pair write queued")
+        check(ok, "flooded pair write arms (queued, not sent)")
+        # Switch the flood to serving the armed pair: these replies
+        # must not verify the still-queued write.
+        with open(FLOOD_TRIGGER, "w") as f:
+            f.write("76 79 40\n")
+        time.sleep(5)  # flood replies keep serving the armed pair
+        with wall.lock:
+            s5_during = len([w for w in wall.writes if w.reg == 0x400A])
+        check(s5_during == s5_base,
+              "no 400A frame on the bus while flooded")
+        check(not s5_log_has("400A write verified"),
+              "flood replies do not verify the still-queued write")
+        # Wait out the flood (40 s from the switch): the drain's
+        # first attempt after the bus idles must drop the stale
+        # write and disarm its verification.
+        ok = wait_for(lambda: s5_log_has("400A verification disarmed"), 60,
+                      "'400A verification disarmed' log line")
+        check(ok, "dropped write disarms its verification")
+        # The wall still serves 75/78: wait for the next real 400A
+        # poll reply, then give any wrongful repeat time to appear.
+        ok = wait_for(lambda: wall.comfort_reads > s5_reads, 120,
+                      "next real 400A poll reply after the flood")
+        check(ok, "component resumes polling 400A after the flood")
+        time.sleep(10)
+        check(not s5_log_has("400A write verified"),
+              "no verification of the dropped write after the flood")
+        check(not s5_log_has("400A write VERIFY MISMATCH"),
+              "no mismatch (and no repeat) for the dropped write")
+        with wall.lock:
+            s5_after = len([w for w in wall.writes if w.reg == 0x400A])
+        check(s5_after == s5_base,
+              "no 400A frame after the flood (no resurrection)")
+        # Diagnostic (scenario 5 only): how many flood frames the
+        # wall actually emitted, so a failure can tell a broken
+        # flood from a component that sent despite the flood.
+        with wall.lock:
+            s5_flood_n = wall.flood_emitted
+            s5_flood_t0 = wall.flood_started_at
+        print(f"[scenario-5] flood emitted {s5_flood_n} frames, "
+              f"started {s5_flood_t0:.1f} (now {time.time():.1f})")
 
         # Final wall contract over the whole run, both scenarios.
         other = [w for w in wall.writes if w.reg not in (0x4605, 0x400A)]

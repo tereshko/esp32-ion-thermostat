@@ -1379,6 +1379,14 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // still sent once and still passes the TX-time verdict.
   bool queue_verify_repeat_(uint16_t reg_key, const std::vector<uint8_t> &row,
                             uint32_t &last_repeat_ms);
+  // PR #50 (issue 1): the retransmit drain calls these for every guarded
+  // 400A/4605 frame it sends or drops. mark_verify_sent_() sets the
+  // sent flag only when the frame on the wire IS the armed row;
+  // disarm_verify_for_dropped_() clears a pending verification whose
+  // queued frame the TX-time verdict dropped, so the next poll reply
+  // cannot "verify" — or repeat — a write that never went out.
+  void mark_verify_sent_(uint16_t reg_key, const std::vector<uint8_t> &payload);
+  void disarm_verify_for_dropped_(uint16_t reg_key, const std::vector<uint8_t> &payload);
 
   // PRODUCTION (phase3-control build): shared core of write_manual_cool /
   // write_manual_heat. is_heat selects row offset 28, cool offset 29.
@@ -1441,10 +1449,25 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // A stale OK never counts: verify_currently_ok() requires the
   // completed verification to belong to the currently armed write
   // (done_seq == armed_seq).
+  // PR #50 (issue 1): the verification arms at ENQUEUE, but the
+  // frame only leaves the node from loop()'s retransmit drain,
+  // behind the bus-idle gate and the install holdoff — up to 180 s
+  // later. A reply that arrives in between must NOT consume the
+  // verification (it answers an earlier poll, not this write), so
+  // the drain marks comfort_verify_sent_ when the armed row is
+  // actually transmitted, and handle_reply_() only judges replies
+  // once that flag is set. If the TX-time verdict drops the queued
+  // frame instead, the drain disarms the verification outright —
+  // a dropped write must not be "verified" by the next poll, nor
+  // resurrected by its own repeat.
   std::vector<uint8_t> comfort_verify_row_;
   uint8_t comfort_verify_activity_{0};
   uint8_t comfort_verify_mask_{0};  // kVerifyMask* bits of the bytes this write changed
+  bool comfort_verify_deadband_exempt_{false};  // PR #50 (issue 2): the armed write's
+  // deadband_exempt flag, so the R2 repeat re-applies the same deadband rule the
+  // normal path applied at enqueue (off-reset in Heat/Cool is exempt).
   bool comfort_verify_pending_{false};
+  bool comfort_verify_sent_{false};  // PR #50 (issue 1): the armed row was transmitted
   std::vector<uint8_t> comfort_verify_last_row_;  // served row of the last completed verification
   bool comfort_verify_last_ok_{false};            // that verification matched
   uint32_t comfort_verify_armed_seq_{0};          // arming counter, bumped on every arm
@@ -1470,6 +1493,7 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   uint32_t last_sysctrl_poll_ms_{0};    // millis() of the last dedicated 4605 poll (0 = never)
   std::vector<uint8_t> sysctrl_verify_row_;
   bool sysctrl_verify_pending_{false};
+  bool sysctrl_verify_sent_{false};  // PR #50 (issue 1): the armed row was transmitted
   std::vector<uint8_t> sysctrl_verify_last_row_;  // served row of the last completed verification
   bool sysctrl_verify_last_ok_{false};            // that verification matched (byte 8)
   uint32_t sysctrl_verify_armed_seq_{0};          // arming counter, bumped on every arm

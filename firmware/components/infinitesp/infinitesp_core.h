@@ -32,7 +32,7 @@ namespace infinitesp_core {
 // text sensor and prints it in the boot log, so the build the
 // live node runs is visible in HA. Pinned by
 // tests/test_node_version.cpp.
-inline constexpr int kNodeFwVersion = 47;
+inline constexpr int kNodeFwVersion = 48;
 
 // ------------------------------------------------------------
 // Frame codec (ABCD bus).
@@ -306,7 +306,7 @@ constexpr uint8_t kSetpointMaxF = 99;
 constexpr uint8_t kSetpointMinCHalf = 9;
 constexpr uint8_t kSetpointMaxCHalf = 74;
 
-enum class RowValidation { kOk, kBadSize, kGluedFrame, kBadSetpoint, kBadFan, kBadMode };
+enum class RowValidation { kOk, kBadSize, kGluedFrame, kBadSetpoint, kBadFan, kBadMode, kBadDeadband };
 
 inline const char *row_validation_reason(RowValidation v) {
   switch (v) {
@@ -316,6 +316,7 @@ inline const char *row_validation_reason(RowValidation v) {
     case RowValidation::kBadSetpoint: return "setpoint byte outside 40-99 F (9-74 half-degrees C)";
     case RowValidation::kBadFan: return "fan byte outside 0-3";
     case RowValidation::kBadMode: return "mode byte outside 0-4";
+    case RowValidation::kBadDeadband: return "pair would break the 3 F deadband (need cool >= heat + 3)";
   }
   return "unknown";
 }
@@ -603,6 +604,37 @@ inline bool comfort_entry_matches(const std::vector<uint8_t> &served,
   if ((mask & kVerifyMaskFan) && served[base + 2] != written[base + 2])
     return false;
   return true;
+}
+
+// R2 repeat validation (PR #50, issue 2): the verify-repeat
+// re-asserts the written bytes on top of the row the wall just
+// served, and until this fix it bypassed the write-core's guard
+// chain (write_comfort_bytes_) entirely — a single-byte write
+// repeated onto a row whose other setpoint moved at the wall
+// could create a pair the normal path would refuse (cool <
+// heat + 3). A repeat must pass the same invariants the normal
+// path enforces on the row it creates: the whole row must be a
+// valid RMW base (R4), and the pair the repeat creates must keep
+// the 3 F deadband — unless the mask does not touch the pair
+// (a fan-only repeat re-asserts no setpoint, mirroring the
+// normal path's pair_changed rule) or the original write was
+// deadband-exempt (nursery switch-off reset in Heat/Cool, where
+// the gap is an Auto-mode concept). The 4605 repeat has no pair
+// and is validated with sysctrl_row_valid_for_rmw() at the call
+// site. Returns kOk, or the failing check.
+inline RowValidation verify_repeat_row_ok(const std::vector<uint8_t> &row, uint8_t activity,
+                                          uint8_t mask, bool deadband_exempt) {
+  RowValidation v = comfort_row_valid_for_rmw(row);
+  if (v != RowValidation::kOk)
+    return v;
+  if (!deadband_exempt && (mask & (kVerifyMaskHeat | kVerifyMaskCool))) {
+    size_t base = (size_t) activity * kComfortEntrySize;
+    if (row.size() < base + 2)
+      return RowValidation::kBadSize;
+    if (!comfort_pair_ok(row[base + 0], row[base + 1]))
+      return RowValidation::kBadDeadband;
+  }
+  return RowValidation::kOk;
 }
 
 // 4605 verification compares byte 8 ONLY: the rest of the row

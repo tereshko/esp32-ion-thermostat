@@ -291,6 +291,102 @@ been flashed with it yet.
   the HA package. C1 stays open until the owner flashes this
   release and confirms a live heat call.
 
+## Addendum — 2026-12-16 (verify-record fixes, PR #50)
+
+Four problems in write confirmation and failure handling, found
+by an external review of build 47 on main (683607e) and confirmed
+against the code before fixing. All four are interaction bugs:
+each mechanism passed its own tests, but the seams between them
+were never tested. Node firmware only — `panel-fw/` untouched,
+no `PANEL_FW_BUILD` bump, no HA package change, no new entities.
+`kNodeFwVersion` 47 → 48. Verified end to end from the assembled
+tree: unit suite **339 tests / 35,386 checks / 0 failed** (12 new
+in `tests/test_verify_fixes.cpp`), ESPHome 2026.10.0 compile PASS
+(RAM 76.5%, Flash 73.1%). Host scenario: 39 checks passed,
+including new scenario 5 (bus flood — 2,563 flood frames in the
+final run — queued write, drop disarm, no resurrection). The
+first scenario-5 run flaked 5 checks: scheduling jitter opened
+a >50 ms gap in the 20 ms flood and the drain fired through it
+once; the cadence was tightened to ~15 ms and the scenario then
+went green three runs in a row. The
+live node has **not** been flashed with it yet — one OTA flash by
+the owner after the merge; C1 still closes only on a confirmed
+live heat call after a flash.
+
+- **Issue 1 [P1] — a reply could verify a write still queued.**
+  The verification armed at enqueue, but `send_write_frame_` only
+  queues — the frame leaves from `loop()`'s retransmit drain,
+  behind the bus-idle gate and the install holdoff, up to 180 s
+  later. The reply handler judged the FIRST 400A/4605 reply after
+  arming, which answers an earlier poll, not the write. And when
+  the TX-time verdict dropped a queued write, the verification
+  stayed armed — the next reply "verified" a dropped write, or
+  resurrected it with a repeat. Fix: the drain marks the armed
+  verification sent (`comfort_verify_sent_` /
+  `sysctrl_verify_sent_`) only when the frame on the wire IS the
+  armed row, the reply handler judges replies only once that
+  flag is set, and a dropped frame disarms its verification
+  (`disarm_verify_for_dropped_`). `comfort_verify_pending()` still
+  means "queued or sent, awaiting read-back" — the circulation
+  tick relies on it right after queueing. Pinned by host scenario
+  5: a bus flood holds a pair write queued while replies serve
+  the armed pair (no "verified" may log), then the stale write
+  is dropped and disarmed, and no frame may follow.
+- **Issue 2 [P1] — the R2 repeat bypassed the write guards.**
+  The repeat re-asserted the written bytes on top of the served
+  row, checking only length — skipping ranges, R4 row validation
+  and the 3 °F deadband. A single-byte write repeated onto a row
+  whose other setpoint moved at the wall could create a pair the
+  normal path refuses. Fix: the repeat row must pass
+  `infinitesp_core::verify_repeat_row_ok` (R4 + deadband on the
+  pair the repeat creates, unless the mask does not touch the pair
+  or the original write was deadband-exempt — the flag rides in
+  the verify record); the 4605 repeat must pass
+  `sysctrl_row_valid_for_rmw`. A repeat that fails is refused and
+  the verification disarmed, loudly logged; the steering tick
+  re-issues from fresh cache on its next cycle. Pinned by
+  `tests/test_verify_fixes.cpp` (wall-moved-cool case 74/75
+  refused, pair-write/fan-only/exempt cases pass, glued and
+  bad-setpoint rows refused).
+- **Issue 3 [P1] — circulation could hang waiting for LOW/AUTO.**
+  All 400A writes share ONE verify record, so a steering pair
+  write overwrites the fan write's verification — and the tick
+  parked in `circ_pending_action` with no timeout, returning
+  early forever. Fix: the tick settles on EITHER the verify
+  record OR the served row — the cached fan byte counts only
+  when a real poll reply refreshed the row after the write was
+  parked (`get_comfort_cache_age_ms()`; the write-through store
+  does not stamp freshness, so a refresh after parking proves
+  the wall serves the byte) — and a park older than 120 s is
+  cleared with a WARN and the machine re-decides next tick.
+  Park time rides in the new RAM-only global
+  `circ_pending_since` (SNTP epoch seconds, like the rest of
+  the tick). The getter already existed; no new hub getter was
+  needed.
+- **Issue 4 [P2] — dead-man could count a stale 68/78
+  confirmation.** `comfort_pair_verified` reads the LAST
+  completed verification, which never expires while no new write
+  arms — so after the pair left the band again (wall moved it,
+  refused/no-op write), the old confirmation marked the outage
+  handled with no new write. Fix: the tick checks
+  `comfort_verify_armed_for(4, 68, 78)` FIRST (a write in flight
+  must wait), and the handled condition is now the verification
+  AND the current cached pair (`sh == 68 && sc == 78`). The
+  early in-band exit and the R3 steering stand-down are
+  unchanged.
+
+Why these slipped through (owner's question, 2026-12-16): each
+mechanism passed its own tests; the suite pins behavior, not
+cross-cutting invariants — no test said "every frame on the wire
+passes the guard chain" or "a verification must not be consumed
+by a reply that arrived before the write was sent". The YAML
+ticks (circulation, dead-man) live in `thermostat.yaml` lambdas
+and are not host-testable; issues 3–4 live exactly there and in
+the component↔YAML seam. The combined PR #46 release (14
+workers, ~2 hours, 34 files) reviewed each item in isolation,
+not the interactions. The lesson is recorded, not just the fix:
+new mechanisms need a test at the seam, not only at the unit.
+
 ### Panel decisions (D13+, December 2026)
 
 The node decisions D1–D12 stand below (§6). The panel added its own:

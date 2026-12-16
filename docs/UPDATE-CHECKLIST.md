@@ -1,10 +1,12 @@
-# Update checklist — node flash + HA after the 2026-12-12/13 merges and the 2026-12-15 combined node release
+# Update checklist — node flash + HA after the 2026-12-12/13 merges, the 2026-12-15 combined node release and the 2026-12-16 verify-record fixes
 
 What to do, in order, after PRs #29 (nursery offsets), #31 (node
 firmware version), #33 (tests), #34 (panel BLE picker), #35 (furnace
-telemetry), #37 (docs) and the combined node release (F1–F5, B7
-node, R1–R4, R6–R8) have merged. The device flash is Anton's
-job (OTA); this file is the HA side.
+telemetry), #37 (docs), the combined node release (F1–F5, B7
+node, R1–R4, R6–R8) and PR #50 (verify-record fixes) have merged.
+The device flash is Anton's job (OTA); this file is the HA side.
+PR #50 adds no entities and no dashboard changes — the checks
+below are unchanged except the version number in §4.1.
 
 ## 1. Flash the node (OTA)
 
@@ -64,7 +66,7 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
 ## 4. Verify after flashing
 
 1. **Version:** `text_sensor.korridor_diy_thermostat_node_firmware_version`
-   reads `node-fw build 47`. If it reads an older build, the flash
+   reads `node-fw build 48`. If it reads an older build, the flash
    did not land — do not trust the new entities yet.
 2. **Offsets move the law:** set nursery target 72, On Offset 0.8,
    Off Offset 0.2, steering on. Heat must start at 71.2 °F and stop
@@ -101,6 +103,13 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
    wall serves it on the next poll. A refused write logs
    `VERIFY MISMATCH` once and repeats once (at most once per
    45 s) — no blind retransmits in the log.
+9. **Verify fixes (PR #50):** under normal operation nothing
+   changes visibly — writes verify as before, repeats still follow
+   only a mismatch. The fixes show only in the failure paths: a
+   write dropped before TX logs `verification disarmed` instead of
+   being "verified" by the next poll, and a repeat never creates a
+   pair the normal path would refuse. No live check forces these
+   paths; they are covered by the host scenario (scenario 5).
 
 ## 5. What is still pending — NOT in this update
 

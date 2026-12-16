@@ -132,6 +132,26 @@ merges.
   untouched. One OTA flash by the owner after the merge; C1
   closes only when he confirms a live heat call after it.
 
+- **Verify-record fixes (2026-12-16) — PR #50, not yet
+  flashed.** Four problems found by an external review of build
+  47, all interaction bugs between the R2 verification and the
+  writers that use it: (1) a reply could verify a write still
+  queued — the drain now marks the verification sent only when
+  the frame leaves, and a dropped write disarms it; (2) the R2
+  repeat bypassed the write guards — the repeat row must now
+  pass R4 validation and the 3 °F deadband; (3) circulation
+  could hang on the shared verify record — the tick settles on
+  the served row too and a 120 s park timeout clears and
+  re-decides; (4) dead-man could count a stale 68/78
+  confirmation — the handled check now requires the current
+  cached pair to agree. Suite 339 tests / 35,386 checks /
+  0 failed (12 new in `tests/test_verify_fixes.cpp`); host
+  scenario 39 checks passed (new scenario 5: bus flood, queued
+  write, drop disarm, no resurrection); ESPHome compile PASS
+  (RAM 76.5%, Flash 73.1%). Panel untouched.
+  One OTA flash by the owner after the merge; C1 still closes
+  only on a confirmed live heat call after a flash.
+
 - **Temperature-sensor picker in the panel firmware — CLOSED
   2026-12-13 (PR #34).** Owner's decision 2026-12-12: new sensors
   attach with no new build, via indirection — the panel scans BLE

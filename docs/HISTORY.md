@@ -102,6 +102,30 @@ in `firmware-history/`; the decision log is `STATUS-AND-PLAN.md`.
   PASS (RAM 76.5%, Flash 73.0%). **Not flashed yet — one OTA
   flash by the owner; this PR does not change any behavior
   except the ring capacity.**
+- 2026-12-16 — **PR #50 (verify-record fixes):** four problems
+  in write confirmation and failure handling, found by an
+  external review of build 47 and confirmed against the code.
+  (1) A reply could verify a write still queued — the drain now
+  marks the armed verification sent only when the frame leaves,
+  the reply handler judges only sent writes, and a dropped write
+  disarms its verification. (2) The R2 repeat bypassed the write
+  guards — the repeat row must now pass R4 validation and the
+  3 °F deadband (`verify_repeat_row_ok`); a failing repeat is
+  refused and the verification disarmed. (3) Circulation could
+  hang on the shared verify record — the tick settles on the
+  served row too (row refreshed by a real reply after parking)
+  and a 120 s park timeout clears and re-decides. (4) Dead-man
+  could count a stale 68/78 confirmation — the handled check now
+  requires the current cached pair to agree, and the in-flight
+  check runs first. `kNodeFwVersion` 47 → 48. Unit suite 339
+  tests / 35,386 checks / 0 failed (12 new in
+  `tests/test_verify_fixes.cpp`); host scenario 39 checks passed
+  (new scenario 5: bus flood — 2,563 flood frames — queued write,
+  drop disarm, no resurrection; first run flaked once on flood
+  scheduling jitter, cadence tightened 20→15 ms, then green 3×);
+  ESPHome 2026.10.0 compile PASS (RAM 76.5%, Flash 73.1%). **Not flashed yet — one OTA
+  flash by the owner after the merge; C1 still closes only on a
+  confirmed live heat call after a flash.**
 
 > Note: PR #18–#28 (2026-12-06 → 2026-12-11: the knowledge-base
 > PR, Wi-Fi provisioning, panel builds 24–28) are not yet indexed

@@ -232,13 +232,22 @@ cycle. The production rules the node firmware enforces:
   dialect has no write ACK, so a mismatch is logged, not hidden.
   The verification compares only the bytes the write changed, and
   a row write goes out exactly once and is repeated only on a
-  mismatch (R2), at most once per 45 s per row. Guards are
+  mismatch (R2), at most once per 45 s per row. The verification
+  arms at enqueue but only judges a reply once the write has
+  actually been transmitted (PR #50, 2026-12-16): a reply that
+  arrives while the write is still queued answers an earlier
+  poll, not the write. And the repeat passes the same guards the
+  normal path enforces — the repeat row must be a valid RMW base
+  (R4) and keep the 3 °F deadband on the pair it creates — or it
+  is refused and the verification disarmed. Guards are
   re-checked at the moment of transmission (F3): a queued write
   whose queue age or bus health went stale while it waited is
   dropped at TX, never sent on a stale verdict — the queue-age
-  ceiling is 30 s. A base row is never discarded for missed polls
-  (F4): the old 5-miss exemption is gone, so a silent bus cannot
-  strand the row.
+  ceiling is 30 s — and a dropped write disarms its verification
+  outright (PR #50): the next reply must not "verify" it, nor
+  resurrect it with a repeat. A base row is never discarded for
+  missed polls (F4): the old 5-miss exemption is gone, so a
+  silent bus cannot strand the row.
 - All writes go through a single write-core, and only while the bus is
   demonstrably healthy (a real thermostat reply seen within 60 s).
   The diagnostic `REG?` command never interrupts an in-progress
@@ -448,7 +457,13 @@ node build; `firmware/home-assistant.yaml` is its HA package.
   a SAM. See firmware-history/PHASE5 §3.)
 - Fan circulation with call credit: real heating/cooling fan minutes
   count toward the hourly circulation target; the node only tops up
-  the remainder, and only under its ownership rules.
+  the remainder, and only under its ownership rules. A parked fan
+  write settles on the verified read-back OR on the served row (the
+  cached fan byte counts once a real poll reply refreshed the row
+  after the write was parked); a park older than 120 s is cleared
+  and the machine re-decides (PR #50, 2026-12-16 — before that, a
+  steering write overwriting the shared verify record could park
+  the tick forever).
 - Autonomy: SNTP clock next to the HA clock; a **dead-man return** —
   if the Home Assistant heartbeat is older than the configured limit
   (default 6 h) *and* the manual pair sits outside the safe band
@@ -458,7 +473,10 @@ node build; `firmware/home-assistant.yaml` is its HA package.
   usable) the dead-man stands down — steering owns the pair (R3);
   standing down does not spend the once-per-outage shot. The
   outage counts as handled only once the wall serves 68/78 on a
-  poll read-back (R2): a queued write is not proof.
+  poll read-back (R2): a queued write is not proof — and since
+  PR #50 (2026-12-16) the CURRENT cached pair must agree with the
+  last verification, so a stale 68/78 confirmation cannot mark a
+  new outage handled after the pair left the band again.
 - HA side: Day/Evening/Night profiles (10:00 / 17:30 / 00:00), hold
   modes (Schedule / Temporary / Permanent / Vacation with a 55/85 °F
   vacation pair), a 5-minute heartbeat, node-offline alert, and a
@@ -488,7 +506,8 @@ the bus yet: `docs/PANEL-HARDWARE-AND-DESIGN.md`.
 the "Burner Active" binary sensor (0306 [5..6] == 02 A8, gated on
 the steady-state 0305 marker — §5) joins the already-spawned "IDU
 Heat Stage", "Blower RPM" and "Airflow CFM" sensors. The node
-firmware version is now 35 (`kNodeFwVersion`). The live node has
+firmware version is now 48 (`kNodeFwVersion`, after PR #50 below).
+The live node has
 **not** been flashed with any of PR #23 / #29 / #31 / #35 yet; the
 owner plans the OTA flash.
 
@@ -510,6 +529,23 @@ fallback stays on hold per the owner. The live node has **not**
 been flashed with this release yet — one OTA flash after the
 merge, then the 2026-12-12 no-heat check in
 `docs/UPDATE-CHECKLIST.md` §4 decides C1.
+
+*Update (2026-12-16):* verify-record fixes (PR #50,
+`kNodeFwVersion` 48) — four interaction bugs found by an external
+review of build 47: (1) the reply handler now judges a write only
+once the drain marked it sent, and a TX-dropped write disarms its
+verification; (2) the R2 repeat must pass R4 validation and the
+3 °F deadband on the pair it creates (`verify_repeat_row_ok`), or
+it is refused and the verification disarmed; (3) the circulation
+tick settles on the served row too (cached fan byte + a real poll
+reply refreshing the row after the write was parked) and a 120 s
+park timeout clears and re-decides; (4) the dead-man "handled"
+check now requires the current cached pair to be 68/78, not just
+a past verification, and the in-flight check runs first. Panel
+untouched; no new entities. The live node has **not** been flashed
+with this release yet — one OTA flash after the merge, then the
+2026-12-12 no-heat check in `docs/UPDATE-CHECKLIST.md` §4 decides
+C1.
 
 ## 12. What is still unknown (data, not code)
 
