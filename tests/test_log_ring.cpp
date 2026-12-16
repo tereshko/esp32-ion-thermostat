@@ -1,4 +1,4 @@
-// Log ring (R7, 2026-12-15) — the last 200 `steering` /
+// Log ring (R7, 2026-12-15) — the last 100 `steering` /
 // `InfinitESP` log lines in RAM, replayed to the console by the HA
 // "Dump Log" button. Pins the mechanics only: capacity/wrap order,
 // per-line truncation, tag filter, level letters. The ESPHome side
@@ -43,33 +43,33 @@ TEST(log_ring_keeps_format_and_oldest_first) {
 
 TEST(log_ring_wraps_and_evicts_oldest) {
   LogRing ring;
-  for (int i = 0; i < 205; i++) {
+  for (int i = 0; i < 105; i++) {
     std::string msg = "line " + std::to_string(i);
     push_line(ring, 3, "steering", msg.c_str());
   }
   CHECK_EQ(ring.size(), kLogRingCapacity);
-  CHECK_EQ(ring.size(), 200);
+  CHECK_EQ(ring.size(), 100);
   // The first five lines were evicted; the oldest kept is line 5.
   CHECK(std::string(ring.oldest(0)) == "I [steering] line 5");
   CHECK(std::string(ring.oldest(1)) == "I [steering] line 6");
-  CHECK(std::string(ring.oldest(199)) == "I [steering] line 204");
-  CHECK(ring.oldest(200) == nullptr);
+  CHECK(std::string(ring.oldest(99)) == "I [steering] line 104");
+  CHECK(ring.oldest(100) == nullptr);
 }
 
 TEST(log_ring_exactly_at_capacity_keeps_all) {
   LogRing ring;
-  for (int i = 0; i < 200; i++) {
+  for (int i = 0; i < 100; i++) {
     std::string msg = "line " + std::to_string(i);
     push_line(ring, 3, "InfinitESP", msg.c_str());
   }
-  CHECK_EQ(ring.size(), 200);
+  CHECK_EQ(ring.size(), 100);
   CHECK(std::string(ring.oldest(0)) == "I [InfinitESP] line 0");
-  CHECK(std::string(ring.oldest(199)) == "I [InfinitESP] line 199");
+  CHECK(std::string(ring.oldest(99)) == "I [InfinitESP] line 99");
   // One more push evicts exactly the oldest.
-  push_line(ring, 3, "InfinitESP", "line 200");
-  CHECK_EQ(ring.size(), 200);
+  push_line(ring, 3, "InfinitESP", "line 100");
+  CHECK_EQ(ring.size(), 100);
   CHECK(std::string(ring.oldest(0)) == "I [InfinitESP] line 1");
-  CHECK(std::string(ring.oldest(199)) == "I [InfinitESP] line 200");
+  CHECK(std::string(ring.oldest(99)) == "I [InfinitESP] line 100");
 }
 
 TEST(log_ring_truncates_long_lines_without_overflow) {
@@ -152,9 +152,9 @@ TEST(log_ring_ram_budget) {
   // bytes. If either number grows, this test forces the new budget
   // to be stated here instead of slipping in silently. The +2
   // size_t is head/count: 16 bytes on this 64-bit host, 8 on the
-  // 32-bit ESP32 — so the on-node worst case is 24,000 + 8 =
-  // 24,008 bytes (~23.4 KiB), as stated in log_ring.h.
-  CHECK_EQ(kLogRingCapacity, 200);
+  // 32-bit ESP32 — so the on-node worst case is 12,000 + 8 =
+  // 12,008 bytes (~11.7 KiB), as stated in log_ring.h.
+  CHECK_EQ(kLogRingCapacity, 100);
   CHECK_EQ(kLogRingLineMax, 120);
-  CHECK_EQ(sizeof(LogRing), 200 * 120 + 2 * sizeof(size_t));
+  CHECK_EQ(sizeof(LogRing), 100 * 120 + 2 * sizeof(size_t));
 }

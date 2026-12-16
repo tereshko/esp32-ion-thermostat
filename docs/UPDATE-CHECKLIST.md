@@ -34,7 +34,7 @@ automatically:
   why the nursery law did / did not move the manual pair on the
   last 30 s tick
 - `button.korridor_diy_thermostat_dump_log` (R7) — replays the
-  last ~200 `steering` / `InfinitESP` log lines to the ESPHome
+  last ~100 `steering` / `InfinitESP` log lines to the ESPHome
   log
 
 Check they exist: Settings → Devices & Services → ESPHome →
