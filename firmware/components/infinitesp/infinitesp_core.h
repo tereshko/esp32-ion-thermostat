@@ -17,6 +17,7 @@
 // thermostat.yaml steering lambda (2026-12-07, tests stage 1).
 // ============================================================
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -32,7 +33,7 @@ namespace infinitesp_core {
 // text sensor and prints it in the boot log, so the build the
 // live node runs is visible in HA. Pinned by
 // tests/test_node_version.cpp.
-inline constexpr int kNodeFwVersion = 48;
+inline constexpr int kNodeFwVersion = 49;
 
 // ------------------------------------------------------------
 // Frame codec (ABCD bus).
@@ -635,6 +636,74 @@ inline RowValidation verify_repeat_row_ok(const std::vector<uint8_t> &row, uint8
       return RowValidation::kBadDeadband;
   }
   return RowValidation::kOk;
+}
+
+inline RowValidation build_comfort_repeat(const std::vector<uint8_t> &served,
+                                          const std::vector<uint8_t> &written, uint8_t activity,
+                                          uint8_t mask, bool deadband_exempt,
+                                          std::vector<uint8_t> &repeat) {
+  auto result = comfort_row_valid_for_rmw(served);
+  if (result != RowValidation::kOk) return result;
+  if (written.size() != kComfortRowSize || activity >= kComfortActivityCount)
+    return RowValidation::kBadSize;
+  auto row = served;
+  const size_t base = activity * kComfortEntrySize;
+  if (mask & kVerifyMaskHeat) row[base] = written[base];
+  if (mask & kVerifyMaskCool) row[base + 1] = written[base + 1];
+  if (mask & kVerifyMaskFan) row[base + 2] = written[base + 2];
+  result = verify_repeat_row_ok(row, activity, mask, deadband_exempt);
+  if (result == RowValidation::kOk) repeat = std::move(row);
+  return result;
+}
+
+inline RowValidation build_sysctrl_repeat(const std::vector<uint8_t> &served,
+                                          const std::vector<uint8_t> &written,
+                                          std::vector<uint8_t> &repeat) {
+  auto result = sysctrl_row_valid_for_rmw(served);
+  if (result != RowValidation::kOk) return result;
+  if (written.size() != kSysctrlRowSize) return RowValidation::kBadSize;
+  auto row = served;
+  row[kSysctrlModeOffset] = written[kSysctrlModeOffset];
+  result = sysctrl_row_valid_for_rmw(row);
+  if (result == RowValidation::kOk) repeat = std::move(row);
+  return result;
+}
+
+// Capture the actual 400A reply separately from the write-through RMW cache.
+class ComfortReadback {
+ public:
+  void observe(const std::vector<uint8_t> &row, bool celsius = false) {
+    if (comfort_row_valid_for_rmw(row, celsius) != RowValidation::kOk) return;
+    for (size_t i = 0; i < bytes_.size(); ++i) bytes_[i] = row[i];
+    if (++generation_ == 0) ++generation_;  // reserve zero for "no reply"
+  }
+  uint32_t generation() const { return generation_; }
+  int heat(uint8_t activity) const { return field(activity, 0); }
+  int cool(uint8_t activity) const { return field(activity, 1); }
+  int fan(uint8_t activity) const { return field(activity, 2); }
+  bool fan_since(uint32_t since, uint8_t activity, uint8_t fan) const {
+    return generation_ != since && this->fan(activity) == fan;
+  }
+  bool pair_since(uint32_t since, uint8_t activity, uint8_t heat_f, uint8_t cool_f) const {
+    return generation_ != since && heat(activity) == heat_f && cool(activity) == cool_f;
+  }
+
+ private:
+  int field(uint8_t activity, size_t offset) const {
+    if (generation_ == 0 || activity >= kComfortActivityCount) return -1;
+    return bytes_[activity * kComfortEntrySize + offset];
+  }
+  std::array<uint8_t, kComfortRowSize> bytes_{};
+  uint32_t generation_{};
+};
+
+enum class DeadmanBaselineAction { kWait, kWrite, kSettled };
+inline DeadmanBaselineAction deadman_baseline_action(bool requested, bool confirmed,
+                                                       bool in_flight, int heat, int cool) {
+  if (requested && confirmed) return DeadmanBaselineAction::kSettled;
+  if (in_flight || heat < 0 || cool < 0 || (heat >= 60 && heat <= 72 && cool >= 74 && cool <= 85))
+    return DeadmanBaselineAction::kWait;
+  return DeadmanBaselineAction::kWrite;
 }
 
 // 4605 verification compares byte 8 ONLY: the rest of the row

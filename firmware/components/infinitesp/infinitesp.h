@@ -912,6 +912,8 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   //     write targets the given pair — the caller must not queue
   //     another one on top of it.
   bool comfort_verify_pending() const { return comfort_verify_pending_; }
+  const infinitesp_core::ComfortReadback &comfort_readback() const { return comfort_readback_; }
+  uint32_t comfort_write_sequence() const { return comfort_verify_armed_seq_; }
   bool comfort_pair_verified(uint8_t activity, uint8_t heat_f, uint8_t cool_f) const;
   bool comfort_fan_verified(uint8_t activity, uint8_t fan_mode) const;
   bool comfort_verify_armed_for(uint8_t activity, uint8_t heat_f, uint8_t cool_f) const;
@@ -1461,6 +1463,7 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // a dropped write must not be "verified" by the next poll, nor
   // resurrected by its own repeat.
   std::vector<uint8_t> comfort_verify_row_;
+  infinitesp_core::ComfortReadback comfort_readback_;
   uint8_t comfort_verify_activity_{0};
   uint8_t comfort_verify_mask_{0};  // kVerifyMask* bits of the bytes this write changed
   bool comfort_verify_deadband_exempt_{false};  // PR #50 (issue 2): the armed write's
