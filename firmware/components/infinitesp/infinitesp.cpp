@@ -461,6 +461,10 @@ void InfinitESPComponent::loop() {
                    verdict == infinitesp_core::WriteTxVerdict::kDropStale ? "queued too long, row snapshot stale"
                                                                            : "bus unhealthy",
                    (unsigned) (queued_age_ms / 1000), (unsigned) (reply_age_ms / 1000));
+          // PR #50 (issue 1): the verification armed for this write
+          // dies with it — the next poll reply must not "verify" a
+          // write that never went out, nor resurrect it by repeat.
+          disarm_verify_for_dropped_(rk, r.payload);
         }
       }
       if (!drop_write) {
@@ -476,6 +480,11 @@ void InfinitESPComponent::loop() {
       mode_verify_deadline_ms_ = now + MODE_ADOPT_VERIFY_MS;
     }
       send_frame_(r.dst, r.dst_bus, r.func, r.payload);
+      // PR #50 (issue 1): only now has the armed write actually left
+      // the node — mark its verification as sent so the next poll
+      // reply may judge it. A reply that arrived while this frame
+      // was still queued answers an earlier poll, not this write.
+      mark_verify_sent_(rk, r.payload);
       r.sent = true;
       if (r.attempts_left > 0) {
         r.attempts_left--;
@@ -1516,20 +1525,25 @@ void InfinitESPComponent::handle_reply_() {
     store_register_(current_frame_.src, reg_key, data);
 
     // Post-write verification (R2): this dialect has no write ACK, so the
-    // first real comfort-row reply after a queued write is compared
+    // first real comfort-row reply after a SENT write is compared
     // against the BYTES that write changed (comfort_verify_mask_ —
     // the rest of the row is live and may legitimately differ). A
-    // mismatch means the wall did not adopt the written bytes
-    // (edited at the wall, manual slot re-seeded from a profile,
-    // write lost) — log it loudly AND re-queue the row: a lost
-    // frame with no retry is a silent stranded setpoint, the
-    // 2026-12-12 no-heat suspect. The repeat re-asserts only the
-    // written bytes on top of the row the wall just served, so a
-    // setpoint the wall moved meanwhile is not overwritten by our
-    // stale snapshot; it is throttled to once per 45 s per row.
-    if (comfort_verify_pending_ && current_frame_.src == ADDR_THERMOSTAT &&
+    // reply that arrives while the write is still queued proves
+    // nothing — it answers an earlier poll — so the block below
+    // only runs once the drain marked the write sent (PR #50,
+    // issue 1: comfort_verify_sent_). A mismatch means the wall
+    // did not adopt the written bytes (edited at the wall, manual
+    // slot re-seeded from a profile, write lost) — log it loudly
+    // AND re-queue the row: a lost frame with no retry is a silent
+    // stranded setpoint, the 2026-12-12 no-heat suspect. The repeat
+    // re-asserts only the written bytes on top of the row the wall
+    // just served, so a setpoint the wall moved meanwhile is not
+    // overwritten by our stale snapshot; it is throttled to once
+    // per 45 s per row.
+    if (comfort_verify_pending_ && comfort_verify_sent_ && current_frame_.src == ADDR_THERMOSTAT &&
         reg_key == comfort_reg_for_zone(1)) {
       comfort_verify_pending_ = false;
+      comfort_verify_sent_ = false;
       comfort_verify_done_seq_ = comfort_verify_armed_seq_;
       comfort_verify_last_row_ = data;
       uint8_t vbase = comfort_verify_activity_ * COMFORT_ENTRY_SIZE;
@@ -1564,33 +1578,58 @@ void InfinitESPComponent::handle_reply_() {
           ESP_LOGW("InfinitESP", "400A write VERIFY MISMATCH (activity %u): reply row too short (%u bytes)",
                    comfort_verify_activity_, (unsigned) data.size());
         }
-        if (queue_verify_repeat_(comfort_reg_for_zone(1), repeat_row, last_comfort_repeat_ms_)) {
+        // PR #50 (issue 2): the repeat goes back to the wall whole,
+        // so it must pass the same invariants the normal path
+        // enforces — R4 row validation and the 3 F deadband on the
+        // pair it creates. A repeat that fails here is refused and
+        // the verification disarmed (no resurrection loop): the
+        // steering tick re-issues from fresh cache on its next
+        // cycle, and a manual writer can re-issue by hand.
+        infinitesp_core::RowValidation repeat_valid = infinitesp_core::verify_repeat_row_ok(
+            repeat_row, comfort_verify_activity_, comfort_verify_mask_,
+            comfort_verify_deadband_exempt_);
+        if (repeat_valid != infinitesp_core::RowValidation::kOk) {
+          ESP_LOGW("InfinitESP",
+                   "400A write repeat REFUSED after VERIFY MISMATCH (activity %u): %s — verification disarmed",
+                   comfort_verify_activity_, infinitesp_core::row_validation_reason(repeat_valid));
+          comfort_verify_pending_ = false;
+          comfort_verify_sent_ = false;
+        } else if (queue_verify_repeat_(comfort_reg_for_zone(1), repeat_row, last_comfort_repeat_ms_)) {
           store_register_(ADDR_THERMOSTAT, comfort_reg_for_zone(1), repeat_row, false);
           last_comfort_write_ms_ = millis();
           comfort_verify_row_ = repeat_row;
           comfort_verify_pending_ = true;
+          // The repeat is queued, not yet sent — the drain marks it
+          // sent (PR #50, issue 1) when it actually leaves.
+          comfort_verify_sent_ = false;
           comfort_verify_armed_seq_++;
           ESP_LOGI("InfinitESP", "400A write repeat queued after VERIFY MISMATCH (activity %u)",
                    comfort_verify_activity_);
         } else {
           // Throttled: keep the verify armed so the next 400A reply
           // retries the repeat instead of dropping it — the wall may
-          // still adopt the row late.
+          // still adopt the row late. The original write WAS sent,
+          // so the next reply may still judge it (sent stays set).
           comfort_verify_pending_ = true;
+          comfort_verify_sent_ = true;
         }
       }
     }
 
     // Mode-write verification (4605, 2026-12-01): the first real
-    // SYSCTRL reply after a queued mode write is compared on byte 8
+    // SYSCTRL reply after a SENT mode write is compared on byte 8
     // ONLY — the rest of the row is live (byte 21 flaps) and may
     // legitimately differ from the row the write was built on. A
+    // reply that arrives while the write is still queued proves
+    // nothing, so this block only runs once the drain marked the
+    // write sent (PR #50, issue 1: sysctrl_verify_sent_). A
     // mismatch is logged AND the row is re-queued (R2, at most once
     // per 45 s), mirroring the comfort row: the repeat re-asserts
     // only byte 8 on top of the row the wall just served.
-    if (sysctrl_verify_pending_ && current_frame_.src == ADDR_THERMOSTAT &&
+    if (sysctrl_verify_pending_ && sysctrl_verify_sent_ && current_frame_.src == ADDR_THERMOSTAT &&
         reg_key == REG_TSTAT_SYSCTRL) {
       sysctrl_verify_pending_ = false;
+      sysctrl_verify_sent_ = false;
       sysctrl_verify_done_seq_ = sysctrl_verify_armed_seq_;
       sysctrl_verify_last_row_ = data;
       if (infinitesp_core::sysctrl_mode_matches(data, sysctrl_verify_row_)) {
@@ -1611,18 +1650,35 @@ void InfinitESPComponent::handle_reply_() {
           ESP_LOGW("InfinitESP", "4605 mode write VERIFY MISMATCH: reply row too short (%u bytes)",
                    (unsigned) data.size());
         }
-        if (queue_verify_repeat_(REG_TSTAT_SYSCTRL, repeat_row, last_sysctrl_repeat_ms_)) {
+        // PR #50 (issue 2): the repeat goes back to the wall whole,
+        // so it must pass the same R4 row validation the normal path
+        // enforces (mode 0-4, no glued frame). A repeat that fails
+        // here is refused and the verification disarmed.
+        infinitesp_core::RowValidation sysctrl_repeat_valid =
+            infinitesp_core::sysctrl_row_valid_for_rmw(repeat_row);
+        if (sysctrl_repeat_valid != infinitesp_core::RowValidation::kOk) {
+          ESP_LOGW("InfinitESP",
+                   "4605 mode write repeat REFUSED after VERIFY MISMATCH: %s — verification disarmed",
+                   infinitesp_core::row_validation_reason(sysctrl_repeat_valid));
+          sysctrl_verify_pending_ = false;
+          sysctrl_verify_sent_ = false;
+        } else if (queue_verify_repeat_(REG_TSTAT_SYSCTRL, repeat_row, last_sysctrl_repeat_ms_)) {
           store_register_(ADDR_THERMOSTAT, REG_TSTAT_SYSCTRL, repeat_row, false);
           last_sysctrl_write_ms_ = millis();
           sysctrl_verify_row_ = repeat_row;
           sysctrl_verify_pending_ = true;
+          // The repeat is queued, not yet sent — the drain marks it
+          // sent (PR #50, issue 1) when it actually leaves.
+          sysctrl_verify_sent_ = false;
           sysctrl_verify_armed_seq_++;
           ESP_LOGI("InfinitESP", "4605 mode write repeat queued after VERIFY MISMATCH (mode %u)",
                    sysctrl_verify_row_[infinitesp_core::kSysctrlModeOffset]);
         } else {
           // Throttled: keep the verify armed so the next 4605 reply
-          // retries the repeat instead of dropping it.
+          // retries the repeat instead of dropping it. The original
+          // write WAS sent, so the next reply may still judge it.
           sysctrl_verify_pending_ = true;
+          sysctrl_verify_sent_ = true;
         }
       }
     }
@@ -3126,7 +3182,13 @@ bool InfinitESPComponent::write_comfort_bytes_(uint8_t activity, int heat_f, int
   // entry are live — a manual setpoint the wall moved after our
   // RMW base was read must not read as our write failing.
   comfort_verify_mask_ = verify_mask;
+  // PR #50 (issue 2): the R2 repeat re-applies the deadband rule
+  // this write was judged by — keep the flag with the arming.
+  comfort_verify_deadband_exempt_ = deadband_exempt;
   comfort_verify_pending_ = true;
+  // PR #50 (issue 1): armed at enqueue, not yet sent — the drain
+  // sets this when the frame actually leaves (mark_verify_sent_).
+  comfort_verify_sent_ = false;
   comfort_verify_armed_seq_++;  // this arming owns the next completion; a stale OK never counts
   ESP_LOGI("InfinitESP", "400A %s entry write queued (heat %u, cool %u, fan %u)", ACTIVITY_NAMES[activity],
            new_row[base + 0], new_row[base + 1], new_row[base + 2]);
@@ -3212,6 +3274,9 @@ bool InfinitESPComponent::write_sysctrl_mode_(uint8_t mode) {
   last_sysctrl_write_ms_ = now;
   sysctrl_verify_row_ = new_row;
   sysctrl_verify_pending_ = true;
+  // PR #50 (issue 1): armed at enqueue, not yet sent — the drain
+  // sets this when the frame actually leaves (mark_verify_sent_).
+  sysctrl_verify_sent_ = false;
   sysctrl_verify_armed_seq_++;  // this arming owns the next completion; a stale OK never counts
   ESP_LOGI("InfinitESP", "4605 mode write queued (mode %s)", MODE_NAMES[mode]);
   return true;
@@ -3335,6 +3400,44 @@ bool InfinitESPComponent::write_activity_pair(uint8_t activity, uint8_t heat_f, 
 
 bool InfinitESPComponent::write_activity_fan(uint8_t activity, uint8_t fan_mode) {
   return write_comfort_bytes_(activity, -1, -1, (int) fan_mode);
+}
+
+// PR #50 (issue 1): the sent flag is the drain's word that the armed
+// row actually left the node. Only the frame whose bytes ARE the armed
+// row may set it — a superseded write still in the queue (an older row
+// a newer write already overwrote in the shared record) must not arm
+// the newer write's verification with its own transmission.
+void InfinitESPComponent::mark_verify_sent_(uint16_t reg_key, const std::vector<uint8_t> &payload) {
+  if (payload.size() < 3)
+    return;
+  std::vector<uint8_t> row(payload.begin() + 3, payload.end());
+  if (reg_key == comfort_reg_for_zone(1) && comfort_verify_pending_ && row == comfort_verify_row_)
+    comfort_verify_sent_ = true;
+  if (reg_key == REG_TSTAT_SYSCTRL && sysctrl_verify_pending_ && row == sysctrl_verify_row_)
+    sysctrl_verify_sent_ = true;
+}
+
+// PR #50 (issue 1): a queued write the TX-time verdict dropped never
+// went out, so its verification must not survive it. Without this the
+// next poll reply would "verify" the dropped write — or, on a
+// mismatch, queue a repeat that resurrects a write the verdict
+// deliberately killed. Only the armed row is disarmed; a dropped
+// superseded frame leaves a newer write's verification alone.
+void InfinitESPComponent::disarm_verify_for_dropped_(uint16_t reg_key,
+                                                     const std::vector<uint8_t> &payload) {
+  if (payload.size() < 3)
+    return;
+  std::vector<uint8_t> row(payload.begin() + 3, payload.end());
+  if (reg_key == comfort_reg_for_zone(1) && comfort_verify_pending_ && row == comfort_verify_row_) {
+    comfort_verify_pending_ = false;
+    comfort_verify_sent_ = false;
+    ESP_LOGW("InfinitESP", "400A verification disarmed: the queued write was dropped before TX");
+  }
+  if (reg_key == REG_TSTAT_SYSCTRL && sysctrl_verify_pending_ && row == sysctrl_verify_row_) {
+    sysctrl_verify_pending_ = false;
+    sysctrl_verify_sent_ = false;
+    ESP_LOGW("InfinitESP", "4605 verification disarmed: the queued write was dropped before TX");
+  }
 }
 
 // R2: (re-)queue an armed 400A/4605 row after its read-back

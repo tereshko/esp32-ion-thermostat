@@ -70,7 +70,18 @@ rests on them, not the other way around.
   the write changed. Fan-circulation ownership and the dead-man
   "handled" flag settle only on a verified read-back, never on
   a queued write. Pinned by `tests/test_verify_repeat.cpp` and
-  the host scenario.
+  the host scenario. PR #50 (2026-12-16) tightened three seams:
+  the verification arms at enqueue but judges a reply only once
+  the drain marked the write sent, and a TX-dropped write
+  disarms its verification (host scenario 5: bus flood, queued
+  write, drop disarm); the repeat row must pass R4 validation
+  and the 3 °F deadband on the pair it creates, or it is refused
+  and the verification disarmed (pinned by
+  `tests/test_verify_fixes.cpp`); the circulation tick settles
+  on the served row too and times a park out after 120 s, and
+  the dead-man "handled" check requires the current cached pair
+  to agree with the last verification (YAML lambdas, not
+  host-testable — verified by re-reading).
 - RMW base-row validation (R4): before any full-row
   read-modify-write the cached base row must be exactly 35
   bytes, hold no embedded valid frame (glued frame), and keep

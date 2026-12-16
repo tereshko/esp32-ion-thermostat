@@ -31,6 +31,7 @@ mkdir -p build
   test_cache.cpp \
   test_circulation.cpp \
   test_verify_repeat.cpp \
+  test_verify_fixes.cpp \
   test_panel_wifi.cpp \
   test_panel_clock.cpp \
   test_panel_units.cpp \

@@ -65,6 +65,23 @@ drives it end to end against a fake wall.
    74 / cool 77 and the component must log `400A write verified`
    (and never `VERIFY MISMATCH`, never a guard refusal).
 
+## Scenario: queued write, end to end (PR #50, issue 1)
+
+8. The driver floods the bus (400A replies every ~15 ms, so the
+   bus never idles 50 ms and the retransmit drain cannot send)
+   and arms a fresh pair write (76/79) while flooded. The flood
+   first serves the current row (75/78) so the write arms as a
+   real write; once the queued log is seen, the flood switches
+   to serving the armed pair. Those replies must NOT log
+   `400A write verified`: the write never left the node.
+9. After ~40 s the queued write is stale (>30 s queue age); when
+   the flood stops, the drain must drop it and log
+   `400A verification disarmed`. The next real poll reply (the
+   wall still serves 75/78) must neither verify the dropped
+   write nor resurrect it with a repeat — no further 400A frame
+   may appear. (The furnace and R2-repeat stages run before this
+   one; see the driver docstring in `run_host_tests.py`.)
+
 ## Spike findings (ESPHome host platform, 2026.10.0)
 
 What it took to stand the component up on host — **zero
@@ -82,8 +99,8 @@ production changes**:
   SAM emulation, poll cadences) compiled and ran as-is.
   `millis()` on host is wall-clock, so the scenario is
   real-time: the first SYSCTRL poll lands at ~45 s and the
-  verification at the next one. A full run (both scenarios)
-  takes ~2-3 minutes.
+  verification at the next one. A full run (all scenarios,
+  including the ~40 s bus flood) takes ~6-8 minutes.
 
 ## Run
 
