@@ -249,6 +249,8 @@ class FakeWall(threading.Thread):
         self.adopt_comfort = True
         self.short_comfort_after_write = False
         self.comfort_reply_size = 35
+        self.hold_next_comfort_reply = False
+        self.held_comfort_reply = None
         # Furnace script (scenario 3): the wall plays the furnace
         # too, emitting the thermostat<->furnace traffic the hub
         # passively snoops. Starts idle; the driver switches the
@@ -390,6 +392,10 @@ class FakeWall(threading.Thread):
                 with self.lock:
                     self.comfort_reads += 1
                     data = bytes(self.comfort_row[:self.comfort_reply_size])
+                    if self.hold_next_comfort_reply:
+                        self.hold_next_comfort_reply = False
+                        self.held_comfort_reply = (fr, data)
+                        return
                 self.reply(fr, data)
             else:
                 # Absent table on real hardware: FUNC 0x15 code 0x04.
@@ -872,7 +878,56 @@ def main():
         print(f"[scenario-5] flood emitted {s5_flood_n} frames, "
               f"started {s5_flood_t0:.1f} (now {time.time():.1f})")
 
-        # 12. A short read-back with all three manual-entry bytes
+        # Hold an actual pre-write poll reply. Release it after the
+        # write has reached the wall, before a post-write poll.
+        with wall.lock:
+            wall.hold_next_comfort_reply = True
+            before_late = len([w for w in wall.writes if w.reg == 0x400A])
+        log_mark_late = len(log.snapshot())
+        if wait_for(lambda: wall.held_comfort_reply is not None, 65, "held pre-write 400A reply"):
+            with open(PAIR_TRIGGER, "w") as f:
+                f.write("73 78\n")
+            sent = wait_for(lambda: len([w for w in wall.writes if w.reg == 0x400A]) > before_late,
+                            4, "400A write while older poll is outstanding")
+            check(sent, "write can reach the wall while an earlier read-back is outstanding")
+            wall.reply(*wall.held_comfort_reply)
+            check(wait_for(lambda: any("400A write verified" in line
+                                       for line in log.snapshot()[log_mark_late:]),
+                           75, "verification from a poll sent after the write"),
+                  "new poll verifies the actual setpoint write")
+            check(not any("400A write VERIFY MISMATCH" in line
+                          for line in log.snapshot()[log_mark_late:]),
+                  "delayed pre-write reply does not trigger a repeat")
+        else:
+            check(False, "emulator captured the pre-write reply")
+
+        # A newer row during a short queue delay must cancel the full-row
+        # write even though the queue is well within its 30-second limit.
+        with wall.lock:
+            before_changed = len([w for w in wall.writes if w.reg == 0x400A])
+        log_mark_changed = len(log.snapshot())
+        with open(FLOOD_TRIGGER, "w") as f:
+            f.write("73 78 12\n")
+        time.sleep(1)
+        with open(PAIR_TRIGGER, "w") as f:
+            f.write("72 79\n")
+        check(wait_for(lambda: any("400A manual entry write queued (heat 72, cool 79" in line
+                                   for line in log.snapshot()[log_mark_changed:]),
+                       8, "fresh write queued during short flood"),
+              "setpoint write was queued before the wall edit")
+        with wall.lock:
+            wall.comfort_row[29] = 80
+        with open(FLOOD_TRIGGER, "w") as f:
+            f.write("73 80 5\n")
+        check(wait_for(lambda: any("TX WRITE 400A dropped: wall row changed before TX" in line
+                                   for line in log.snapshot()[log_mark_changed:]),
+                       15, "new wall row invalidated queued snapshot"),
+              "recent queued write is dropped after a newer wall edit")
+        time.sleep(10)  # clear the normal comfort write rate limit
+        check(len([w for w in wall.writes if w.reg == 0x400A]) == before_changed,
+              "queued write never overwrites the wall's newer setpoint")
+
+        # A short read-back with all three manual-entry bytes
         # still present cannot authorize a full-row retry.
         with wall.lock:
             previous_writes = len([w for w in wall.writes if w.reg == 0x400A])

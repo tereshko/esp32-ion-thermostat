@@ -129,10 +129,10 @@ time:
 
 # --- Runtime state (RAM only; nothing here survives a reboot) ---
 globals:
-  - id: ble_last_seen_epoch
-    type: int
+  - id: ble_last_seen_ms
+    type: uint64_t
     restore_value: false
-    initial_value: '0'
+    initial_value: 'UINT64_MAX'
   # FEATURE FLAG compiled in from substitutions (see header).
   # False: fan circulation and dead-man are inert.
   - id: automations_enabled
@@ -338,8 +338,7 @@ sensor:
       on_value:
         then:
           - lambda: |-
-              auto now = id(sntp_time).now();
-              if (now.is_valid()) id(ble_last_seen_epoch) = (int) now.timestamp;
+              id(ble_last_seen_ms) = id(infinitesp_hub).monotonic_ms();
     humidity:
       name: "Room 1 Humidity"
     battery_level:
@@ -350,7 +349,7 @@ sensor:
     temperature:
       name: "Room 2 Temperature"
       id: room2_temp
-      # Deliberately NO on_value stamp here: ble_last_seen_epoch is
+      # Deliberately NO on_value stamp here: ble_last_seen_ms is
       # Room 1's silence guard for sensor steering. Room 2 packets
       # must not refresh it.
     humidity:
@@ -464,7 +463,7 @@ text_sensor:
     lambda: |-
       return infinitesp_core::steer_status_text(
           (infinitesp_core::SteerSensorReason) id(steer_sensor_reason),
-          (int) id(sntp_time).now().timestamp - id(ble_last_seen_epoch));
+          infinitesp_core::ble_sample_age_seconds(id(infinitesp_hub).monotonic_ms(), id(ble_last_seen_ms)));
 
 # ============================================================
 # CONTROL SURFACE — profile setpoint numbers.
@@ -1081,7 +1080,8 @@ interval:
           // so the entity never shows a reason from a previous
           // tick while the law is doing something else.
           auto publish_status = [&]() {
-            int age = (int) id(sntp_time).now().timestamp - id(ble_last_seen_epoch);
+            int age = infinitesp_core::ble_sample_age_seconds(
+                id(infinitesp_hub).monotonic_ms(), id(ble_last_seen_ms));
             id(steering_status).publish_state(infinitesp_core::steer_status_text(
                 (infinitesp_core::SteerSensorReason) id(steer_sensor_reason), age));
           };
@@ -1100,7 +1100,8 @@ interval:
           // were no temperature at all — no pair writes. The reason
           // is recorded for the R1 steering-status text sensor.
           float t_s = id(room1_temp).state;
-          int ble_age = now_ts - id(ble_last_seen_epoch);
+          int ble_age = infinitesp_core::ble_sample_age_seconds(
+              id(infinitesp_hub).monotonic_ms(), id(ble_last_seen_ms));
           auto sensor_reason = id(infinitesp_hub).steer_sensor_reason(t_s, ble_age, now_ts);
           id(steer_sensor_reason) = (int) sensor_reason;
           if (sensor_reason != infinitesp_core::SteerSensorReason::kOk) {
@@ -1442,7 +1443,8 @@ interval:
           bool steering_on = id(steering_switch).state;
           if (steering_on) {
             float t_s = id(room1_temp).state;
-            int ble_age = now_ts - id(ble_last_seen_epoch);
+            int ble_age = infinitesp_core::ble_sample_age_seconds(
+                id(infinitesp_hub).monotonic_ms(), id(ble_last_seen_ms));
             auto reason = id(infinitesp_hub).steer_sensor_reason(t_s, ble_age, now_ts);
             if (!infinitesp_core::deadman_may_write(steering_on, reason)) {
               ESP_LOGW(TAG, "steering live (sensor %s) - baseline write skipped, steering owns the pair",
@@ -1471,13 +1473,9 @@ interval:
     then:
       - lambda: |-
           id(bus_healthy_bs).publish_state(id(infinitesp_hub).bus_healthy());
-          // Burner Active: publish only a KNOWN value — the
-          // getter returns -1 while either source row (0306
-          // status, 0305 demand) is missing or stale, so the
-          // sensor stays unknown instead of flipping OFF on a
-          // dead bus or ON from a stale row.
-          int burner = id(infinitesp_hub).get_burner_active();
-          if (burner >= 0) id(burner_active_bs).publish_state(burner == 1);
+          // Clear a previously published value when either input row goes stale.
+          auto *burner_sensor = id(burner_active_bs);
+          infinitesp_core::publish_burner_readback(*burner_sensor, id(infinitesp_hub).get_burner_active());
           // HVAC Mode select mirror: show the mode the thermostat
           // actually serves (4605 byte 8), so wall-side flips land
           // here too. Publish-only — no path to the bus.

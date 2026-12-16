@@ -33,7 +33,7 @@ namespace infinitesp_core {
 // text sensor and prints it in the boot log, so the build the
 // live node runs is visible in HA. Pinned by
 // tests/test_node_version.cpp.
-inline constexpr int kNodeFwVersion = 49;
+inline constexpr int kNodeFwVersion = 50;
 
 // ------------------------------------------------------------
 // Frame codec (ABCD bus).
@@ -539,6 +539,35 @@ inline uint32_t age_ms_sat(uint64_t now_ms, uint64_t stamp_ms) {
 // (N2/N4). reply_age_ms: age of the thermostat's last reply to our
 // poll, UINT32_MAX = never.
 enum class WriteTxVerdict : uint8_t { kSend, kDropStale, kDropBusDown };
+
+// Equal read-backs do not invalidate a queued full-row write. Any change,
+// including a malformed replacement, invalidates the captured revision.
+struct WriteRowBase {
+  std::vector<uint8_t> row;
+  uint32_t revision{};
+  void observe(const std::vector<uint8_t> &observed) {
+    if (row == observed) return;
+    row = observed;
+    ++revision;
+  }
+};
+
+inline bool poll_after_write(uint32_t poll_tx, uint32_t write_tx) {
+  const uint32_t distance = poll_tx - write_tx;
+  return distance != 0 && distance < 0x80000000u;
+}
+
+inline int ble_sample_age_seconds(uint64_t now_ms, uint64_t sample_ms) {
+  if (sample_ms > now_ms) return INT32_MAX;
+  const uint64_t elapsed = (now_ms - sample_ms) / 1000;
+  return elapsed > INT32_MAX ? INT32_MAX : static_cast<int>(elapsed);
+}
+
+template<class BinarySensor>
+void publish_burner_readback(BinarySensor &sensor, int value) {
+  if (value >= 0) sensor.publish_state(value == 1);
+  else if (sensor.has_state()) sensor.invalidate_state();
+}
 inline WriteTxVerdict write_tx_verdict(bool already_sent, uint64_t queued_age_ms,
                                        uint32_t reply_age_ms, uint32_t max_queue_age_ms,
                                        uint32_t bus_max_reply_age_ms) {
@@ -863,7 +892,7 @@ inline SteerSensorReason steer_sensor_reason(float t_c, int ble_age_s, int now_t
     return SteerSensorReason::kNan;
   if (now_ts < kSteerClockMinEpoch)
     return SteerSensorReason::kClockUnsynced;
-  if (ble_age_s > kSteerSensorMaxAgeS)
+  if (ble_age_s < 0 || ble_age_s > kSteerSensorMaxAgeS)
     return SteerSensorReason::kStale;
   if (!steer_sensor_plausible_c(t_c))
     return SteerSensorReason::kOutOfRange;
