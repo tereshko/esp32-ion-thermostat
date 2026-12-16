@@ -46,8 +46,8 @@ The live installation uses different IDs — see
 | `sensor.diy_thermostat_wifi_signal` | Node Wi-Fi signal (diagnostic). |
 | `sensor.diy_thermostat_home_fan_mode` / `away` / `sleep` / `wake` / `manual_fan_mode` | Mirror of the 400A fan byte per activity: 0 Auto, 1 Low, 2 Med, 3 High; −1 = row not cached yet. Read-only, update every 60 s. |
 | `sensor.diy_thermostat_bus_reply_age` | Age of the last bus reply, seconds (diagnostic); −1 = none yet. |
-| `text_sensor.diy_thermostat_node_firmware_version` | Node firmware version, e.g. `node-fw build 31` (PR #31; constant `kNodeFwVersion`, bumped per node PR). Diagnostic — proves which build the live node runs. Expected live ID: `text_sensor.korridor_diy_thermostat_node_firmware_version` (not yet confirmed in live HA: the node has not been flashed with PR #31 yet). |
-| `text_sensor.diy_thermostat_steering_status` | Steering status (R1): why the nursery law did / did not move the manual pair on the last 30 s tick — `ok` / `off` / `BLE stale N s` / `BLE out of range` / `clock unsynced` / `NaN` / `row cache stale` / `write refused`. Diagnostic, published from the 30 s tick. Expected live ID: `text_sensor.korridor_diy_thermostat_steering_status` (prefix unconfirmed in live HA). |
+| `text_sensor.diy_thermostat_node_firmware_version` | Node firmware version, e.g. `node-fw build 31` (PR #31; constant `kNodeFwVersion`, bumped per node PR). Diagnostic — proves which build the live node runs. Live ID (confirmed 2026-12-16, HA 2026.8.3): `sensor.korridor_diy_thermostat_node_firmware_version`, state `node-fw build 47`. HA exposes ESPHome text sensors as `sensor` entities, not `text_sensor`. |
+| `text_sensor.diy_thermostat_steering_status` | Steering status (R1): why the nursery law did / did not move the manual pair on the last 30 s tick — `ok` / `off` / `BLE stale N s` / `BLE out of range` / `clock unsynced` / `NaN` / `row cache stale` / `write refused`. Diagnostic, published from the 30 s tick. Live ID (confirmed 2026-12-16): `sensor.korridor_diy_thermostat_steering_status`, state `off` (nursery switch off). |
 
 ### Binary sensors
 
@@ -55,7 +55,7 @@ The live installation uses different IDs — see
 |---|---|
 | `binary_sensor.diy_thermostat_device_status` | ESPHome status platform: node online. |
 | `binary_sensor.diy_thermostat_bus_healthy` | Bus-health gate input, published every 30 s. |
-| `binary_sensor.diy_thermostat_burner_active` | Burner Active (PR #35, `device_class: heat`), published from the 30 s interval only when known. Furnace reply `0306` bytes [5..6]: `02 A8` burning vs `00 C8` otherwise; forced 0 while the thermostat's `0305` marker byte [11] is `0x00` (commissioning transient). 120 s freshness gate — stale/missing reads unknown, never a frozen ON. Live ID: `binary_sensor.korridor_diy_thermostat_burner_active`. Stage (0306/0316), blower RPM and airflow CFM are hub-spawned sensors, see below. |
+| `binary_sensor.diy_thermostat_burner_active` | Burner Active (PR #35, `device_class: heat`), published from the 30 s interval only when known. Furnace reply `0306` bytes [5..6]: `02 A8` burning vs `00 C8` otherwise; forced 0 while the thermostat's `0305` marker byte [11] is `0x00` (commissioning transient). 120 s freshness gate — stale/missing reads unknown, never a frozen ON. Live ID: `binary_sensor.korridor_diy_thermostat_burner_active` (confirmed 2026-12-16, state `off`). Stage (0306/0316), blower RPM and airflow CFM are hub-spawned sensors, see below. |
 
 ### Numbers — the ten setpoint numbers
 
@@ -234,13 +234,13 @@ repo names would break the live dashboard.
 | `number.korridor_diy_thermostat_manual_cool_setpoint` | `number.diy_thermostat_manual_cool_setpoint` | ✗ prefix differs — live ID is `korridor_` |
 | `sensor.korridor_diy_thermostat_room_2_temperature` | `sensor.diy_thermostat_room_2_temperature` | ✗ prefix differs — live ID is `korridor_` |
 | `binary_sensor.korridor_diy_thermostat_bus_healthy` | `binary_sensor.diy_thermostat_bus_healthy` | ✗ prefix differs — live ID is `korridor_` |
-| `number.korridor_diy_thermostat_nursery_on_offset_f` | `number.diy_thermostat_nursery_on_offset_f` | ✗ prefix differs — live ID is `korridor_` (PR #29) |
-| `number.korridor_diy_thermostat_nursery_off_offset_f` | `number.diy_thermostat_nursery_off_offset_f` | ✗ prefix differs — live ID is `korridor_` (PR #29) |
-| `text_sensor.korridor_diy_thermostat_node_firmware_version` | `text_sensor.diy_thermostat_node_firmware_version` | ✗ prefix differs — live ID is `korridor_` (PR #31; expected, not yet confirmed live) |
-| `binary_sensor.korridor_diy_thermostat_burner_active` | `binary_sensor.diy_thermostat_burner_active` | ✗ prefix differs — live ID is `korridor_` (PR #35) |
-| `sensor.korridor_diy_thermostat_idu_heat_stage` | `sensor.diy_thermostat_idu_heat_stage` | ✗ prefix differs — live ID is `korridor_` (PR #35, hub-spawned) |
-| `sensor.korridor_diy_thermostat_blower_rpm` | `sensor.diy_thermostat_blower_rpm` | ✗ prefix differs — live ID is `korridor_` (PR #35, hub-spawned) |
-| `sensor.korridor_diy_thermostat_airflow_cfm` | `sensor.diy_thermostat_airflow_cfm` | ✗ prefix differs — live ID is `korridor_` (PR #35, hub-spawned) |
+| `number.korridor_diy_thermostat_nursery_on_offset_degf` | `number.diy_thermostat_nursery_on_offset_f` | ✗ prefix **and** suffix differ — live ID is `korridor_…_degf` (PR #29, confirmed 2026-12-16) |
+| `number.korridor_diy_thermostat_nursery_off_offset_degf` | `number.diy_thermostat_nursery_off_offset_f` | ✗ prefix **and** suffix differ — live ID is `korridor_…_degf` (PR #29, confirmed 2026-12-16) |
+| `sensor.korridor_diy_thermostat_node_firmware_version` | `text_sensor.diy_thermostat_node_firmware_version` | ✗ domain, prefix differ — live ID is a `sensor`, not a `text_sensor` (PR #31, confirmed 2026-12-16, state `node-fw build 47`) |
+| `binary_sensor.korridor_diy_thermostat_burner_active` | `binary_sensor.diy_thermostat_burner_active` | ✗ prefix differs — live ID is `korridor_` (PR #35, confirmed 2026-12-16, state `off`) |
+| `sensor.diy_thermostat_idu_heat_stage` | `sensor.diy_thermostat_idu_heat_stage` | ✓ same — hub-spawned sensors keep the `diy_` prefix live (PR #35, confirmed 2026-12-16) |
+| `sensor.diy_thermostat_blower_rpm` | `sensor.diy_thermostat_blower_rpm` | ✓ same — hub-spawned sensors keep the `diy_` prefix live (PR #35, confirmed 2026-12-16) |
+| `sensor.diy_thermostat_airflow_cfm` | `sensor.diy_thermostat_airflow_cfm` | ✓ same — hub-spawned sensors keep the `diy_` prefix live (PR #35, confirmed 2026-12-16) |
 
 Why:
 
@@ -257,16 +257,30 @@ Why:
   entity registry from an earlier discovery and survives reflashes —
   HA entity IDs are created at first discovery and do not change when
   firmware is reflashed. Do not rename the live target entity to
-  match the repo; the dashboard uses the live ID. New entities (the
-  PR #29 offsets) are expected to appear with the current slugify
-  suffix: `number.korridor_diy_thermostat_nursery_on_offset_f` and
-  `number.korridor_diy_thermostat_nursery_off_offset_f` (expected on
-  next flash/discovery, not yet confirmed in the live HA).
+  match the repo; the dashboard uses the live ID. The PR #29 offsets
+  appeared the same way: live IDs are
+  `number.korridor_diy_thermostat_nursery_on_offset_degf` and
+  `number.korridor_diy_thermostat_nursery_off_offset_degf`
+  (confirmed 2026-12-16) — the earlier expectation of an `_f`
+  suffix was wrong.
+- **Domain `sensor` vs `text_sensor`.** HA 2026.8.3 exposes ESPHome
+  text sensors as `sensor` entities, not `text_sensor`: the live
+  version and steering-status entities are
+  `sensor.korridor_diy_thermostat_node_firmware_version` and
+  `sensor.korridor_diy_thermostat_steering_status` (confirmed
+  2026-12-16). Dashboard cards must use the `sensor` domain for
+  them.
 
 Rules for future edits:
 
-1. Dashboard edits use the **live** IDs (`korridor_` for the control
-   entities, `diy_` for the sensors, `_degf` for the nursery target).
+1. Dashboard edits use the **live** IDs: `korridor_` for the YAML
+   template entities (control numbers, mode select, switch, burner,
+   version, steering status, Dump Log), `_degf` for the °F numbers
+   (target, on/off offsets), `diy_` for the hub-spawned sensors
+   (stage, blower RPM, airflow CFM, Room 1, outdoor), and the
+   `sensor` domain (not `text_sensor`) for the version and
+   steering-status entities. When in doubt, read the live IDs from
+   HA Developer Tools → States, never from the repo prediction.
 2. New files (package, dashboard variants) written from this repo use
    the **repo-predicted** IDs — and must be adapted to the live
    prefix before use on the live HA.
