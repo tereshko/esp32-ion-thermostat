@@ -33,7 +33,7 @@ namespace infinitesp_core {
 // text sensor and prints it in the boot log, so the build the
 // live node runs is visible in HA. Pinned by
 // tests/test_node_version.cpp.
-inline constexpr int kNodeFwVersion = 50;
+inline constexpr int kNodeFwVersion = 51;
 
 // ------------------------------------------------------------
 // Frame codec (ABCD bus).
@@ -561,6 +561,13 @@ inline int ble_sample_age_seconds(uint64_t now_ms, uint64_t sample_ms) {
   if (sample_ms > now_ms) return INT32_MAX;
   const uint64_t elapsed = (now_ms - sample_ms) / 1000;
   return elapsed > INT32_MAX ? INT32_MAX : static_cast<int>(elapsed);
+}
+
+// The heartbeat payload identifies a receipt. Only the node's
+// monotonic clock measures its age. -1 leaves Dead-man unarmed.
+inline int deadman_heartbeat_age_seconds(uint64_t now_ms, uint64_t received_ms) {
+  if (received_ms == UINT64_MAX || received_ms > now_ms) return -1;
+  return static_cast<int>(age_ms_sat(now_ms, received_ms) / 1000);
 }
 
 template<class BinarySensor>
