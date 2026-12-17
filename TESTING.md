@@ -140,3 +140,15 @@ green); host scenario all checks passed; R8 replay driver
   dependencies as the other PTY scenarios. It makes multiple
   senders due together and checks the transmit count of each
   loop pass and the frame bytes on the PTY.
+
+Additional host coverage:
+
+- The dead-man suite compiles the production heartbeat setter and
+  timeout lambda together. It covers rearming, steering, refusal,
+  malformed read-back, and settling once per outage.
+- `bash tests/host/run_offsets.sh` builds the production offset
+  entities and boot actions on ESPHome host and performs process
+  restarts with the same preference storage.
+- `bash tests/host/run_units.sh` checks SAM replies and pushes,
+  passive and fixed units, comfort write guards, and diagnostic
+  frame size and CRC over a PTY.

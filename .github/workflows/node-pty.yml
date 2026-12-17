@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [run.sh, run_r8.sh, run_scheduler.sh]
+        runner: [run.sh, run_r8.sh, run_scheduler.sh, run_offsets.sh, run_units.sh]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
