@@ -128,3 +128,27 @@ service / OTA / reset binaries add 22 + 32 + 8 checks, also
 green); host scenario all checks passed; R8 replay driver
 29/29; config-guard suite 7/7; known-bugs suite OK (4 tests,
 3 expected failures).
+
+## Automation and scheduler integration tests
+
+- `bash tests/integration/run.sh` uses PyYAML, Jinja2, and a C++17
+  compiler. It runs the production circulation lambda against simulated
+  read-backs and renders the production Home Assistant period script
+  against a simulated setpoint service. Schedule tests include partial
+  application and convergence when the period is reapplied.
+- `bash tests/host/run_scheduler.sh` uses the same ESPHome host
+  dependencies as the other PTY scenarios. It makes multiple
+  senders due together and checks the transmit count of each
+  loop pass and the frame bytes on the PTY.
+
+Additional host coverage:
+
+- The dead-man suite compiles the production heartbeat setter and
+  timeout lambda together. It covers rearming, steering, refusal,
+  malformed read-back, and settling once per outage.
+- `bash tests/host/run_offsets.sh` builds the production offset
+  entities and boot actions on ESPHome host and performs process
+  restarts with the same preference storage.
+- `bash tests/host/run_units.sh` checks SAM replies and pushes,
+  passive and fixed units, comfort write guards, and diagnostic
+  frame size and CRC over a PTY.
