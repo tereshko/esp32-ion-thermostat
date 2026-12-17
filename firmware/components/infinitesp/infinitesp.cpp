@@ -234,7 +234,10 @@ void InfinitESPComponent::on_log_ring_(uint8_t level, const char *tag, const cha
                                       size_t message_len) {
   // Runs inside the logger's log call: never log from here (it would
   // recurse into this same callback) and never allocate. The tag
-  // filter lives in LogRing::push, so nothing here can forget it.
+  // filter lives in LogRing::push, so nothing here can forget it; the
+  // level gate keeps per-frame DEBUG chatter from evicting steering lines.
+  if (!infinitesp_core::log_ring_wants_level(level))
+    return;
   log_ring_.push(level, tag, message, message_len);
 }
 
@@ -296,8 +299,9 @@ void InfinitESPComponent::loop() {
   if ((uint32_t) uart_available > diag_uart_hwm_) {
     diag_uart_hwm_ = uart_available;
   }
-  // Flag if UART buffer is >75% full (approaching overflow)
-  if (uart_available > 768) {  // 75% of 1024
+  // Flag if UART buffer is >75% full (approaching overflow). The RX buffer is
+  // 4096 bytes (rx_buffer_size in thermostat.yaml), so 75% is 3072.
+  if (uart_available > 3072) {
     diag_uart_overflow_events_++;
     ESP_LOGW("InfinitESP", "UART BUFFER HIGH: %d bytes available (HWM=%" PRIu32 ") overflow_events=%" PRIu32,
              uart_available, diag_uart_hwm_, diag_uart_overflow_events_);
@@ -305,8 +309,9 @@ void InfinitESPComponent::loop() {
 
   // Read all available bytes from primary UART (ABCD bus)
   while (available()) {
-    uint8_t byte;
-    read_byte(&byte);
+    uint8_t byte = 0;
+    if (!read_byte(&byte))
+      break;
     diag_total_rx_bytes_++;
     parse_byte_(byte);
   }
@@ -611,9 +616,9 @@ void InfinitESPComponent::loop() {
       std::vector<uint8_t> spayload = {0x00, (uint8_t) (sreg_key >> 8), (uint8_t) (sreg_key & 0xFF)};
       send_frame_(ADDR_THERMOSTAT, 0x01, FUNC_READ, spayload);
       pending_polls_.back().tx_seq = diag_tx_seq_;
+      last_slow_poll_time_ = now;
+      tstat_slow_sent = true;
     }
-    last_slow_poll_time_ = now;
-    tstat_slow_sent = true;
   }
 
   // Dedicated zone-1 comfort-row refresh (phase 5 hardened, tightened
@@ -670,22 +675,29 @@ void InfinitESPComponent::loop() {
   // never polls (or polls only while its status screen is open). Same one-TX-
   // per-iteration rule; phase-shifted half a cycle from the thermostat slow
   // poll (see last_odu_slow_poll_time_) so they never share an iteration.
+  // odu_sent / disc_sent / metric_sent extend the one-TX-per-iteration rule
+  // to the pollers below: bus_idle_ms was sampled once at the top of the
+  // iteration and is stale after any TX.
+  bool odu_sent = false;
   if (!discovery_holdoff && sam_enabled() && !fast_poll_sent && !retransmit_sent && !tstat_slow_sent &&
       bus_online_ && (now - last_odu_slow_poll_time_ >= ODU_SLOW_POLL_INTERVAL_MS) && bus_idle_ms > 50) {
     poll_odu_slow_();
     last_odu_slow_poll_time_ = now;
+    odu_sent = true;
   }
 
   // Table-name discovery: probe one observed device's 0xNN01 register from
   // ADDR_FAKESAM (0x93) when 0x93 is free (not our SAM address). One query
   // per cycle, never in the same iteration as a thermostat poll. Paused
   // while a diagnostic scan runs (the scan owns 0x93-seat probing).
+  bool disc_sent = false;
   if (!discovery_holdoff && sam_address_ != ADDR_FAKESAM && bus_online_ &&
       !diag_scan_active() &&
-      !fast_poll_sent && !retransmit_sent &&
+      !fast_poll_sent && !retransmit_sent && !tstat_slow_sent && !odu_sent &&
       (now - last_discovery_poll_ms_ >= DISCOVERY_POLL_INTERVAL_MS) && bus_idle_ms > 50) {
     poll_discovery_();
     last_discovery_poll_ms_ = now;
+    disc_sent = true;
   }
 
   // Metric-units poll (AUTO mode, NOT emulating the SAM): the thermostat
@@ -696,13 +708,15 @@ void InfinitESPComponent::loop() {
   // flag only flips for replies addressed to us, which never happens in a
   // pure-passive (no-emulation) config.
   bool bus_active = (now - last_rx_time_) < 5000;
+  bool metric_sent = false;
   if (!discovery_holdoff && temperature_unit_ == TemperatureUnit::AUTO && !sam_enabled() &&
       sam_address_ != ADDR_FAKESAM && bus_active && !diag_scan_active() &&
-      !fast_poll_sent && !retransmit_sent && bus_idle_ms > 50 &&
+      !fast_poll_sent && !retransmit_sent && !tstat_slow_sent && !odu_sent && !disc_sent && bus_idle_ms > 50 &&
       (!metric_units_known_ || (now - last_unit_poll_ms_) > 300000) &&
       (now - last_unit_poll_ms_) > 5000) {
     poll_metric_units_();
     last_unit_poll_ms_ = now;
+    metric_sent = true;
   }
 
   // Diagnostic workbench service pass (SCAN? engine, REG? mailbox TX,
@@ -710,8 +724,9 @@ void InfinitESPComponent::loop() {
   // poll pause while a scan runs so 0x93-seat frames are unambiguous.
   // Same-iteration gate as the pollers: no REG?/REG! TX right behind a poll or
   // a write drain that already used the bus this iteration.
-  if (!discovery_holdoff && bus_idle_ms > 50 && !fast_poll_sent && !retransmit_sent && !tstat_slow_sent)
-    diag_service_(now, bus_idle_ms, discovery_holdoff);
+  if (!discovery_holdoff && bus_idle_ms > 50 && !fast_poll_sent && !retransmit_sent && !tstat_slow_sent &&
+      !odu_sent && !disc_sent && !metric_sent)
+    diag_service_(now, bus_idle_ms);
 
   // ZC sensor staleness fallback: check every 10s
   if (zc_enabled() && (now - last_zc_sensor_check_ > 10000)) {
@@ -1090,7 +1105,7 @@ void InfinitESPComponent::handle_passive_frame_() {
         float actual = odu_compressor_actual_rpm_(data);
         if (!std::isnan(target) && !std::isnan(actual))
           ESP_LOGD("InfinitESP", "ODU 0604: target_rpm=%u actual_rpm=%u (%u bytes)",
-                   (unsigned) target, (unsigned) actual, data.size());
+                   (unsigned) target, (unsigned) actual, (unsigned) data.size());
       }
       if (is_odu_addr_(current_frame_.src) && reg_key == REG_ODU_DEMAND && data.size() >= 7) {
         ESP_LOGD("InfinitESP", "ODU 0608: requested_cfm=%u expansion_valve=%.0f%% raw=[%02X %02X %02X %02X %02X %02X %02X]",
@@ -1137,7 +1152,8 @@ void InfinitESPComponent::handle_passive_frame_() {
                                     current_frame_.payload.end());
       uint8_t zc_src = current_frame_.src;  // 0x60 or 0x61
       store_register_(zc_src, zc_key, zc_data);
-      ESP_LOGD("InfinitESP", "ZC %02X %04X reply captured (%u bytes)", zc_src, zc_key, zc_data.size());
+      ESP_LOGD("InfinitESP", "ZC %02X %04X reply captured (%u bytes)", zc_src, zc_key,
+               (unsigned) zc_data.size());
       notify_entities_(zc_src, zc_key);
     }
 
@@ -1211,7 +1227,7 @@ void InfinitESPComponent::handle_passive_frame_() {
         uint8_t zc_dst = current_frame_.dst;  // 0x60 or 0x61
         store_register_(zc_dst, REG_ZC_DAMPER_CMD, damper);
         ESP_LOGD("InfinitESP", "ZC %02X damper cmd (0308) captured (%u bytes)",
-                 zc_dst, damper.size());
+                 zc_dst, (unsigned) damper.size());
         notify_entities_(zc_dst, REG_ZC_DAMPER_CMD);
         notify_entities_(zc_dst, REG_ZC_ZONE_CONFIG);
       }
@@ -1238,7 +1254,7 @@ void InfinitESPComponent::handle_passive_frame_() {
     if (sam_enabled() && reg_key == REG_SAM_STATE && current_frame_.src == ADDR_THERMOSTAT) {
       if (current_frame_.payload.size() > 3) {
         std::vector<uint8_t> data(current_frame_.payload.begin() + 3, current_frame_.payload.end());
-        ESP_LOGD("InfinitESP", "Broadcast 3B02 state update (%u bytes)", data.size());
+        ESP_LOGD("InfinitESP", "Broadcast 3B02 state update (%u bytes)", (unsigned) data.size());
         mirror_to_sam_(reg_key, data);
         notify_entities_(sam_address_, reg_key);
       }
@@ -1276,14 +1292,17 @@ void InfinitESPComponent::handle_passive_frame_() {
 
 // --- Frame Transmission ---
 
-uint16_t InfinitESPComponent::compute_crc_(const uint8_t *data, uint16_t len) const {
-  return infinitesp_core::bus_crc16(data, len);
-}
-
 // --- Shared frame transmission ---
 
 void InfinitESPComponent::transmit_frame_(uint8_t dst, uint8_t dst_bus, uint8_t src, uint8_t src_bus, uint8_t func,
                                           const std::vector<uint8_t> &payload) {
+  // The length byte is 8 bits: a longer payload would put a truncated length
+  // on the wire followed by the full body, which desyncs every device on the bus.
+  if (payload.size() > 255) {
+    ESP_LOGW("InfinitESP", "TX refused: payload %u bytes exceeds the 255-byte frame limit (func %02X dst %02X)",
+             (unsigned) payload.size(), func, dst);
+    return;
+  }
   // Byte layout and CRC are the pure core's job (infinitesp_core.h).
   std::vector<uint8_t> frame = infinitesp_core::build_frame(dst, dst_bus, src, src_bus, func, payload);
 
@@ -1296,7 +1315,6 @@ void InfinitESPComponent::transmit_frame_(uint8_t dst, uint8_t dst_bus, uint8_t 
   }
 
   uint32_t flush_start = millis();
-  diag_in_tx_ = true;
 #ifdef USE_INFINITESP_FLOW_CONTROL_PIN
   if (flow_control_pin_ != nullptr)
     flow_control_pin_->digital_write(true);
@@ -1307,7 +1325,6 @@ void InfinitESPComponent::transmit_frame_(uint8_t dst, uint8_t dst_bus, uint8_t 
   if (flow_control_pin_ != nullptr)
     flow_control_pin_->digital_write(false);
 #endif
-  diag_in_tx_ = false;
   // Wire-complete time, not call time: loop()'s 200ms own-TX busy window
   // should start when the frame hit the bus, not when transmit_frame_()
   // was entered (frame build + flush add a few ms; SLOW FLUSH warns when more).
@@ -1426,7 +1443,7 @@ void InfinitESPComponent::handle_read_request_() {
     reply_payload.insert(reply_payload.end(), reg_data->begin(), reg_data->end());
 
     // Debug: log model/serial fields from 0104 to verify register data before TX
-    if (reg_key == REG_DEVICE_INFO && reg_data->size() >= 96) {
+    if (reg_key == REG_DEVICE_INFO && reg_data->size() >= 120) {
       ESP_LOGI("InfinitESP", "%s 0104 model: %.*s", is_nim ? "NIM" : (is_zc ? "ZC" : "SAM"), 20, (const char *) &(*reg_data)[64]);
       ESP_LOGI("InfinitESP", "%s 0104 serial: %.*s", is_nim ? "NIM" : (is_zc ? "ZC" : "SAM"), 24, (const char *) &(*reg_data)[96]);
     }
@@ -1478,7 +1495,7 @@ void InfinitESPComponent::handle_write_request_() {
   // ZC-specific write handling
   if (is_zc) {
     ESP_LOGI("InfinitESP", "ZC WRITE %04X from %02X (%d bytes)",
-             reg_key, current_frame_.src, current_frame_.payload.size() - 3);
+             reg_key, current_frame_.src, (int) current_frame_.payload.size() - 3);
 
     // 0308 damper command (8-byte system-wide; see zc_system_byte_for_zone_).
     // Store the full payload and mirror to 0319 for the thermostat's duct-eval.
@@ -1492,7 +1509,7 @@ void InfinitESPComponent::handle_write_request_() {
         mirror_damper_to_0319_(dest, damper);
 
         ESP_LOGD("InfinitESP", "ZC %02X damper cmd (0308) [%u bytes] -> 0319 mirrored",
-                 dest, damper.size());
+                 dest, (unsigned) damper.size());
 
         notify_entities_(dest, REG_ZC_DAMPER_CMD);
         notify_entities_(dest, REG_ZC_ZONE_CONFIG);
@@ -1516,7 +1533,7 @@ void InfinitESPComponent::handle_write_request_() {
     // Other ZC writes: fall through to generic handling below
   } else {
     ESP_LOGD("InfinitESP", "WRITE to register %04X from %02X (%d bytes)", reg_key, current_frame_.src,
-             current_frame_.payload.size() - 3);
+             (int) current_frame_.payload.size() - 3);
   }
 
   // Generic write handling (SAM writes and unhandled ZC writes)
@@ -1525,6 +1542,12 @@ void InfinitESPComponent::handle_write_request_() {
     // Protect device identity from being overwritten
     if (reg_key != REG_DEVICE_INFO) {
       store_register_(dest, reg_key, data);
+    }
+    // The thermostat may push 3B06 as a WRITE to our SAM instead of a REPLY;
+    // feed it to the same authoritative-unit path (AUTO + SAM emulated only).
+    if (reg_key == REG_SAM_DEALER && current_frame_.src == ADDR_THERMOSTAT && dest == sam_address_ &&
+        sam_enabled() && temperature_unit_ == TemperatureUnit::AUTO) {
+      handle_metric_units_reply_(current_frame_.src, reg_key, data);
     }
   }
 
@@ -1544,7 +1567,7 @@ void InfinitESPComponent::handle_reply_(bool own_poll_matched, uint32_t poll_tx_
   uint16_t reg_key = (table << 8) | row;
 
   ESP_LOGD("InfinitESP", "REPLY register %04X from %02X (%d bytes)", reg_key,
-           current_frame_.src, current_frame_.payload.size() - 3);
+           current_frame_.src, (int) current_frame_.payload.size() - 3);
 
   // Mark bus online before notifying so binary sensors read correct state
   bool was_offline = !bus_online_;
@@ -1663,14 +1686,10 @@ void InfinitESPComponent::handle_reply_(bool own_poll_matched, uint32_t poll_tx_
         reg_key == REG_TSTAT_SYSCTRL) {
       sysctrl_verify_pending_ = false;
       sysctrl_verify_sent_ = false;
-      sysctrl_verify_done_seq_ = sysctrl_verify_armed_seq_;
-      sysctrl_verify_last_row_ = data;
       if (infinitesp_core::sysctrl_row_valid_for_rmw(data) == infinitesp_core::RowValidation::kOk &&
           infinitesp_core::sysctrl_mode_matches(data, sysctrl_verify_row_)) {
-        sysctrl_verify_last_ok_ = true;
         ESP_LOGI("InfinitESP", "4605 mode write verified: thermostat serves mode %u", data[8]);
       } else {
-        sysctrl_verify_last_ok_ = false;
         std::vector<uint8_t> repeat_row;
         if (data.size() > 8 && sysctrl_verify_row_.size() > 8) {
           ESP_LOGW("InfinitESP", "4605 mode write VERIFY MISMATCH: wrote mode %u, thermostat serves %u",
@@ -1699,7 +1718,6 @@ void InfinitESPComponent::handle_reply_(bool own_poll_matched, uint32_t poll_tx_
           // The repeat is queued, not yet sent — the drain marks it
           // sent (PR #50, issue 1) when it actually leaves.
           sysctrl_verify_sent_ = false;
-          sysctrl_verify_armed_seq_++;
           ESP_LOGI("InfinitESP", "4605 mode write repeat queued after VERIFY MISMATCH (mode %u)",
                    sysctrl_verify_row_[infinitesp_core::kSysctrlModeOffset]);
         } else {
@@ -1788,16 +1806,16 @@ void InfinitESPComponent::handle_reply_(bool own_poll_matched, uint32_t poll_tx_
                    bus_celsius_detected_ ? "°C" : "°F");
         }
       }
+    }
 
-      // Authoritative metric-units flag from the thermostat's 3B06 push.
-      // The tstat pushes 3B06 to our emulated SAM (dst=0x92); reply stores it
-      // under src (0x20). data[1]: 0=English/°F, 1=Metric/°C (verified 2026-06-26).
-      // SAM-emulated path only — when not emulating we poll 3B05 instead.
-      if (sam_enabled() && reg_key == REG_SAM_DEALER &&
-          current_frame_.src == ADDR_THERMOSTAT &&
-          temperature_unit_ == TemperatureUnit::AUTO) {
-        handle_metric_units_reply_(current_frame_.src, reg_key, data);
-      }
+    // Authoritative metric-units flag from the thermostat's 3B06 push
+    // (data[1]: 0=English/°F, 1=Metric/°C, verified 2026-06-26). Kept outside
+    // the 3B02/3B03/3B05 mirror block above: reg_key can never be both, so a
+    // branch nested there is unreachable. SAM-emulated path only — when not
+    // emulating we poll 3B05 instead.
+    if (sam_enabled() && reg_key == REG_SAM_DEALER && current_frame_.src == ADDR_THERMOSTAT &&
+        temperature_unit_ == TemperatureUnit::AUTO) {
+      handle_metric_units_reply_(current_frame_.src, reg_key, data);
     }
 
     // Log parsed 0x4xxx register contents
@@ -2095,6 +2113,14 @@ void InfinitESPComponent::handle_discovery_reply_() {
   // 2-stage/two-capacity family — probes returned temperature bytes that decoded
   // to garbage names in two user REPORTs). Store no name and remember the pair
   // so the discovery poller stops retrying it.
+  // A truncated tabledef reply (no name field) is as unusable as a
+  // non-printable one; retire the pair instead of re-probing it forever.
+  if (row == TABLEDEF_ROW && data.size() < 10) {
+    no_tabledef_.insert({current_frame_.src, table});
+    ESP_LOGI("InfinitESP", "DISCOVERY: %02X table %02X row 01 too short (%u bytes) - skipping name",
+             current_frame_.src, table, (unsigned) data.size());
+    return;
+  }
   if (row == TABLEDEF_ROW && data.size() >= 10) {
     std::string name(data.begin() + 2, data.begin() + 10);
     while (!name.empty() && (name.back() == '\0' || name.back() == ' '))
@@ -2394,15 +2420,14 @@ bool InfinitESPComponent::idu_humidifier_call(bool &fresh) const {
       break;
     }
   }
-  bool write_ok_now = write_ok;
   uint32_t write_age = idu_humid_call_ms_ != 0 ? millis() - idu_humid_call_ms_ : UINT32_MAX;
-  fresh = write_ok_now || reply_age != UINT32_MAX;
+  fresh = write_ok || reply_age != UINT32_MAX;
   if (!fresh)
     return idu_humid_call_;  // stale: caller keeps the last published state
   // Freshest source wins; write beats reply on a tie (the write is the
   // command, the reply is its echo — on disagreement the command is newer
   // bus intent).
-  if (!write_ok_now)
+  if (!write_ok)
     return reply_call;
   if (reply_age == UINT32_MAX || write_age <= reply_age)
     return idu_humid_call_;
@@ -2467,7 +2492,7 @@ std::string InfinitESPComponent::format_hold_end(uint16_t hold_minutes) const {
     return "";  // bus clock not available yet
   uint16_t now_min = ((uint16_t) state->at(REG3B02_MINUTES) << 8) |
                      state->at(REG3B02_MINUTES + 1);
-  uint16_t end_min = now_min + hold_minutes;
+  uint32_t end_min = (uint32_t) now_min + hold_minutes;  // 32-bit: a large hold must not wrap the sum
   // The bus carries the hold as minutes-remaining (SAM 3B03) and the clock
   // separately (SAM 3B02). They are sampled at different instants. Right after
   // a minute rollover the remaining timer has decremented but the clock has
@@ -2629,7 +2654,7 @@ void InfinitESPComponent::diag_scan_finish_device_(bool absent) {
            absent ? " (absent)" : "");
 }
 
-void InfinitESPComponent::diag_service_(uint32_t now, uint32_t bus_idle_ms, bool holdoff) {
+void InfinitESPComponent::diag_service_(uint32_t now, uint32_t bus_idle_ms) {
   // REG? mailbox: send the requested read once, then age it out.
   if (diag_read_.phase == DiagReadState::REQUESTED) {
     std::vector<uint8_t> payload = {0x00, (uint8_t) (diag_read_.reg >> 8), (uint8_t) diag_read_.reg};
@@ -2648,7 +2673,7 @@ void InfinitESPComponent::diag_service_(uint32_t now, uint32_t bus_idle_ms, bool
   // (ADR: WRITE frames queue behind the bus-idle gate), ACK-wait, bounded
   // retries, then ready with the outcome.
   if (diag_write_.phase == DiagWriteState::QUEUED && (int32_t) (now - diag_write_.fire_ms) >= 0 &&
-      bus_idle_ms > 50 && !holdoff) {
+      bus_idle_ms > 50) {
     transmit_frame_(diag_write_.dst, 0x01, ADDR_FAKESAM, 0x01, FUNC_WRITE, diag_write_.payload);
     diag_write_.attempts++;
     diag_write_.phase = DiagWriteState::WAIT_ACK;
@@ -2733,7 +2758,7 @@ void InfinitESPComponent::diag_service_(uint32_t now, uint32_t bus_idle_ms, bool
 
   // Fire the next tabledef probe, pace-gated and idle-gated.
   if (!diag_scan_.outstanding && diag_scan_.next_table <= 0xFF &&
-      (now - diag_scan_.last_probe_ms) >= DIAG_SCAN_PROBE_INTERVAL_MS && bus_idle_ms > 50 && !holdoff) {
+      (now - diag_scan_.last_probe_ms) >= DIAG_SCAN_PROBE_INTERVAL_MS && bus_idle_ms > 50) {
     uint8_t table = (uint8_t) diag_scan_.next_table++;
     std::vector<uint8_t> payload = {0x00, table, TABLEDEF_ROW};
     transmit_frame_(diag_scan_.cur_addr, 0x01, ADDR_FAKESAM, 0x01, FUNC_READ, payload);
@@ -2889,7 +2914,7 @@ bool InfinitESPComponent::diag_write_request(uint8_t dest, uint16_t reg,
   // row size, so enforce an exact match. Without a copy the write proceeds
   // flagged ROWSIZE UNKNOWN (the caller must say so).
   auto *served = get_register(dest, reg);
-  if (served != nullptr && served->size() != row.size()) {
+  if (row.size() + 3 > 255 || (served != nullptr && served->size() != row.size())) {
     *refused = "VAL";
     return false;
   }
@@ -2938,6 +2963,10 @@ bool InfinitESPComponent::diag_reg_is_redacted(uint16_t reg) const {
 
 void InfinitESPComponent::set_zone_setpoint(uint8_t zone, uint8_t heat_sp, uint8_t cool_sp) {
   if (!sam_enabled()) return;
+  if (zone < 1 || zone > 8) {
+    ESP_LOGW("InfinitESP", "set_zone_setpoint: zone %u out of range 1..8", zone);
+    return;
+  }
   auto *zones_data = get_register(sam_address_, REG_SAM_ZONES);
   if (!zones_data || zones_data->size() < REG3B03_SIZE)
     return;
@@ -2990,6 +3019,8 @@ bool InfinitESPComponent::command_setpoint_half(uint8_t zone, bool is_heat, floa
   // live-verified recipe and the three experiments behind it (2026-10-13).
   if (!sam_enabled() || !bus_uses_celsius())
     return false;
+  if (zone < 1 || zone > 8 || !std::isfinite(target_c) || target_c < 4.5f || target_c > 37.0f)
+    return false;  // range = half-degree row window 9..74 in half-°C (see below)
   if (fabsf(target_c - roundf(target_c)) < 0.01f)
     return false;  // whole-degree target: the proven 3B03 path handles it
   auto *row = get_register(ADDR_THERMOSTAT, comfort_reg_for_zone(zone));
@@ -3048,10 +3079,8 @@ void InfinitESPComponent::defer_manual_row_write_(uint16_t reg, const std::vecto
 // ============================================================
 // PHASE 5 (phase5-hardened build, 2026-11-24 — NOT part of upstream
 // InfinitESP; exists only in the diy-thermostat phase5-components
-// copy). THE comfort-row write-core. write_manual_entry_() (phase 3)
-// and write_manual_fan_entry_() (phase 4) are thin wrappers over
-// this function, and the public write_activity_*() methods call it
-// directly, so every 400A write this build can emit — the HA profile
+// copy). THE comfort-row write-core. The public write_activity_*()
+// methods call it directly, so every 400A write this build can emit — the HA profile
 // numbers, sensor steering, fan circulation — passes the same guards
 // in the same order:
 //   1. SAM emulation enabled.
@@ -3117,6 +3146,13 @@ bool InfinitESPComponent::write_comfort_bytes_(uint8_t activity, int heat_f, int
   static const char *const ACTIVITY_NAMES[COMFORT_ACTIVITY_COUNT] = {"home", "away", "sleep", "wake", "manual"};
   if (!sam_enabled()) {
     ESP_LOGW("InfinitESP", "400A write refused: SAM emulation disabled");
+    return false;
+  }
+  // This core speaks whole °F (heat_f/cool_f, row bytes 40-99 as °F). On a
+  // °C bus the row bytes are half-degrees °C, so a °F value would be written
+  // as a wildly different setpoint (72 -> 36 °C). Refuse instead of mis-write.
+  if (bus_uses_celsius()) {
+    ESP_LOGW("InfinitESP", "400A write refused: bus is in °C (the °F write core does not support it)");
     return false;
   }
   if (activity >= COMFORT_ACTIVITY_COUNT) {
@@ -3315,7 +3351,6 @@ bool InfinitESPComponent::write_sysctrl_mode_(uint8_t mode) {
   // PR #50 (issue 1): armed at enqueue, not yet sent — the drain
   // sets this when the frame actually leaves (mark_verify_sent_).
   sysctrl_verify_sent_ = false;
-  sysctrl_verify_armed_seq_++;  // this arming owns the next completion; a stale OK never counts
   ESP_LOGI("InfinitESP", "4605 mode write queued (mode %s)", MODE_NAMES[mode]);
   return true;
 }
@@ -3339,43 +3374,6 @@ uint32_t InfinitESPComponent::get_sysctrl_cache_age_ms() const {
   return infinitesp_core::age_ms_sat(now64_(), reg_it->second);
 }
 
-// PRODUCTION (phase3-control build, 2026-10-30 — NOT part of upstream
-// InfinitESP; exists only in the diy-thermostat control-components copy).
-// Direct-write control of the zone-1 comfort row's MANUAL entry, the path
-// proven at the wall on 2026-10-30 (project 400A-TEST-RESULT.md): full-row
-// func-0x0C read-modify-write from the poll cache, exactly one byte
-// changed (offset 28 heat / 29 cool), write-through cache update.
-// PHASE 5: the body is now a wrapper over write_comfort_bytes_() above —
-// the phase-3 guards are a subset of the core's guard list, in the same
-// relative order; the core adds the bus-health gate and the global rate
-// limit. Frame shape and semantics are unchanged.
-bool InfinitESPComponent::write_manual_entry_(bool is_heat, uint8_t fahrenheit) {
-  return is_heat ? write_comfort_bytes_(COMFORT_MANUAL, (int) fahrenheit, -1, -1)
-                 : write_comfort_bytes_(COMFORT_MANUAL, -1, (int) fahrenheit, -1);
-}
-
-bool InfinitESPComponent::write_manual_cool(uint8_t fahrenheit) {
-  return write_manual_entry_(false, fahrenheit);
-}
-
-bool InfinitESPComponent::write_manual_heat(uint8_t fahrenheit) {
-  return write_manual_entry_(true, fahrenheit);
-}
-
-int InfinitESPComponent::get_manual_heat_f() const {
-  auto *row = get_register(ADDR_THERMOSTAT, comfort_reg_for_zone(1));
-  if (!row)
-    return -1;
-  return infinitesp_core::comfort_heat_f(*row, COMFORT_MANUAL);
-}
-
-int InfinitESPComponent::get_manual_cool_f() const {
-  auto *row = get_register(ADDR_THERMOSTAT, comfort_reg_for_zone(1));
-  if (!row)
-    return -1;
-  return infinitesp_core::comfort_cool_f(*row, COMFORT_MANUAL);
-}
-
 uint32_t InfinitESPComponent::get_comfort_cache_age_ms() const {
   auto dev_it = register_last_ms_.find(ADDR_THERMOSTAT);
   if (dev_it == register_last_ms_.end())
@@ -3384,38 +3382,6 @@ uint32_t InfinitESPComponent::get_comfort_cache_age_ms() const {
   if (reg_it == dev_it->second.end())
     return UINT32_MAX;
   return infinitesp_core::age_ms_sat(now64_(), reg_it->second);
-}
-
-// PHASE 4 (phase4-sensor build, 2026-11-03 — NOT part of upstream
-// InfinitESP; exists only in the diy-thermostat sensor-components copy).
-// Direct-write control of the zone-1 comfort row's MANUAL entry fan byte
-// (byte 30 = COMFORT_MANUAL entry offset 2). Sibling of the phase3
-// setpoint core above: identical frame shape (full-row func 0x0C
-// read-modify-write of the cached row to ADDR_THERMOSTAT, payload
-// [0x00, 0x40, 0x0A] + the 35-byte row, exactly one byte changed),
-// identical write-through cache update via store_register_, and the
-// same guards in the same order minus the setpoint-only ones: no °F
-// range (allowed values are the FAN_* modes 0-3) and no deadband (the
-// fan byte is not part of the heat/cool setpoint pair). Called from the
-// fan-circulation lambda in phase4-sensor.yaml; nothing in the
-// component calls it autonomously.
-// PHASE 5: the body is now a wrapper over write_comfort_bytes_() — the
-// phase-4 guards are a subset of the core's guard list; the core adds
-// the bus-health gate and the global rate limit. Frame shape and
-// semantics are unchanged.
-bool InfinitESPComponent::write_manual_fan_entry_(uint8_t fan_mode) {
-  return write_comfort_bytes_(COMFORT_MANUAL, -1, -1, (int) fan_mode);
-}
-
-bool InfinitESPComponent::write_manual_fan(uint8_t fan_mode) {
-  return write_manual_fan_entry_(fan_mode);
-}
-
-int InfinitESPComponent::get_manual_fan() const {
-  auto *row = get_register(ADDR_THERMOSTAT, comfort_reg_for_zone(1));
-  if (!row)
-    return -1;
-  return infinitesp_core::comfort_fan(*row, COMFORT_MANUAL);
 }
 
 // ============================================================
@@ -3646,6 +3612,10 @@ int InfinitESPComponent::get_burner_active() const {
 
 void InfinitESPComponent::set_zone_fan(uint8_t zone, uint8_t fan_mode) {
   if (!sam_enabled()) return;
+  if (zone < 1 || zone > 8 || fan_mode > 3) {
+    ESP_LOGW("InfinitESP", "set_zone_fan: refused zone=%u fan=%u (zone 1..8, fan 0..3)", zone, fan_mode);
+    return;
+  }
   auto *zones_data = get_register(sam_address_, REG_SAM_ZONES);
   if (!zones_data || zones_data->size() < REG3B03_SIZE)
     return;
@@ -3780,6 +3750,10 @@ uint8_t InfinitESPComponent::encode_hold_(uint16_t duration, uint8_t idx,
 
 void InfinitESPComponent::set_zone_hold(uint8_t zone, uint16_t duration_minutes, const char *source) {
   if (!sam_enabled()) return;
+  if (zone < 1 || zone > 8) {
+    ESP_LOGW("InfinitESP", "set_zone_hold: zone %u out of range 1..8", zone);
+    return;
+  }
   auto *zones_data = get_register(sam_address_, REG_SAM_ZONES);
   if (!zones_data || zones_data->size() < REG3B03_SIZE)
     return;
@@ -3828,6 +3802,10 @@ void InfinitESPComponent::set_zone_hold(uint8_t zone, uint16_t duration_minutes,
 }
 
 void InfinitESPComponent::apply_activity(uint8_t zone, uint8_t activity_index, uint16_t hold_duration) {
+  if (zone < 1 || zone > 8) {
+    ESP_LOGW("InfinitESP", "apply_activity: zone %u out of range 1..8", zone);
+    return;
+  }
   // Look up the zone's comfort profile row (400A+zone-1, stored under the
   // thermostat address). Zone 1's row is NOT substitutable: profiles are per-zone.
   auto *comfort = get_register(ADDR_THERMOSTAT, comfort_reg_for_zone(zone));
@@ -3887,6 +3865,10 @@ void InfinitESPComponent::apply_activity(uint8_t zone, uint8_t activity_index, u
 
 void InfinitESPComponent::set_system_mode(uint8_t mode) {
   if (!sam_enabled()) return;
+  if (mode > SYSMODE_OFF) {
+    ESP_LOGW("InfinitESP", "set_system_mode: refused mode %u (valid 0..%u)", mode, SYSMODE_OFF);
+    return;
+  }
   // Heat-source mode writes (nibbles 3/4) are opt-in. They do not select the
   // heat source: no tstat has ever served either value, and the selection
   // appears to live in the thermostat itself (PROTOCOL, Stagmode). On a Next
@@ -4230,8 +4212,8 @@ void InfinitESPComponent::initialize_defaults_() {
       store_register_(sam_address_, REG_SAM_ACTIVITY, data);
     }
 
-    ESP_LOGI("InfinitESP", "Initialized %d SAM registers at address 0x%02X",
-    device_registers_[sam_address_].size(), sam_address_);
+    ESP_LOGI("InfinitESP", "Initialized %u SAM registers at address 0x%02X",
+             (unsigned) device_registers_[sam_address_].size(), sam_address_);
   } else {
     ESP_LOGI("InfinitESP", "SAM emulation disabled (sam_address=0)");
   }
@@ -4337,8 +4319,8 @@ void InfinitESPComponent::initialize_defaults_() {
         store_register_(zc_addr, REG_ZC_RUNTIME, data);
       }
 
-      ESP_LOGI("InfinitESP", "Initialized %d ZC registers at address 0x%02X",
-               device_registers_[zc_addr].size(), zc_addr);
+      ESP_LOGI("InfinitESP", "Initialized %u ZC registers at address 0x%02X",
+               (unsigned) device_registers_[zc_addr].size(), zc_addr);
     };
     seed_zc(zc_address_, "2726ESP32ZC01", false);       // 0x60 — system zones 1-4
     // Secondary 0x61 only when a zone >4 is configured; otherwise it would be
@@ -4448,8 +4430,8 @@ void InfinitESPComponent::initialize_defaults_() {
     // answers reads of it (handle_read_request_ stays silent), so a seed would
     // be dead data. Writes are accepted and stored by the write handler.
 
-    ESP_LOGI("InfinitESP", "Initialized %d NIM registers at address 0x%02X",
-             device_registers_[nim_address_].size(), nim_address_);
+    ESP_LOGI("InfinitESP", "Initialized %u NIM registers at address 0x%02X",
+             (unsigned) device_registers_[nim_address_].size(), nim_address_);
   }
 }
 
@@ -4533,12 +4515,6 @@ float InfinitESPComponent::vacation_byte_to_celsius(uint8_t raw) const {
   return ((float) raw - 32.0f) * (5.0f / 9.0f);
 }
 
-uint8_t InfinitESPComponent::celsius_to_comfort_byte(float celsius) const {
-  if (bus_uses_celsius())
-    return (uint8_t) roundf(celsius * 2.0f);  // °C → half-degree
-  return (uint8_t) roundf(celsius * (9.0f / 5.0f) + 32.0f);  // °C → °F
-}
-
 float InfinitESPComponent::setpoint_to_celsius(uint8_t raw) const {
   if (bus_uses_celsius())
     return (float) raw;  // whole °C
@@ -4546,9 +4522,13 @@ float InfinitESPComponent::setpoint_to_celsius(uint8_t raw) const {
 }
 
 uint8_t InfinitESPComponent::celsius_to_setpoint(float celsius) const {
-  if (bus_uses_celsius())
-    return (uint8_t) roundf(celsius);  // whole °C
-  return (uint8_t) roundf(celsius * (9.0f / 5.0f) + 32.0f);  // °C → °F
+  // 0 is the "leave unchanged" sentinel set_zone_setpoint already honours;
+  // a NaN or out-of-range float must not reach the (UB) float->uint8_t cast.
+  if (!std::isfinite(celsius))
+    return 0;
+  float raw = bus_uses_celsius() ? roundf(celsius)                           // whole °C
+                                 : roundf(celsius * (9.0f / 5.0f) + 32.0f);  // °C → °F
+  return (uint8_t) std::min(255.0f, std::max(0.0f, raw));
 }
 
 void InfinitESPComponent::cache_wifi_credentials_(const std::string &ssid, const std::string &password) {
@@ -4563,7 +4543,6 @@ void InfinitESPComponent::cache_wifi_credentials_(const std::string &ssid, const
 
   cached_wifi_ssid_ = ssid;
   cached_wifi_password_ = password;
-  wifi_cache_dirty_ = true;
 
   CachedWifi cached{};
   strncpy(cached.ssid, ssid.c_str(), sizeof(cached.ssid) - 1);
@@ -4591,9 +4570,16 @@ void InfinitESPComponent::inject_cached_wifi_() {
     return;
   }
 
-  ESP_LOGI("InfinitESP", "Injecting cached WiFi credentials: SSID=%s (WiFi not connected)",
+  ESP_LOGI("InfinitESP", "Injecting cached WiFi credentials: SSID=%s (WiFi not connected, not persisted)",
            cached_wifi_ssid_.c_str());
-  wifi->save_wifi_sta(cached_wifi_ssid_, cached_wifi_password_);
+  // set_sta() only swaps the in-RAM network for this boot. save_wifi_sta()
+  // would also overwrite the WiFi credentials saved in flash, so a transient
+  // outage at boot (router still rebooting) could permanently replace the
+  // configured network with the thermostat's.
+  wifi::WiFiAP ap;
+  ap.set_ssid(cached_wifi_ssid_);
+  ap.set_password(cached_wifi_password_);
+  wifi->set_sta(ap);
 #else
   ESP_LOGD("InfinitESP", "WiFi component not available, cannot inject cached credentials");
 #endif
@@ -4817,11 +4803,16 @@ static void redact_serial_(char *s) {
 
 void InfinitESPComponent::log_traffic_(uint8_t src, uint8_t dst, uint8_t func, uint16_t reg_key,
                                          const std::vector<uint8_t> &payload) {
+  const uint32_t now_ms = millis();
   TrafficKey key{src, dst, func, reg_key};
-  auto &entry = traffic_log_[key];
-  entry.count++;
-  entry.last_payload = payload;
-  entry.last_seen_ms = millis();
+  auto it = traffic_log_.find(key);
+  if (it != traffic_log_.end()) {
+    it->second.count++;
+  } else if (traffic_log_.size() < TRAFFIC_LOG_MAX) {
+    traffic_log_[key].count = 1;
+  }
+  // At the cap, new (src,dst,func,reg) keys are not tracked in the REPORT
+  // summary; known keys keep counting. The JSONL sink below is unaffected.
 
   // JSONL stream: one line per dispatched frame (RX post-validate, TX at
   // transmit). Dropped registers (credentials/dealer PII) are never offered.
@@ -4838,7 +4829,7 @@ void InfinitESPComponent::log_traffic_(uint8_t src, uint8_t dst, uint8_t func, u
       redact_serial_regions_(reg_key, masked, dlen);
       data = masked;
     }
-    frame_sink_->offer_frame(entry.last_seen_ms, src, dst, func, reg_key, data, dlen);
+    frame_sink_->offer_frame(now_ms, src, dst, func, reg_key, data, dlen);
   }
 
   // Capture write frames for protocol analysis
@@ -4888,10 +4879,12 @@ static void emit_json_string_(void (*write_fn)(const uint8_t *, size_t, void *),
 
 void InfinitESPComponent::stream_bus_report_(void (*write_fn)(const uint8_t *, size_t, void *), void *ctx) {
   // Stream a JSON diagnostic report via a write callback (UART/TCP socket).
-  // Uses only a 256-byte stack buffer — no heap allocation regardless of report size.
+  // Uses only a 512-byte stack buffer — no heap allocation regardless of report size.
   // Full register hex dumps, no truncation.
   auto emit = [&](const char *s) { write_fn((const uint8_t *)s, strlen(s), ctx); };
-  char buf[256];
+  // The metadata line grows with the counters and exceeded the old 256-byte
+  // buffer; snprintf returns the untruncated length, so clamp what is written.
+  char buf[512];
   int n;
 
   // Report metadata
@@ -4911,7 +4904,7 @@ void InfinitESPComponent::stream_bus_report_(void (*write_fn)(const uint8_t *, s
     (unsigned)diag_reply_received_, (unsigned)diag_reply_timeout_, (unsigned)diag_ack_consumed_,
     (unsigned)diag_uart_hwm_, (unsigned)diag_uart_overflow_events_,
     (unsigned)diag_poll_purged_, (unsigned)pending_polls_.size());
-  write_fn((const uint8_t *)buf, n, ctx);
+  write_fn((const uint8_t *)buf, std::min((size_t) n, sizeof(buf) - 1), ctx);
 
   // Devices
   emit(",\"dev\":[");
@@ -5161,12 +5154,12 @@ void InfinitESPComponent::observe_nim_frame_(uint8_t addr, uint16_t reg_key, con
   // second class-8 device simply gets its own namespace — dual-ZC style).
   store_register_(addr, reg_key, data);
 
-  auto fire_changed = [&](uint8_t offset, int8_t &last, Trigger<int> *trig,
+  auto fire_changed = [&](uint8_t offset, int16_t &last, Trigger<int> *trig,
                           const char *what) {
     if (data.size() > offset) {
       uint8_t value = data[offset];
-      if (last < 0 || (int8_t) value != last) {
-        last = (int8_t) value;
+      if (last < 0 || (int) value != last) {
+        last = (int16_t) value;
         ESP_LOGI("InfinitESP", "NIM %02X observed: %s -> %u", addr, what, value);
         trig->trigger((int) value);
       }
@@ -5271,8 +5264,10 @@ void InfinitESPComponent::write_zc_temp_entry_(uint8_t zc_addr, uint8_t tlv_id, 
   if (!data || data->size() != 24)
     return;
 
-  // uint16 BE: °F × 16 when present; 0x0000 when not-installed
-  uint16_t raw = present ? (uint16_t)(temp_f * ZC_TEMP_SCALE + 0.5f) : 0x0000;
+  // uint16 BE: °F × 16 when present; 0x0000 when not-installed. Clamp first:
+  // a negative or oversized float cast to uint16_t is undefined.
+  float scaled = present ? std::min(65535.0f, std::max(0.0f, temp_f * ZC_TEMP_SCALE + 0.5f)) : 0.0f;
+  uint16_t raw = (uint16_t) scaled;
   uint8_t tag = present ? ZC_0302_TAG_PRESENT : 0x04;
   uint8_t hi = (raw >> 8) & 0xFF;
   uint8_t lo = raw & 0xFF;
@@ -5347,7 +5342,8 @@ void InfinitESPComponent::check_zc_sensor_fallback_() {
   if (!state || state->size() <= REG3B02_TEMPS) return;
 
   // Zone 1 temp in bus units (°F or °C depending on setting)
-  float z1_bus = (float) (*state)[REG3B02_TEMPS];
+  uint8_t z1_raw = (*state)[REG3B02_TEMPS];
+  float z1_bus = (float) z1_raw;
   float z1_f = bus_uses_celsius() ? (z1_bus * 9.0f / 5.0f + 32.0f) : z1_bus;
 
   uint32_t now = millis();
@@ -5374,7 +5370,10 @@ void InfinitESPComponent::check_zc_sensor_fallback_() {
       bool is_f = zc_sensor_is_fahrenheit_(zone);
       temp_f = is_f ? zc.last_sensor_value : (zc.last_sensor_value * 9.0f / 5.0f + 32.0f);
     } else {
-      // Fallback: use zone 1 current temperature
+      // Fallback: use zone 1 current temperature. 0x00 / 0xFF mean "not
+      // populated / no sensor" on 3B02, not a reading — skip the zone.
+      if (z1_raw == 0x00 || z1_raw == 0xFF)
+        continue;
       temp_f = z1_f;
     }
 

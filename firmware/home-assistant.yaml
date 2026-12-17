@@ -42,6 +42,7 @@
 # the bottom (marked CHECK).
 # ============================================================
 
+# initial: stays ONLY on the period times/temperatures (YAML is their source of truth, re-applied on every HA restart); runtime-state helpers carry none so they restore across restarts.
 input_select:
   hvac_hold_mode:
     name: "HVAC Hold Mode"
@@ -51,7 +52,6 @@ input_select:
       - Temporary Hold
       - Permanent Hold
       - Vacation
-    initial: Schedule
 
 input_datetime:
   hvac_day_start:
@@ -73,11 +73,12 @@ input_datetime:
     name: "HVAC Vacation Until"
     has_date: true
     has_time: true
+  # No initial: this is runtime state. On a fresh install it reads
+  # 1970-01-01 until "HVAC Filter Changed" is pressed once.
   hvac_filter_changed_at:
     name: "HVAC Filter Changed At"
     has_date: true
     has_time: true
-    initial: "2026-01-01 00:00:00"
 
 input_number:
   hvac_day_heat:
@@ -190,55 +191,53 @@ script:
     alias: "HVAC: apply a period pair to the manual row"
     mode: single
     sequence:
+      # The node refuses a second comfort write within 10 s of any
+      # earlier one (global rate limit), so the two writes are 11 s
+      # apart. It also refuses a heat write that would leave
+      # cool < heat + 3, so when the new heat is above (current
+      # cool - 3) the cool setpoint is written first.
+      - variables:
+          new_heat: >-
+            {{ {'day': states('input_number.hvac_day_heat'),
+                'evening': states('input_number.hvac_evening_heat'),
+                'night': states('input_number.hvac_night_heat'),
+                'vacation': states('input_number.hvac_vacation_heat')}.get(period) | float(none) }}
+          new_cool: >-
+            {{ {'day': states('input_number.hvac_day_cool'),
+                'evening': states('input_number.hvac_evening_cool'),
+                'night': states('input_number.hvac_night_cool'),
+                'vacation': states('input_number.hvac_vacation_cool')}.get(period) | float(none) }}
+          cur_cool: "{{ states('number.diy_thermostat_manual_cool_setpoint') | float(none) }}"
+          cool_first: "{{ cur_cool is not none and new_heat is not none and new_heat > cur_cool - 3 }}"
+      # Unknown period or an unavailable helper: write nothing.
+      - condition: template
+        value_template: "{{ new_heat is not none and new_cool is not none }}"
       - choose:
-          - conditions: "{{ period == 'day' }}"
+          - conditions: "{{ cool_first }}"
             sequence:
-              - action: number.set_value
-                target:
-                  entity_id: number.diy_thermostat_manual_heat_setpoint
-                data:
-                  value: "{{ states('input_number.hvac_day_heat') }}"
               - action: number.set_value
                 target:
                   entity_id: number.diy_thermostat_manual_cool_setpoint
                 data:
-                  value: "{{ states('input_number.hvac_day_cool') }}"
-          - conditions: "{{ period == 'evening' }}"
-            sequence:
+                  value: "{{ new_cool }}"
+              - delay: "00:00:11"
               - action: number.set_value
                 target:
                   entity_id: number.diy_thermostat_manual_heat_setpoint
                 data:
-                  value: "{{ states('input_number.hvac_evening_heat') }}"
-              - action: number.set_value
-                target:
-                  entity_id: number.diy_thermostat_manual_cool_setpoint
-                data:
-                  value: "{{ states('input_number.hvac_evening_cool') }}"
-          - conditions: "{{ period == 'night' }}"
-            sequence:
-              - action: number.set_value
-                target:
-                  entity_id: number.diy_thermostat_manual_heat_setpoint
-                data:
-                  value: "{{ states('input_number.hvac_night_heat') }}"
-              - action: number.set_value
-                target:
-                  entity_id: number.diy_thermostat_manual_cool_setpoint
-                data:
-                  value: "{{ states('input_number.hvac_night_cool') }}"
-          - conditions: "{{ period == 'vacation' }}"
-            sequence:
-              - action: number.set_value
-                target:
-                  entity_id: number.diy_thermostat_manual_heat_setpoint
-                data:
-                  value: "{{ states('input_number.hvac_vacation_heat') }}"
-              - action: number.set_value
-                target:
-                  entity_id: number.diy_thermostat_manual_cool_setpoint
-                data:
-                  value: "{{ states('input_number.hvac_vacation_cool') }}"
+                  value: "{{ new_heat }}"
+        default:
+          - action: number.set_value
+            target:
+              entity_id: number.diy_thermostat_manual_heat_setpoint
+            data:
+              value: "{{ new_heat }}"
+          - delay: "00:00:11"
+          - action: number.set_value
+            target:
+              entity_id: number.diy_thermostat_manual_cool_setpoint
+            data:
+              value: "{{ new_cool }}"
 
   hvac_apply_current_period:
     alias: "HVAC: apply whichever period is current now"

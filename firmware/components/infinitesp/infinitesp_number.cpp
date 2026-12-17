@@ -7,6 +7,15 @@
 namespace esphome {
 namespace infinitesp {
 
+bool InfinitESPNumber::readback_holdoff_active_() {
+  if (!this->readback_holdoff_armed_)
+    return false;
+  if ((int32_t) (millis() - this->readback_holdoff_ms_) < 0)
+    return true;
+  this->readback_holdoff_armed_ = false;  // expired; keeps the signed compare wrap-safe
+  return false;
+}
+
 // Set path, hold flavor: normalize (0 passes through — it means cancel, not a
 // zero-minute hold), publish optimistically, enqueue the debounced write on
 // the hub. last_published_ follows the optimistic publish so the readback
@@ -27,6 +36,7 @@ void InfinitESPNumber::control(float value) {
     uint16_t hours = (uint16_t)(clamped + 0.5f);
     ESP_LOGD("InfinitESP", "Vacation hours set %u", hours);
     this->readback_holdoff_ms_ = millis() + 60000;
+    this->readback_holdoff_armed_ = true;
     parent_->set_vacation_hours(hours);
     float publish = (float) parent_->get_vacation_hours();
     this->last_published_ = publish;
@@ -41,6 +51,7 @@ void InfinitESPNumber::control(float value) {
   ESP_LOGD("InfinitESP", "Zone %u hold minutes set %u (debounced)", zone_, minutes);
   parent_->queue_hold_set(zone_, minutes, 1500, "hold-min");
   this->readback_holdoff_ms_ = millis() + 10000;
+  this->readback_holdoff_armed_ = true;
   this->last_published_ = (float) minutes;
   this->publish_state((float) minutes);
 }
@@ -59,7 +70,7 @@ void InfinitESPNumber::on_register_update(uint8_t device_addr, uint16_t register
   if (number_type_ == NUMBER_VACATION_HOURS) {
     if (register_key != REG_TSTAT_VACATION && register_key != REG_TSTAT_VACATION_STATE)
       return;
-    if (millis() < this->readback_holdoff_ms_)
+    if (this->readback_holdoff_active_())
       return;  // the commanded write is still adopting; don't fight the UI value
     float value = (float) parent_->get_vacation_hours();
     if (this->last_published_ == value)
@@ -71,7 +82,7 @@ void InfinitESPNumber::on_register_update(uint8_t device_addr, uint16_t register
 
   if (register_key != REG_SAM_ZONES)
     return;
-  if (millis() < this->readback_holdoff_ms_)
+  if (this->readback_holdoff_active_())
     return;  // a set is settling; don't fight the UI value
   uint16_t dur = parent_->get_zone_hold_duration(zone_);
   float value = (dur == 0 || dur >= InfinitESPComponent::HOLD_PERMANENT) ? 0.0f : (float) dur;

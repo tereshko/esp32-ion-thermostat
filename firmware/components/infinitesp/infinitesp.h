@@ -828,42 +828,9 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // the bus is °F, or the comfort row is unavailable (UID01/UIZ generation:
   // no table 40 on the bus).
   bool command_setpoint_half(uint8_t zone, bool is_heat, float target_c);
-  // PRODUCTION (phase3-control build, 2026-10-30 — NOT part of upstream
-  // InfinitESP; exists only in the diy-thermostat control-components copy).
-  // Direct-write control of the zone-1 comfort row's MANUAL entry
-  // (register 0x400A, byte 28 = heat, byte 29 = cool, whole °F), the path
-  // proven at the wall in the phase3-test build (project
-  // 400A-TEST-RESULT.md): full-row func-0x0C read-modify-write from the
-  // poll cache. Guards in the shared core (write_manual_entry_): SAM off,
-  // value outside 40-99 °F, row not cached, row cache older than 90 s,
-  // value equal to the stored byte (no-op), or a result that would break
-  // the deadband cool >= heat + 3 °F against the other byte's CURRENT
-  // STORED value — all refuse (or no-op) with a log line and no frame.
-  // No 3B03 traffic is emitted and no hold is armed: the wall must be
-  // running its Touch-N-Go MANUAL entry for the values to govern.
-  bool write_manual_cool(uint8_t fahrenheit);
-  bool write_manual_heat(uint8_t fahrenheit);
-  // Read-back of the node's current knowledge of the 400A manual entry:
-  // the byte values from the poll cache (which our own writes also update,
-  // write-through; the next slow poll reconciles with the wall). -1 when
-  // the row is not cached yet. get_comfort_cache_age_ms() returns the
-  // millis() age of the (0x20, 0x400A) cache entry, UINT32_MAX when the
-  // register has never been stored.
-  int get_manual_heat_f() const;
-  int get_manual_cool_f() const;
+  // millis() age of the (0x20, 0x400A) comfort-row cache entry, UINT32_MAX
+  // when the register has never been stored.
   uint32_t get_comfort_cache_age_ms() const;
-  // PHASE 4 (phase4-sensor build, 2026-11-03 — NOT part of upstream
-  // InfinitESP; exists only in the diy-thermostat sensor-components
-  // copy). Same treatment for the manual entry's FAN byte (row byte 30
-  // = COMFORT_MANUAL entry offset 2; FAN_AUTO=0, FAN_LOW=1, FAN_MED=2,
-  // FAN_HIGH=3): full-row func-0x0C read-modify-write from the poll
-  // cache, write-through cache update. Guards in write_manual_fan_entry_:
-  // SAM off, value outside 0-3, row not cached, row cache older than
-  // 90 s, value equal to the stored byte (no-op) — NO deadband: the
-  // fan byte is not part of the heat/cool setpoint pair. The getter
-  // returns -1 while the row is not cached yet.
-  bool write_manual_fan(uint8_t fan_mode);
-  int get_manual_fan() const;
   // ============================================================
   // PHASE 5 (phase5-hardened build, 2026-11-24 — NOT part of upstream
   // InfinitESP; exists only in the diy-thermostat phase5-components
@@ -1241,10 +1208,6 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   bool comfort_refine_setpoints(uint8_t zone, uint8_t heat_bus, uint8_t cool_bus,
                                 bool holding, float *heat_c, float *cool_c) const;
 
-  // Convert a whole-degree °C value to comfort profile raw byte.
-  // Inverse of comfort_byte_to_celsius.
-  uint8_t celsius_to_comfort_byte(float celsius) const;
-
   // Convert a 4012 vacation temp byte to °C for HA display.
   // Vacation bytes are °C×2 (half-degree) in °C mode and whole °F otherwise
   // (verified 2026-06-14 F/C register diff) — the same encoding as comfort
@@ -1392,8 +1355,6 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   void mark_verify_sent_(uint16_t reg_key, const std::vector<uint8_t> &payload);
   void disarm_verify_for_dropped_(uint16_t reg_key, const std::vector<uint8_t> &payload);
 
-  // PRODUCTION (phase3-control build): shared core of write_manual_cool /
-  // write_manual_heat. is_heat selects row offset 28, cool offset 29.
   // Cache-freshness ceiling for a write: the RMW base row must come from a
   // poll reply no older than this. A write-through update refreshes the row
   // data but not its freshness stamp, so our own writes cannot keep a
@@ -1404,20 +1365,9 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // the zone-1 row every 45 s, so a healthy bus always holds a base row
   // fresher than this ceiling.
   static constexpr uint32_t MANUAL_WRITE_MAX_CACHE_AGE_MS = 90000;  // 90 s
-  bool write_manual_entry_(bool is_heat, uint8_t fahrenheit);
-
-  // PHASE 4 (phase4-sensor build): sibling core of write_manual_fan —
-  // same shape and same guards in the same order as write_manual_entry_
-  // minus the setpoint-only ones (no °F range, no deadband): SAM off,
-  // fan mode outside 0-3, row not cached, cache older than
-  // MANUAL_WRITE_MAX_CACHE_AGE_MS, value equal to the stored byte
-  // (no-op). Byte offset is COMFORT_MANUAL * COMFORT_ENTRY_SIZE + 2 = 30.
-  // PHASE 5: kept as a thin wrapper over write_comfort_bytes_().
-  bool write_manual_fan_entry_(uint8_t fan_mode);
 
   // PHASE 5: THE write-core. Every comfort-row (400A) write in this
-  // build goes through here — write_manual_entry_() and
-  // write_manual_fan_entry_() above are wrappers, and the public
+  // build goes through here — the public
   // write_activity_*() methods call it directly. A negative argument
   // leaves that byte unchanged; at least one byte must change or the
   // call is a successful no-op (no frame, no rate-limit consumption).
@@ -1501,10 +1451,6 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   bool sysctrl_verify_pending_{false};
   bool sysctrl_verify_sent_{false};  // PR #50 (issue 1): the armed row was transmitted
   uint32_t sysctrl_verify_tx_seq_{};
-  std::vector<uint8_t> sysctrl_verify_last_row_;  // served row of the last completed verification
-  bool sysctrl_verify_last_ok_{false};            // that verification matched (byte 8)
-  uint32_t sysctrl_verify_armed_seq_{0};          // arming counter, bumped on every arm
-  uint32_t sysctrl_verify_done_seq_{0};           // arming the last completed verification judged
   uint32_t last_sysctrl_repeat_ms_{0};            // millis() of the last R2 repeat of this row (0 = never)
 
   // Vacation config (members). vacation_hours_ is the commanded value between
@@ -1653,6 +1599,8 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // negative ~75% while running; see Infinitude OutdoorUnit.pm 061F).
   // Caller converts ΔF→ΔC (×5/9) for idx 1..5; idx 6 passed through.
   static float odu_float_(const std::vector<uint8_t> &data, uint8_t idx) {
+    if (idx == 0)
+      return NAN;  // 1-based: idx 0 would index before the register
     return decode_f32_be_(data, 1 + (idx - 1) * 4);
   }
   // ODU registers 0302/0303 (REG_ODU_STATUS1/2) are typed-TLV: 4-byte entries
@@ -1784,8 +1732,15 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // handling (READ/WRITE) is not gated. Returns false until the first 0x1F
   // frame is observed (discovery_seen_), so a steady-state boot pays no
   // polling penalty.
-  bool commissioning_holdoff_active_() const {
-    return discovery_seen_ && (millis() - last_discovery_ms_ < DISCOVERY_HOLDOFF_MS);
+  // Expiry clears discovery_seen_, so a millis() wrap ~49 days later cannot
+  // re-arm a stale holdoff.
+  bool commissioning_holdoff_active_() {
+    if (!discovery_seen_)
+      return false;
+    if ((uint32_t) (millis() - last_discovery_ms_) < DISCOVERY_HOLDOFF_MS)
+      return true;
+    discovery_seen_ = false;
+    return false;
   }
   void initialize_defaults_();
   void update_zc_zone_temp_(uint8_t zone, float temp_f);
@@ -1803,17 +1758,13 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // write path and the passive physical-ZC capture.
   void mirror_damper_to_0319_(uint8_t addr, const std::vector<uint8_t> &damper);
 
-  // Bus traffic capture for diagnostics / protocol reverse engineering
+  // Bus traffic capture for diagnostics / protocol reverse engineering:
+  // per-(src,dst,func,reg) frame counts for REPORT?.
   struct TrafficEntry {
     uint32_t count{0};
-    std::vector<uint8_t> last_payload;
-    uint32_t last_seen_ms{0};
   };
-  // Key: (src << 24) | (dst << 16) | (func << 8) | (reg_key & 0xFF)
-  // Uses reg_key low byte only to keep key in 32 bits — sufficient for traffic grouping
-  // since the table byte is already encoded in reg_key's high byte, which we fold differently.
-  // Actually: key = (src << 24) | (dst << 16) | (func << 8) | ((table ^ row) & 0xFF) is lossy.
-  // Better: use uint64_t or a small struct key.
+  // Cap on distinct keys so a noisy or hostile bus cannot grow the map without bound.
+  static constexpr size_t TRAFFIC_LOG_MAX = 256;
   struct TrafficKey {
     uint8_t src, dst, func;
     uint16_t reg_key;
@@ -1868,8 +1819,6 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // Runs inside the log call — never log from here (recursion) and
   // never allocate; LogRing::push does neither.
   void on_log_ring_(uint8_t level, const char *tag, const char *message, size_t message_len);
-
-  uint16_t compute_crc_(const uint8_t *data, uint16_t len) const;
 
   // Per-device register storage: address → (register_key → data)
   std::map<uint8_t, std::map<uint16_t, std::vector<uint8_t>>> device_registers_;
@@ -1934,8 +1883,8 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   Trigger<int> nim_heat_stage_trigger_;
   Trigger<int> nim_cool_stage_trigger_;
   Trigger<bool> nim_defrost_trigger_;
-  int8_t nim_last_heat_{-1};  // last heat stage fired; -1 = never (first demand fires)
-  int8_t nim_last_cool_{-1};
+  int16_t nim_last_heat_{-1};  // last heat stage fired; -1 = never (first demand fires)
+  int16_t nim_last_cool_{-1};
   int8_t nim_last_defrost_{-1};  // passive-mode 0316[14] guard (emulation path is input-driven)
   // Handle a 0305 demand write: store, mirror into 0316, fire triggers.
   void handle_nim_demand_write_(const std::vector<uint8_t> &data);
@@ -1957,9 +1906,9 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   uint32_t last_rx_time_{0};
   uint32_t last_poll_time_{0};
   uint8_t poll_index_{0};
-  uint8_t slow_poll_index_{0};
+  uint32_t slow_poll_index_{0};
   uint32_t last_slow_poll_time_{0};
-  uint8_t odu_slow_poll_index_{0};
+  uint32_t odu_slow_poll_index_{0};
   // Init UINT32_MAX - 15500: with the 31s interval, the first ODU slow poll
   // comes due at t≈15.5s — half a cycle out of phase with the thermostat slow
   // poll (first due at t≈31s), so the two rotations never share a loop
@@ -1978,7 +1927,6 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   uint32_t diag_ingress_drop_{0};  // stray 0xFE/0xFF dropped at frame boundary (issue #55)
   uint32_t diag_resync_{0};       // CRC-fail recoveries via signature scan (issue #55)
   uint32_t diag_last_stats_time_{0};
-  bool diag_in_tx_{false};
 
 
 
@@ -2064,8 +2012,9 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   };
   std::deque<DiagAudit> diag_audit_;
   // Service pass from loop(): drives the scan engine, the mailbox TX, and
-  // the diag write drain, all behind the bus-idle gate and holdoff.
-  void diag_service_(uint32_t now, uint32_t bus_idle_ms, bool discovery_holdoff);
+  // the diag write drain, all behind the bus-idle gate (the caller has
+  // already excluded the commissioning holdoff).
+  void diag_service_(uint32_t now, uint32_t bus_idle_ms);
   void diag_scan_finish_device_(bool absent);
   // Offer a dst==0x93 REPLY/EXCEPTION to the diagnostic engines. True when
   // consumed (scan hit / mailbox / write-ACK / refusal).
@@ -2124,7 +2073,6 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   ESPPreferenceObject wifi_pref_;
   std::string cached_wifi_ssid_;
   std::string cached_wifi_password_;
-  bool wifi_cache_dirty_{false};
   bool wifi_injected_{false};  // one-shot: inject cached WiFi once after boot
 
   void cache_wifi_credentials_(const std::string &ssid, const std::string &password);
@@ -2139,7 +2087,6 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
 #ifdef USE_INFINITESP_STATUS_LED_PIN
   GPIOPin *status_led_gpio_{nullptr};
   bool status_led_physical_{false};   // current physical state
-  uint32_t status_led_last_toggle_{0}; // last blink toggle time
 #endif
 #ifdef USE_INFINITESP_STATUS_LIGHT
   light::LightState *status_light_{nullptr};

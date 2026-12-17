@@ -51,6 +51,13 @@ inline bool log_ring_wants_tag(const char *tag) {
   return std::strcmp(tag, "steering") == 0 || std::strcmp(tag, "InfinitESP") == 0;
 }
 
+// Level gate the component applies before push(). The "InfinitESP" tag
+// logs every frame at DEBUG/VERBOSE, and the logger default is DEBUG, so
+// without this gate the 100-line ring rolled over within a minute or two
+// and the steering lines it exists to keep were gone. Keep ERROR..INFO
+// (levels 1-3); drop CONFIG/DEBUG/VERBOSE.
+inline bool log_ring_wants_level(uint8_t level) { return level >= 1 && level <= 3; }
+
 // One-letter level for a stored line, matching the ESPHome console
 // letters (esphome/core/log.h: 0 NONE, 1 ERROR, 2 WARN, 3 INFO,
 // 4 CONFIG, 5 DEBUG, 6 VERBOSE, 7 VERY_VERBOSE).

@@ -33,7 +33,7 @@ namespace infinitesp_core {
 // text sensor and prints it in the boot log, so the build the
 // live node runs is visible in HA. Pinned by
 // tests/test_node_version.cpp.
-inline constexpr int kNodeFwVersion = 52;
+inline constexpr int kNodeFwVersion = 53;
 
 // ------------------------------------------------------------
 // Frame codec (ABCD bus).
@@ -42,7 +42,7 @@ inline constexpr int kNodeFwVersion = 52;
 // Modbus CRC-16 (reflected polynomial 0xA001, initial value
 // 0x0000), computed over header + payload and appended
 // little-endian. This matches ESPHome's crc16(data, len,
-// 0x0000, 0xA001) call in InfinitESPComponent::compute_crc_.
+// 0x0000, 0xA001) call in infinitesp_core::bus_crc16.
 // ------------------------------------------------------------
 constexpr size_t kFrameHeaderSize = 8;
 constexpr size_t kFrameCrcSize = 2;
@@ -440,8 +440,6 @@ inline RowValidation sysctrl_row_valid_for_rmw(const std::vector<uint8_t> &row) 
 // cannot be trusted, so the burner answer is 0 (not burning)
 // in the first case and unknown in the second — never 1.
 // ------------------------------------------------------------
-constexpr size_t kIduStatusSize = 10;    // furnace 0306 reply
-constexpr size_t kIduConfigSize = 14;    // furnace 0316 reply
 constexpr size_t kIduDemandSize = 12;    // thermostat 0305 write
 constexpr uint8_t kIduDemandSteadyMarker = 0x78;  // 0305[11] in steady state
 
@@ -818,6 +816,7 @@ inline bool rate_limit_ok(uint32_t last_write_ms, uint32_t now_ms, uint32_t min_
 constexpr int kSteerIdle = 0;
 constexpr int kSteerHeat = 1;
 constexpr int kSteerCool = 2;
+constexpr float kSteerFallbackTargetF = 72.0f;  // used when the target is NaN/inf
 constexpr float kSteerOnOffsetDefault = 0.7f;
 constexpr float kSteerOffOffsetDefault = 0.3f;
 constexpr float kSteerOnOffsetMin = 0.1f;
@@ -938,8 +937,11 @@ inline const char *steer_sensor_reason_name(SteerSensorReason r) {
 // through logs — and NaN shows as plain "NaN" on the entity
 // rather than the log's "BLE NaN".
 inline std::string steer_status_text(SteerSensorReason r, int ble_age_s) {
-  if (r == SteerSensorReason::kStale)
+  if (r == SteerSensorReason::kStale) {
+    if (ble_age_s == INT32_MAX)
+      return "BLE not seen yet";  // age sentinel: no reading since boot
     return "BLE stale " + std::to_string(ble_age_s) + " s";
+  }
   if (r == SteerSensorReason::kNan)
     return "NaN";
   return steer_sensor_reason_name(r);
@@ -1025,6 +1027,10 @@ inline int steer_next_state(int state, float sensor_f, float target_f, int compr
 // pins heat to 50 and cool to heat + 3; cool above 99 pins cool
 // to 99 and heat to cool - 3 (applied in this order).
 inline std::pair<int, int> steer_pair(int state, float target_f) {
+  // A non-finite target (a corrupt restored value) must not reach lroundf:
+  // it would land on 50/53, i.e. maximum cooling.
+  if (!std::isfinite(target_f))
+    target_f = kSteerFallbackTargetF;
   int t_i = (int) lroundf(target_f);
   int ph, pc;
   if (state == kSteerHeat) {
@@ -1072,6 +1078,8 @@ struct SteerOffReset {
 };
 
 inline SteerOffReset steer_off_reset(int mode, float target_f) {
+  if (!std::isfinite(target_f))
+    target_f = kSteerFallbackTargetF;
   int t = (int) lroundf(target_f);
   if (t < 50)
     t = 50;

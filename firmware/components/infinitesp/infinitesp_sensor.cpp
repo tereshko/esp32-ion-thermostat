@@ -5,7 +5,38 @@
 namespace esphome {
 namespace infinitesp {
 
+// Live measurements go unknown when the bus goes silent. Settings, accessory
+// levels, cumulative counters/hours, the fault timestamp and user-defined
+// raw_register sensors stay sticky.
+bool InfinitESPSensor::nan_when_bus_offline_() const {
+  const std::string &t = sensor_type_;
+  if (t == "raw_register" || t == "fault_timestamp" || t == "vacation_min_temp" || t == "vacation_max_temp" ||
+      t == "filter_level" || t == "uv_lamp_level" || t == "humidifier_pad_level" ||
+      t == "ventilator_filter_level")
+    return false;
+  auto ends_with = [&t](const char *suffix) {
+    size_t n = strlen(suffix);
+    return t.size() >= n && t.compare(t.size() - n, n, suffix) == 0;
+  };
+  return !ends_with("_cycles") && !ends_with("_hours");
+}
+
 void InfinitESPSensor::on_register_update(uint8_t device_addr, uint16_t register_key) {
+  // Hub bus-status notification (device 0, register 0): sent once when the bus
+  // goes silent and once when replies resume (bus already marked online then).
+  if (device_addr == 0 && register_key == 0) {
+    if (parent_->is_bus_online()) {
+      bus_offline_nan_ = false;
+    } else if (!bus_offline_nan_ && nan_when_bus_offline_()) {
+      bus_offline_nan_ = true;
+      publish_state(NAN);
+    }
+    return;
+  }
+  // Real data resumed: the next offline episode publishes NaN again.
+  if (parent_->is_bus_online())
+    bus_offline_nan_ = false;
+
   float value = NAN;
 
   // Generic raw_register sensor: match the user-configured device+register exactly,
@@ -130,7 +161,10 @@ void InfinitESPSensor::on_register_update(uint8_t device_addr, uint16_t register
   // Age math is bus-relative (entry fields + day trailer + SAM 3B02 bus clock),
   // then anchored to the ESPHome time source. No liveness exists on the bus; see
   // the 0x4202 layout block in infinitesp.h (issue #22).
-  if (sensor_type_ == "fault_timestamp" && register_key == REG_TSTAT_FAULTS) {
+  // A publish deferred for an unsynced time source is retried on the next 4202
+  // or 3B02 update.
+  if (sensor_type_ == "fault_timestamp" &&
+      (register_key == REG_TSTAT_FAULTS || (fault_retry_ && register_key == REG_SAM_STATE))) {
     auto *faults = parent_->get_register(ADDR_THERMOSTAT, REG_TSTAT_FAULTS);
     auto *state = parent_->get_register(parent_->get_sam_address(), REG_SAM_STATE);
     if (faults && faults->size() >= FAULT_REG_SIZE && state &&
@@ -171,8 +205,8 @@ void InfinitESPSensor::on_register_update(uint8_t device_addr, uint16_t register
                                      (*faults)[bb + FAULT_DAYS_LO]) & 0x1FFF) << 19);
         bool sig_changed = !fault_sig_valid_ || sig != fault_last_sig_;
         if (sig_changed) {
-          fault_sig_valid_ = true;
-          fault_last_sig_ = sig;
+          // The signature is latched only after a successful publish, so an
+          // unsynced time source retries instead of staying unknown.
           if (!epoch_provider_) {
             if (!fault_time_warned_) {
               fault_time_warned_ = true;
@@ -183,9 +217,15 @@ void InfinitESPSensor::on_register_update(uint8_t device_addr, uint16_t register
             time_t now_epoch = epoch_provider_();  // 0 = not yet synced
             if (now_epoch != 0) {
               publish_state((float) now_epoch - (float) best_age * 60.0f);
-            } else if (!fault_time_warned_) {
-              fault_time_warned_ = true;
-              ESP_LOGW("InfinitESP", "fault_timestamp: time source not yet synced; publishing deferred");
+              fault_sig_valid_ = true;
+              fault_last_sig_ = sig;
+              fault_retry_ = false;
+            } else {
+              fault_retry_ = true;
+              if (!fault_time_warned_) {
+                fault_time_warned_ = true;
+                ESP_LOGW("InfinitESP", "fault_timestamp: time source not yet synced; publishing deferred");
+              }
             }
           }
         }
