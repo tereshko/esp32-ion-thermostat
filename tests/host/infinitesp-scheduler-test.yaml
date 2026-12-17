@@ -1,0 +1,43 @@
+# Compile the real hub but drive its loop explicitly on the host.
+esphome:
+  name: infinitesp-scheduler-test
+  includes:
+    - scheduler_test_shim.h
+  on_boot:
+    priority: -100
+    then:
+      - lambda: |-
+          id(component_anchor).disable_loop();
+          scheduler_test::run(id(bus_uart));
+
+host:
+  mac_address: "00:11:22:33:44:56"
+
+logger:
+  level: INFO
+
+time:
+  - platform: host
+    id: host_time
+
+uart:
+  id: bus_uart
+  port: /tmp/infinitesp-scheduler-uart
+  baud_rate: 38400
+  data_bits: 8
+  parity: NONE
+  stop_bits: 1
+  rx_buffer_size: 4096
+
+external_components:
+  - source:
+      type: local
+      path: ../../firmware/components
+    components: [infinitesp]
+
+# Makes ESPHome compile the production component. The subclass in the test
+# drives its own hub separately so no scheduled loop can consume a test slot.
+infinitesp:
+  id: component_anchor
+  uart_id: bus_uart
+  sam_address: 0
