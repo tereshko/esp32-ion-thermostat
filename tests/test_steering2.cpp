@@ -253,8 +253,8 @@ TEST(steer2_pair_target_extremes) {
   CHECK_EQ(p.second, 98);
   // Mid-range spot check.
   p = steer_pair(kSteerIdle, 85.0f);
-  CHECK_EQ(p.first, 83);
-  CHECK_EQ(p.second, 87);
+  CHECK_EQ(p.first, 81);
+  CHECK_EQ(p.second, 89);
   p = steer_pair(kSteerHeat, 85.0f);
   CHECK_EQ(p.first, 86);
   CHECK_EQ(p.second, 89);
@@ -301,8 +301,8 @@ TEST(steer2_fractional_target_thresholds_vs_pair) {
   CHECK_EQ(p.first, 74);
   CHECK_EQ(p.second, 77);
   p = steer_pair(kSteerIdle, t);
-  CHECK_EQ(p.first, 71);
-  CHECK_EQ(p.second, 75);
+  CHECK_EQ(p.first, 69);
+  CHECK_EQ(p.second, 77);
   // At 72.4 the pair is built from 72 and the start is at 71.7.
   const float t2 = 72.4f;
   CHECK_EQ(next2(kSteerIdle, t2 - 0.7f, t2), kSteerHeat);

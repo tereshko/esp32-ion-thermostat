@@ -789,42 +789,42 @@ TEST(regr_steer_nan_sensor_never_starts_a_call) {
 TEST(regr_steer_target_rounding_sweep) {
   // lroundf: halves round away from zero. On the exact grid
   // n + 0.5 rounds to n + 1, n + 0.49 rounds to n — checked
-  // where neither band clamp fires (t_i in 52..97); the
+  // where neither band clamp fires (t_i in 54..95); the
   // clamp edges get their own expectations below.
-  for (int n = 52; n <= 96; n++) {
+  for (int n = 54; n <= 94; n++) {
     std::pair<int, int> up = steer_pair(kSteerIdle, n + 0.5f);
-    CHECK_EQ(up.first, n - 1);   // (n+1) - 2
-    CHECK_EQ(up.second, n + 3);  // (n+1) + 2
+    CHECK_EQ(up.first, n - 3);   // (n+1) - 4
+    CHECK_EQ(up.second, n + 5);  // (n+1) + 4
     std::pair<int, int> down = steer_pair(kSteerIdle, n + 0.49f);
-    CHECK_EQ(down.first, n - 2);
-    CHECK_EQ(down.second, n + 2);
+    CHECK_EQ(down.first, n - 4);
+    CHECK_EQ(down.second, n + 4);
   }
   // Clamp edges: the rounding is the same, the clamps pin the
   // pair to the band (low: heat 50 / cool heat+3; high: cool
   // 99 / heat cool-3).
   std::pair<int, int> p;
-  p = steer_pair(kSteerIdle, 50.5f);  // -> 51 -> (49,53) -> (50,53)
+  p = steer_pair(kSteerIdle, 50.5f);  // -> 51 -> (47,55) -> (50,53)
   CHECK_EQ(p.first, 50);
   CHECK_EQ(p.second, 53);
-  p = steer_pair(kSteerIdle, 50.49f);  // -> 50 -> (48,52) -> (50,53)
+  p = steer_pair(kSteerIdle, 50.49f);  // -> 50 -> (46,54) -> (50,53)
   CHECK_EQ(p.first, 50);
   CHECK_EQ(p.second, 53);
-  p = steer_pair(kSteerIdle, 51.5f);  // -> 52 -> (50,54)
-  CHECK_EQ(p.first, 50);
-  CHECK_EQ(p.second, 54);
-  p = steer_pair(kSteerIdle, 51.49f);  // -> 51 -> (49,53) -> (50,53)
+  p = steer_pair(kSteerIdle, 51.5f);  // -> 52 -> (48,56) -> (50,53)
   CHECK_EQ(p.first, 50);
   CHECK_EQ(p.second, 53);
-  p = steer_pair(kSteerIdle, 97.5f);  // -> 98 -> (96,100) -> (96,99)
+  p = steer_pair(kSteerIdle, 51.49f);  // -> 51 -> (47,55) -> (50,53)
+  CHECK_EQ(p.first, 50);
+  CHECK_EQ(p.second, 53);
+  p = steer_pair(kSteerIdle, 97.5f);  // -> 98 -> (94,102) -> (96,99)
   CHECK_EQ(p.first, 96);
   CHECK_EQ(p.second, 99);
-  p = steer_pair(kSteerIdle, 97.49f);  // -> 97 -> (95,99)
-  CHECK_EQ(p.first, 95);
-  CHECK_EQ(p.second, 99);
-  p = steer_pair(kSteerIdle, 98.5f);  // -> 99 -> (97,101) -> (96,99)
+  p = steer_pair(kSteerIdle, 97.49f);  // -> 97 -> (93,101) -> (96,99)
   CHECK_EQ(p.first, 96);
   CHECK_EQ(p.second, 99);
-  p = steer_pair(kSteerIdle, 98.49f);  // -> 98 -> (96,100) -> (96,99)
+  p = steer_pair(kSteerIdle, 98.5f);  // -> 99 -> (95,103) -> (96,99)
+  CHECK_EQ(p.first, 96);
+  CHECK_EQ(p.second, 99);
+  p = steer_pair(kSteerIdle, 98.49f);  // -> 98 -> (94,102) -> (96,99)
   CHECK_EQ(p.first, 96);
   CHECK_EQ(p.second, 99);
 }

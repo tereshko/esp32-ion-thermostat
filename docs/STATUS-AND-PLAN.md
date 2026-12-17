@@ -743,17 +743,33 @@ the minimum legal separation and is never a second goal.
 (3) The phase-5 feedback/episode law is replaced by the
 owner's own on/off law, in his numbers: HEAT — sensor
 <= target − 0.7 °F starts a call (wall heat byte = target + 1);
-sensor >= target − 0.3 °F stops it (heat byte = target − 2;
+sensor >= target − 0.3 °F stops it (heat byte = target − 4;
 the furnace's ~2 min blower tail carries the room the rest of
 the way). COOL mirrors (+0.7 / +0.3, bytes target − 1 /
-target + 2). Idle pair = target − 2 / target + 2. The pair is
+target + 4). Idle pair = target − 4 / target + 4. The pair is
 a pure function of (state, target); call state lives in RAM
 and adopts equipment-started calls under sensor-side guards
 so a just-stopped call cannot re-adopt itself. The
 Anticipation % setting is retired with the old law (hidden
 behind the flag). Manual setpoint numbers are unchanged and
 remain the control whenever the nursery switch is off.
-*(2026-12-01.)* Switch-off addendum (owner, 2026-12-10):
+*(2026-12-01.)* Idle-pair addendum (owner, 2026-12-17): the
+stop used to park heat at target − 2 (70 at target 72). On the
+night of 2026-12-17 the nursery reached its target and the law
+went idle, but the gas kept burning: the wall calls heat while
+its corridor sensor sits below the heat byte, and the corridor
+was below 70. The target − 2 park only ends the call if the
+corridor is already at or above it — the blower-tail note
+assumed that. The idle pair is now target − 4 / target + 4
+(68/76 at target 72), so a stop drops the wall setpoint below
+the corridor temperature and the call ends for sure. Pinned by
+`tests/test_steering.cpp` (`steer_pair_table`,
+`steer_pair_target_rounding`,
+`steer_pair_idle_drops_below_corridor`). The adoption boundary
+in `steer_next_state` (stored heat > target − 2) is
+deliberately unchanged: a stopped call parks at target − 4,
+below it, so the blower tail still cannot re-adopt.
+Switch-off addendum (owner, 2026-12-10):
 turning the nursery switch OFF resets the manual setpoint(s)
 from the nursery target, mode-aware — the heat/cool pair gap
 is an Auto-mode concept, so Heat mode writes heat = target

@@ -430,10 +430,13 @@ node build; `firmware/home-assistant.yaml` is its HA package.
   `docs/STATUS-AND-PLAN.md`): the owner's two-state on/off law on
   the BLE nursery sensor, evaluated every 30 s. HEAT — sensor ≤
   target − 0.7 °F starts a call (wall heat byte = target + 1);
-  sensor ≥ target − 0.3 °F stops it (heat byte = target − 2; the
+  sensor ≥ target − 0.3 °F stops it (heat byte = target − 4; the
   furnace's ~2 min blower tail carries the room the rest of the
-  way). COOL mirrors (+0.7 / +0.3, bytes target − 1 / target + 2).
-  Idle pair = target − 2 / target + 2. The 0.7 / 0.3 offsets are
+  way). COOL mirrors (+0.7 / +0.3, bytes target − 1 / target + 4).
+  Idle pair = target − 4 / target + 4: the stop drops the wall
+  setpoint below the corridor temperature so the wall's call ends
+  for sure (owner, 2026-12-17 — the old −2 park kept the gas
+  burning when the corridor sat below 70). The 0.7 / 0.3 offsets are
   two HA numbers since PR #29 ("Nursery On/Off Offset °F",
   defaults 0.7 / 0.3; a set that would invert the hysteresis is
   rejected). Inert when the sensor is stale (>900 s) — no writes

@@ -70,12 +70,14 @@ TEST(steer_adoption_cool_from_compressor) {
 TEST(steer_adoption_heat_from_blower) {
   const float t = 73.0f;
   // Blower turning, compressor off, sensor below the stop
-  // threshold, stored heat byte above its park (t_i - 2 = 71):
+  // threshold, stored heat byte above target - 2 (71):
   // adopt the heat call.
   CHECK_EQ(steer_next_state(kSteerIdle, t - 0.5f, t, 0, 800, 74), kSteerHeat);
   CHECK_EQ(steer_next_state(kSteerIdle, t - 0.5f, t, 0, 800, 72), kSteerHeat);
-  // Stored byte AT its park: this is the blower tail of a call
-  // the law itself just stopped — no re-adoption.
+  // Stored byte AT target - 2: below the adoption boundary,
+  // so no adoption. A call the law itself just stopped parks
+  // lower still (target - 4, the idle pair), so its blower
+  // tail cannot re-adopt it either.
   CHECK_EQ(steer_next_state(kSteerIdle, t - 0.5f, t, 0, 800, 71), kSteerIdle);
   // Blower unknown or still: no adoption.
   CHECK_EQ(steer_next_state(kSteerIdle, t - 0.5f, t, 0, -1, 74), kSteerIdle);
@@ -91,8 +93,8 @@ TEST(steer_adoption_heat_from_blower) {
 TEST(steer_pair_table) {
   std::pair<int, int> p;
   p = steer_pair(kSteerIdle, 73.0f);
-  CHECK_EQ(p.first, 71);
-  CHECK_EQ(p.second, 75);
+  CHECK_EQ(p.first, 69);
+  CHECK_EQ(p.second, 77);
   p = steer_pair(kSteerHeat, 73.0f);
   CHECK_EQ(p.first, 74);
   CHECK_EQ(p.second, 77);
@@ -104,14 +106,26 @@ TEST(steer_pair_table) {
 TEST(steer_pair_target_rounding) {
   // The pair works on lroundf(target): halves round away from 0.
   std::pair<int, int> p = steer_pair(kSteerIdle, 73.5f);
-  CHECK_EQ(p.first, 72);
-  CHECK_EQ(p.second, 76);
+  CHECK_EQ(p.first, 70);
+  CHECK_EQ(p.second, 78);
   p = steer_pair(kSteerIdle, 73.4f);
-  CHECK_EQ(p.first, 71);
-  CHECK_EQ(p.second, 75);
+  CHECK_EQ(p.first, 69);
+  CHECK_EQ(p.second, 77);
   p = steer_pair(kSteerIdle, 72.5f);
-  CHECK_EQ(p.first, 71);
-  CHECK_EQ(p.second, 75);
+  CHECK_EQ(p.first, 69);
+  CHECK_EQ(p.second, 77);
+}
+
+TEST(steer_pair_idle_drops_below_corridor) {
+  // Owner, 2026-12-17 night: at target 72 the old idle pair
+  // (70, 74) did not stop the gas — the wall keeps calling
+  // heat while its corridor sensor sits below the heat byte,
+  // and the corridor was below 70. The idle pair must park
+  // the heat byte below the corridor temperature, so a stop
+  // ends the wall's call for sure: target - 4 / target + 4.
+  std::pair<int, int> p = steer_pair(kSteerIdle, 72.0f);
+  CHECK_EQ(p.first, 68);
+  CHECK_EQ(p.second, 76);
 }
 
 TEST(steer_pair_edge_clamps) {

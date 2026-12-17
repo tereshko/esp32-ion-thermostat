@@ -296,7 +296,7 @@ Rules for future edits:
   entity's last-updated time when heat does not start.
 - **The manual pair is the law's output, not just an input.** While
   Nursery Temperature Control is on, the 30 s tick rewrites the
-  manual heat/cool pair (idle target−2/target+2, heat call
+  manual heat/cool pair (idle target−4/target+4, heat call
   target+1/target+4, cool call target−4/target−1). Hand-editing a
   manual number while the switch is on is overwritten at the next
   tick if the law's pair differs.
