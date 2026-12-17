@@ -63,7 +63,7 @@ Entity ids the package expects on the node side (check at install):
 
 - Numbers: the ten profile setpoints ("Home/Away/Sleep/Wake/Manual
   Heat Setpoint °F" and "… Cool Setpoint °F"), "Room Target °F",
-  "Anticipation %", "Fan Minutes Per Hour", "Dead-man Hours", and
+  "Fan Minutes Per Hour", "Dead-man Hours", and
   **"HA Heartbeat"** — a template number, min 0 / max 2,000,000,000 /
   step 1, mode box, `restore_value: false` (it reads 0 = "never
   received" after every reboot, by design).
@@ -158,9 +158,8 @@ Entity ids the package expects on the node side (check at install):
 
 ## Settings defaults and steering clamps (code values)
 
-- "Room Target °F": default 72, range 60–80. "Anticipation %":
-  default 80, range 50–95. "Fan Minutes Per Hour": default 15,
-  range 5–60.
+- "Room Target °F": default 72, range 60–80. "Fan Minutes Per Hour":
+  default 15, range 5–60.
 - After the ±6 °F steering step, the desired pair is clamped into
   the corridors heat 60–80 / cool 68–86 before the write-core sees
   it. The ten profile numbers' boot placeholders: Home 68/76,
@@ -259,9 +258,6 @@ cadence.
 - **Bus-online timeout:** the hub considers the bus offline after
   30 s without a thermostat frame (`bus_online`); the write-core's
   60 s bus-health guard is the stricter of the two.
-- **Anticipation episodes:** an episode closes when the room sensor
-  is within ±0.7 °F of its target with desired == stored; an episode
-  whose total span is under 0.3 °F is voided as settled noise.
 - **Fan circulation accounting** runs on UTC hour boundaries, not
   local time — near a DST change the "hour" can be 59/61 minutes of
   wall-clock time.

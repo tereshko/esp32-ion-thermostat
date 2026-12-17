@@ -81,9 +81,8 @@ stored bytes, not a live bus re-read on demand.
 | `number.diy_thermostat_nursery_target_f` | 60–80 °F, default 72 | Nursery target (D12). The single target the steering law holds at the Room 1 sensor. `restore_value: true`. |
 | `number.diy_thermostat_nursery_on_offset_f` | 0.1–1.5 °F, default 0.7 | Heat starts at target − on; cool mirrors at target + on (PR #29). |
 | `number.diy_thermostat_nursery_off_offset_f` | 0.1–1.0 °F, default 0.3 | Heat stops at target − off; cool mirrors at target + off (PR #29). On must stay strictly above off: a set that would invert the hysteresis is rejected with a warning and the number keeps its old value. |
-| `number.diy_thermostat_anticipation_pct` | 50–95 %, default 80 | Hidden while automations are off (`internal: ${automations_internal}`). |
 | `number.diy_thermostat_fan_minutes_per_hour` | 5–60, default 15 | Circulation budget, minutes per hour (call minutes credited). Hidden while automations are off. |
-| `number.diy_thermostat_ha_heartbeat` | 0–2,000,000,000, step 1 | HA writes the current epoch every 5 min. The node measures elapsed time from local receipt using its monotonic clock. Zero clears the heartbeat, and every reboot starts unarmed. Hidden while automations are off. |
+| `number.diy_thermostat_ha_heartbeat` | 0–2,000,000,000, step 1 | HA writes the current epoch every 5 min. The node measures elapsed time from local receipt using its monotonic clock. Zero clears the heartbeat, and every reboot starts unarmed. Never hidden: the HA heartbeat automation must be able to write it even while automations are off. |
 | `number.diy_thermostat_deadman_hours` | 1–24 h, default 6 | Dead-man limit. Hidden while automations are off. |
 
 ### Select and switches

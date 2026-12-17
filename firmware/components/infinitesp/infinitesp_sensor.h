@@ -69,6 +69,11 @@ class InfinitESPSensor : public sensor::Sensor, public InfinitESPEntity {
   bool fault_sig_valid_{false};
   uint32_t fault_last_sig_{0};
   bool fault_drop_published_{false};  // NAN published once per session on drop
+  bool fault_retry_{false};  // publish deferred (time source unsynced); retry on next update
+  // NAN already published for the current bus-offline episode (see
+  // nan_when_bus_offline_); cleared when the bus comes back.
+  bool bus_offline_nan_{false};
+  bool nan_when_bus_offline_() const;
 };
 
 }  // namespace infinitesp

@@ -37,6 +37,7 @@ class InfinitESPDateTime : public datetime::TimeEntity, public InfinitESPEntity 
 
  protected:
   uint32_t readback_holdoff_ms_{0};
+  bool readback_holdoff_armed_{false};  // holdoff deadline is valid (signed wrap-safe compare)
   bool published_{false};
   uint8_t last_hour_{0xFF};
   uint8_t last_minute_{0xFF};

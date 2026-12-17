@@ -41,6 +41,9 @@ class InfinitESPNumber : public number::Number, public InfinitESPEntity {
 
  protected:
   uint32_t readback_holdoff_ms_{0};
+  bool readback_holdoff_armed_{false};  // holdoff deadline is valid (signed wrap-safe compare)
+  // True while a set is settling; disarms the holdoff once it has expired.
+  bool readback_holdoff_active_();
   float last_published_{NAN};
   NumberType number_type_{NUMBER_HOLD_MINUTES};
 };

@@ -32,10 +32,17 @@ void InfinitESPDateTime::control(const datetime::TimeCall &call) {
   // Let the adoption land before readback republishes (a poll observing the
   // pre-write state would briefly fling the entity back to the old end).
   this->readback_holdoff_ms_ = millis() + 10000;
+  this->readback_holdoff_armed_ = true;
   uint16_t end_min = (now_min + delta) % 1440;
   this->hour_ = end_min / 60;
   this->minute_ = end_min % 60;
   this->second_ = 0;
+  // Follow the optimistic publish (see InfinitESPNumber::control): if the
+  // write is lost and the bus still serves the old end, the readback differs
+  // from this and republishes the correction instead of deduping it away.
+  this->published_ = true;
+  this->last_hour_ = this->hour_;
+  this->last_minute_ = this->minute_;
   this->publish_state();
 }
 
@@ -45,8 +52,11 @@ void InfinitESPDateTime::control(const datetime::TimeCall &call) {
 void InfinitESPDateTime::on_register_update(uint8_t device_addr, uint16_t register_key) {
   if (register_key != REG_SAM_ZONES && register_key != REG_SAM_STATE)
     return;
-  if (millis() < this->readback_holdoff_ms_)
-    return;  // a set is settling; don't fight the UI value
+  if (this->readback_holdoff_armed_) {
+    if ((int32_t) (millis() - this->readback_holdoff_ms_) < 0)
+      return;  // a set is settling; don't fight the UI value
+    this->readback_holdoff_armed_ = false;  // expired; also keeps the signed compare wrap-safe
+  }
   auto *state = parent_->get_register(parent_->get_sam_address(), REG_SAM_STATE);
   if (!state || state->size() < REG3B02_MINUTES + 2)
     return;

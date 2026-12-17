@@ -1,4 +1,5 @@
 #include "infinitesp_cover.h"
+#include <algorithm>
 
 namespace esphome {
 namespace infinitesp {
@@ -57,7 +58,9 @@ void InfinitESPCover::on_register_update(uint8_t device_addr, uint16_t register_
   uint8_t byte_idx = parent_->zc_system_byte_for_zone_(zone_);
   if (byte_idx >= data->size())
     return;
-  uint8_t new_step = data->at(byte_idx);
+  // Clamp: the hub's zone_damper_open treats any non-zero byte as open, so a
+  // byte above 0x0F (0xFF filler) reads as fully open instead of position > 1.
+  uint8_t new_step = std::min<uint8_t>(data->at(byte_idx), 15);
   if (new_step == last_step_)
     return;  // same step we last acted on — nothing to do
   last_step_ = new_step;

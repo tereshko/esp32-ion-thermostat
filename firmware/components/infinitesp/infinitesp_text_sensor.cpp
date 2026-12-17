@@ -445,14 +445,15 @@ void InfinitESPTextSensor::on_register_update(uint8_t device_addr, uint16_t regi
 
     // Week → approximate month (midpoint of week)
     static const uint16_t month_cumulative[] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+    // day_of_year is a 0-based offset from Jan 1, so compare against the
+    // leap-adjusted month start offsets (March onward shifts by one day).
     uint16_t day_of_year = (week - 1) * 7 + 3;  // midpoint of the week
     bool leap = (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
-    if (leap && day_of_year > 59) day_of_year++;  // shift past Feb 29
     const char *month_names[] = {"January", "February", "March", "April", "May", "June",
                                  "July", "August", "September", "October", "November", "December"};
     uint8_t month = 0;
     for (uint8_t m = 1; m < 12; m++) {
-      if (day_of_year < month_cumulative[m])
+      if (day_of_year < month_cumulative[m] + ((leap && m >= 2) ? 1 : 0))
         break;
       month = m;
     }

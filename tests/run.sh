@@ -22,6 +22,7 @@ mkdir -p build
   test_deadman_heartbeat.cpp \
   test_write_guards.cpp \
   test_core_fixes.cpp \
+  test_core_review_2026_12_17.cpp \
   test_rmw_validation.cpp \
   test_log_ring.cpp \
   test_emulated_bus.cpp \

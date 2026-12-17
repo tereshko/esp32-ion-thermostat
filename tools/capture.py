@@ -7,11 +7,14 @@ is exactly what happens while the furnace breaker is off).
 
 Usage:
     python capture.py coldstart
-    -> saves coldstart-2026-10-28-143000.jsonl next to this script
+    -> saves coldstart-20261028-143000.jsonl in the current directory
 Stop with Ctrl+C; the .jsonl file is the capture.
 
-Note: the client flushes per chunk — a 0 KB capture file means the
-stream never started in that run, not that buffered data was lost.
+Note: only complete lines are written, flushed per received chunk — a 0 KB
+capture file means the stream never started in that run, not that buffered
+data was lost. A half-received line at a disconnect is dropped (never
+spliced onto the next connection's first line), so every line in the file
+is a whole JSON record.
 """
 
 import socket
@@ -36,14 +39,20 @@ def main() -> None:
                 sock = socket.create_connection((HOST, PORT), timeout=10)
                 print("Connected. Waiting for bus traffic.")
                 sock.settimeout(None)
+                partial = b""  # trailing half line of this connection only
                 while True:
                     data = sock.recv(4096)
                     if not data:
                         raise ConnectionError("stream closed")
-                    f.write(data)
+                    data = partial + data
+                    cut = data.rfind(b"\n") + 1
+                    complete, partial = data[:cut], data[cut:]
+                    if not complete:
+                        continue
+                    f.write(complete)
                     f.flush()
-                    lines += data.count(b"\n")
-                    sys.stdout.write(data.decode(errors="replace"))
+                    lines += complete.count(b"\n")
+                    sys.stdout.write(complete.decode(errors="replace"))
                     sys.stdout.flush()
             except KeyboardInterrupt:
                 print(f"\nStopped. {lines} lines saved to {fname}")

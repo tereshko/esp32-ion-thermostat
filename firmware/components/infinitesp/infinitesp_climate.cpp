@@ -65,7 +65,33 @@ climate::ClimateTraits InfinitESPClimate::traits() {
 }
 
 void InfinitESPClimate::control(const climate::ClimateCall &call) {
-  if (call.get_mode().has_value()) {
+  // The hub setters return void and refuse silently without SAM or the cached
+  // 3B02/3B03 row (and apply_activity without the zone's comfort row). Gate
+  // each optimistic state change on the same preconditions so HA is not told
+  // about a write the bus never saw.
+  auto sam_cached = [this](uint16_t reg, size_t min_size) {
+    if (!parent_->sam_enabled())
+      return false;
+    auto *d = parent_->get_register(parent_->get_sam_address(), reg);
+    return d != nullptr && d->size() >= min_size;
+  };
+  const bool state_ok = sam_cached(REG_SAM_STATE, REG3B02_SIZE);
+  const bool zones_ok = sam_cached(REG_SAM_ZONES, REG3B03_SIZE);
+  auto activity_ok = [this, zones_ok](uint8_t activity) {
+    if (!zones_ok)
+      return false;
+    auto *row = parent_->get_register(ADDR_THERMOSTAT, comfort_reg_for_zone(zone_));
+    return row != nullptr && row->size() >= (size_t) (activity + 1) * COMFORT_ENTRY_SIZE;
+  };
+  if ((call.get_mode().has_value() && !state_ok) ||
+      ((call.get_target_temperature().has_value() || call.get_target_temperature_low().has_value() ||
+        call.get_target_temperature_high().has_value() || call.get_fan_mode().has_value() ||
+        call.get_preset().has_value() || call.has_custom_preset()) && !zones_ok)) {
+    ESP_LOGW("InfinitESP", "Zone %d: command not written (SAM off or bus cache not ready); state unchanged",
+             zone_);
+  }
+
+  if (call.get_mode().has_value() && state_ok) {
     this->mode = call.get_mode().value();
     auto mode = call.get_mode().value();
     uint8_t sys = SYSMODE_OFF;
@@ -83,12 +109,6 @@ void InfinitESPClimate::control(const climate::ClimateCall &call) {
 
   // Handle setpoint changes. HA sends target_temperature in heat/cool modes,
   // target_temperature_low/high in heat_cool mode.
-  // Half-degree dispatch (issue #49): a fractional target in °C bus mode goes
-  // through the comfort-row MANUAL write (write_manual_row_half) before the
-  // usual 3B03 write, which carries the rounded value — the same two-step
-  // shape as a wall edit. Whole-degree targets and °F mode keep the proven
-  // 3B03-only path; row-less installs (UID01/UIZ) fall back automatically
-  // (write_manual_row_half returns false).
   // Half-degree dispatch (issue #49, live-verified recipe 2026-10-13): a
   // fractional target in °C bus mode reaches the zone through its comfort-row
   // MANUAL entry — row-only while a hold is active, or rounded 3B03 + deferred
@@ -98,7 +118,7 @@ void InfinitESPClimate::control(const climate::ClimateCall &call) {
   auto half_path = [this](bool is_heat, float target_c) {
     return parent_->command_setpoint_half(zone_, is_heat, target_c);
   };
-  if (call.get_target_temperature().has_value()) {
+  if (call.get_target_temperature().has_value() && zones_ok) {
     float target_c = call.get_target_temperature().value();
     uint8_t target_bus = parent_->celsius_to_setpoint(target_c);
     if (this->mode == climate::CLIMATE_MODE_HEAT) {
@@ -118,7 +138,7 @@ void InfinitESPClimate::control(const climate::ClimateCall &call) {
       this->target_temperature_high = target_c;
     set_pending_setpoint_(heat_sp_, cool_sp_);
   }
-  if (call.get_target_temperature_low().has_value()) {
+  if (call.get_target_temperature_low().has_value() && zones_ok) {
     float target_c = call.get_target_temperature_low().value();
     uint8_t target_bus = parent_->celsius_to_setpoint(target_c);
     heat_sp_ = target_bus;
@@ -128,7 +148,7 @@ void InfinitESPClimate::control(const climate::ClimateCall &call) {
     set_pending_setpoint_(heat_sp_, cool_sp_);
   }
 
-  if (call.get_target_temperature_high().has_value()) {
+  if (call.get_target_temperature_high().has_value() && zones_ok) {
     float target_c = call.get_target_temperature_high().value();
     uint8_t target_bus = parent_->celsius_to_setpoint(target_c);
     cool_sp_ = target_bus;
@@ -138,7 +158,7 @@ void InfinitESPClimate::control(const climate::ClimateCall &call) {
     set_pending_setpoint_(heat_sp_, cool_sp_);
   }
 
-  if (call.get_fan_mode().has_value()) {
+  if (call.get_fan_mode().has_value() && zones_ok) {
     this->fan_mode = call.get_fan_mode().value();
     auto fan = call.get_fan_mode().value();
     uint8_t fm = FAN_AUTO;
@@ -158,18 +178,24 @@ void InfinitESPClimate::control(const climate::ClimateCall &call) {
     auto preset = call.get_preset().value();
     switch (preset) {
       case climate::CLIMATE_PRESET_HOME:
+        if (!activity_ok(COMFORT_HOME))
+          break;
         parent_->apply_activity(zone_, COMFORT_HOME, InfinitESPComponent::HOLD_PERMANENT);
         this->set_preset_(preset);
         hold_duration_ = InfinitESPComponent::HOLD_PERMANENT;
         last_activity_ = COMFORT_HOME;
         break;
       case climate::CLIMATE_PRESET_AWAY:
+        if (!activity_ok(COMFORT_AWAY))
+          break;
         parent_->apply_activity(zone_, COMFORT_AWAY, InfinitESPComponent::HOLD_PERMANENT);
         this->set_preset_(preset);
         hold_duration_ = InfinitESPComponent::HOLD_PERMANENT;
         last_activity_ = COMFORT_AWAY;
         break;
       case climate::CLIMATE_PRESET_SLEEP:
+        if (!activity_ok(COMFORT_SLEEP))
+          break;
         parent_->apply_activity(zone_, COMFORT_SLEEP, InfinitESPComponent::HOLD_PERMANENT);
         this->set_preset_(preset);
         hold_duration_ = InfinitESPComponent::HOLD_PERMANENT;
@@ -197,27 +223,30 @@ void InfinitESPClimate::control(const climate::ClimateCall &call) {
   if (call.has_custom_preset()) {
     auto custom = call.get_custom_preset();
     if (custom == PRESET_SCHEDULE) {
-      // Cancel hold — resume schedule
-      parent_->set_zone_hold(zone_, 0, "preset");
-      hold_duration_ = 0;
-      last_activity_ = NO_ACTIVITY;
-      this->set_custom_preset_(PRESET_SCHEDULE);
-      ESP_LOGI("InfinitESP", "Zone %d: preset PER SCHEDULE → cancel hold", zone_);
+      if (zones_ok) {
+        // Cancel hold — resume schedule
+        parent_->set_zone_hold(zone_, 0, "preset");
+        hold_duration_ = 0;
+        last_activity_ = NO_ACTIVITY;
+        this->set_custom_preset_(PRESET_SCHEDULE);
+        ESP_LOGI("InfinitESP", "Zone %d: preset PER SCHEDULE → cancel hold", zone_);
+      }
     } else if (custom == PRESET_WAKE) {
-      parent_->apply_activity(zone_, COMFORT_WAKE, InfinitESPComponent::HOLD_PERMANENT);
-      hold_duration_ = InfinitESPComponent::HOLD_PERMANENT;
-      last_activity_ = COMFORT_WAKE;
-      this->set_custom_preset_(PRESET_WAKE);
-      ESP_LOGI("InfinitESP", "Zone %d: preset WAKE → permanent hold", zone_);
+      if (activity_ok(COMFORT_WAKE)) {
+        parent_->apply_activity(zone_, COMFORT_WAKE, InfinitESPComponent::HOLD_PERMANENT);
+        hold_duration_ = InfinitESPComponent::HOLD_PERMANENT;
+        last_activity_ = COMFORT_WAKE;
+        this->set_custom_preset_(PRESET_WAKE);
+        ESP_LOGI("InfinitESP", "Zone %d: preset WAKE → permanent hold", zone_);
+      }
     } else if (custom == PRESET_VACATION) {
       // Vacation is reported FROM the bus (setpoint-override detection below)
       // and armed/cleared via a duration, which a preset cannot supply — the
-      // same read-only contract as Hold Timer/Indefinitely. Point users at the
-      // Vacation Hours number entity (or ASCII VACHOURS!); the detected state
+      // same read-only contract as Hold Timer/Indefinitely. The detected state
       // reasserts on the next bus poll.
       ESP_LOGW("InfinitESP",
-               "Zone %d: arming Vacation needs a duration — set the Vacation Hours number "
-               "(or VACHOURS! on the ASCII port) instead",
+               "Zone %d: arming Vacation needs a duration, which a preset cannot supply "
+               "(the Vacation Hours number is no longer auto-created); Vacation is detected from the bus only",
                zone_);
     }
     // Hold Timer and Hold Indefinitely are read-only states set from bus data.
@@ -421,7 +450,7 @@ void InfinitESPClimate::on_register_update(uint8_t device_addr, uint16_t registe
       //   First boot (sys_mode_==0xFF): covered by the !=AUTO branch; best-guess
       //   that self-corrects at the next idle frame.
       bool can_update_mode = false;
-      if (pending_mode_active_ && millis() < pending_mode_until_ms_) {
+      if (pending_mode_active_ && (int32_t) (millis() - pending_mode_until_ms_) < 0) {
         // Hold the commanded mode: the bus hasn't confirmed it yet, and a stale
         // AUTO-direction nibble (stage>0) would otherwise revert it via the
         // AUTO-trust branch below. sys_mode_ already == pending_mode_. Window
@@ -476,7 +505,7 @@ void InfinitESPClimate::on_register_update(uint8_t device_addr, uint16_t registe
 
       // Pending setpoint overlay: after a write, suppress stale poll data
       // for a window to prevent HA snapback while the thermostat processes the change.
-      if (pending_active_ && millis() < pending_until_ms_) {
+      if (pending_active_ && (int32_t) (millis() - pending_until_ms_) < 0) {
         if (new_heat != pending_heat_)
           new_heat = pending_heat_;
         if (new_cool != pending_cool_)

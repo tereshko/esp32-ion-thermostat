@@ -14,6 +14,15 @@ static const char *const FAN_MODES[] = {"auto", "low", "med", "high"};
 static const uint8_t DISPLAYED_ZONE_MIN = 1;
 static const uint8_t DISPLAYED_ZONE_MAX = 8;
 
+// The hub setters return void and refuse silently without SAM or the cached
+// 3B02/3B03 row; control() publishes only when the write can have been issued.
+static bool sam_row_cached(InfinitESPComponent *parent, uint16_t reg, size_t min_size) {
+  if (!parent->sam_enabled())
+    return false;
+  auto *data = parent->get_register(parent->get_sam_address(), reg);
+  return data != nullptr && data->size() >= min_size;
+}
+
 void InfinitESPSelect::control(const std::string &value) {
   if (select_type_ == "system_mode") {
     // Map string back to SYSMODE_* constant
@@ -24,11 +33,22 @@ void InfinitESPSelect::control(const std::string &value) {
         break;
       }
     }
+    if (!sam_row_cached(parent_, REG_SAM_STATE, REG3B02_SIZE) ||
+        ((mode == SYSMODE_EHEAT || mode == SYSMODE_HEATPUMP) && !parent_->heat_source_modes_enabled())) {
+      ESP_LOGW("InfinitESP", "System mode '%s' not written (SAM off, no cached 3B02, or mode disabled)",
+               value.c_str());
+      return;  // publish nothing: the bus will not follow
+    }
     parent_->set_system_mode(mode);
     current_mode_ = mode;
   } else if (select_type_ == "fan_mode") {
     for (uint8_t i = 0; i < 4; i++) {
       if (value == FAN_MODES[i]) {
+        if (!sam_row_cached(parent_, REG_SAM_ZONES, REG3B03_SIZE)) {
+          ESP_LOGW("InfinitESP", "Zone %u fan '%s' not written (SAM off or no cached 3B03)", zone_,
+                   value.c_str());
+          return;  // publish nothing: the bus will not follow
+        }
         parent_->set_zone_fan(zone_, i);
         current_mode_ = i;
         break;
@@ -38,6 +58,10 @@ void InfinitESPSelect::control(const std::string &value) {
     long zone = strtol(value.c_str(), nullptr, 10);
     if (zone < DISPLAYED_ZONE_MIN || zone > DISPLAYED_ZONE_MAX)
       return;  // not one of our options; publish nothing
+    if (!sam_row_cached(parent_, REG_SAM_STATE, REG3B02_SIZE)) {
+      ESP_LOGW("InfinitESP", "Displayed zone %ld not written (SAM off or no cached 3B02)", zone);
+      return;  // publish nothing: the bus will not follow
+    }
     parent_->set_displayed_zone((uint8_t) zone);
     current_mode_ = (uint8_t) zone;
   }
