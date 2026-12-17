@@ -1316,6 +1316,15 @@ interval:
           int target = (int) id(fan_minutes).state;
           bool gates = id(automations_enabled) && id(fan_circ_switch).state && id(fan_enable_switch).state;
           bool owned = id(fan_we_set_it);
+          // Stranded ownership: we think the LOW is ours, nothing is
+          // pending, yet the wall serves AUTO - our LOW never landed
+          // (or was undone). Drop the claim so the machine re-decides
+          // from AUTO and re-issues the start if the window is open.
+          if (owned && id(circ_pending_action) == 0 && fan == infinitesp_core::kFanAuto) {
+            ESP_LOGI(TAG, "circulation: owned LOW is not on the wall (manual fan AUTO) - ownership cleared, re-deciding from AUTO");
+            id(fan_we_set_it) = false;
+            owned = false;
+          }
           // Call detection is asymmetric: while we own the byte
           // the blower turns on OUR Low, so only the compressor
           // proves a call; while we don't, a turning blower on
@@ -1326,10 +1335,13 @@ interval:
           // ran. (A heat call that starts while our Low is on
           // the byte is indistinguishable from our own
           // circulation by these signals and counts as ran -
-          // bounded by the target and benign, see above.)
+          // bounded by the target and benign, see above.) A minute
+          // counts as ran only while the served byte really is our
+          // LOW: ownership of a byte that is not LOW circulates
+          // nothing and must not be credited.
           if (call_active) {
             if (id(circ_credit_min) < 60) id(circ_credit_min)++;
-          } else if (owned) {
+          } else if (owned && fan == infinitesp_core::kFanLow) {
             if (id(circ_ran_min) < 60) id(circ_ran_min)++;
           }
           int have = id(circ_credit_min) + id(circ_ran_min);

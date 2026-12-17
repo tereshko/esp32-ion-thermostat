@@ -176,4 +176,30 @@ TEST(circulation_yaml_timed_out_stop_retries_without_releasing) {
   CHECK_EQ(env.circ_pending_action, 2);
   CHECK(env.fan_we_set_it);
 }
+
+TEST(circulation_yaml_owned_but_wall_serves_auto_clears_and_restarts) {
+  Tick env;
+  env.hub.reply(kFanAuto);
+  env.fan_we_set_it = true;  // Restored from flash, but our LOW is not on the wall.
+  env.run();
+  CHECK(!env.fan_we_set_it);
+  CHECK_EQ(env.circ_ran_min, 0);
+  CHECK(env.hub.requests == std::vector<uint8_t>({kFanLow}));
+  CHECK_EQ(env.circ_pending_action, 1);
+}
+
+TEST(circulation_yaml_ran_minute_counts_only_while_byte_is_low) {
+  Tick low;
+  low.hub.reply(kFanLow);
+  low.fan_we_set_it = true;
+  low.run();
+  CHECK_EQ(low.circ_ran_min, 1);
+
+  Tick high;
+  high.hub.reply(kFanHigh);  // The user raised the fan; the owned flag is stale.
+  high.fan_we_set_it = true;
+  high.run();
+  CHECK_EQ(high.circ_ran_min, 0);
+  CHECK(high.fan_we_set_it);  // Still owed; released when the window closes.
+}
 }  // namespace

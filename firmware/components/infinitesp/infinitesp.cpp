@@ -724,9 +724,10 @@ void InfinitESPComponent::loop() {
   // poll pause while a scan runs so 0x93-seat frames are unambiguous.
   // Same-iteration gate as the pollers: no REG?/REG! TX right behind a poll or
   // a write drain that already used the bus this iteration.
-  if (!discovery_holdoff && bus_idle_ms > 50 && !fast_poll_sent && !retransmit_sent && !tstat_slow_sent &&
-      !odu_sent && !disc_sent && !metric_sent)
-    diag_service_(now, bus_idle_ms);
+  // Timeouts and scan bookkeeping run every loop; only the TX is gated.
+  const bool diag_tx_ok = !discovery_holdoff && bus_idle_ms > 50 && !fast_poll_sent && !retransmit_sent &&
+                          !tstat_slow_sent && !odu_sent && !disc_sent && !metric_sent;
+  diag_service_(now, diag_tx_ok);
 
   // ZC sensor staleness fallback: check every 10s
   if (zc_enabled() && (now - last_zc_sensor_check_ > 10000)) {
@@ -994,7 +995,6 @@ void InfinitESPComponent::dispatch_frame_(uint16_t frame_len) {
   bool own_poll_matched = false;
   uint32_t poll_tx_seq = 0;
   if (!diag_claimed && current_frame_.func == FUNC_REPLY && to_us) {
-    diag_reply_received_++;
     if (current_frame_.payload.size() >= 3) {
       uint16_t reply_reg = (current_frame_.payload[1] << 8) | current_frame_.payload[2];
       // Retain most-recent matching for the other telemetry registers.
@@ -1009,6 +1009,7 @@ void InfinitESPComponent::dispatch_frame_(uint16_t frame_len) {
           uint8_t mdest = fwd->dest;
           uint16_t mreg = fwd->reg_key;
           pending_polls_.erase(fwd);
+          diag_reply_received_++;  // only a reply that closes a pending poll
           // Any reply resets that pair's no-reply miss count.
           reset_poll_misses_(mdest, mreg);
           own_poll_matched = rtt <= POLL_REPLY_TIMEOUT_MS;
@@ -1586,8 +1587,15 @@ void InfinitESPComponent::handle_reply_(bool own_poll_matched, uint32_t poll_tx_
     store_register_(current_frame_.src, reg_key, data);
     if (current_frame_.src == ADDR_THERMOSTAT && guarded_row(reg_key))
       guarded_write_bases_[reg_key].observe(data);
-    if (current_frame_.src == ADDR_THERMOSTAT && reg_key == comfort_reg_for_zone(1))
-      comfort_readback_.observe(data, bus_uses_celsius());
+    const bool comfort_reply = current_frame_.src == ADDR_THERMOSTAT && reg_key == comfort_reg_for_zone(1);
+    const bool judges_comfort_write = comfort_reply && comfort_verify_pending_ && comfort_verify_sent_ &&
+        own_poll_matched && infinitesp_core::poll_after_write(poll_tx_seq, comfort_verify_tx_seq_);
+    const bool confirms_comfort_write = judges_comfort_write &&
+        infinitesp_core::comfort_row_valid_for_rmw(data) == infinitesp_core::RowValidation::kOk &&
+        infinitesp_core::comfort_entry_matches(data, comfort_verify_row_, comfort_verify_activity_,
+                                              comfort_verify_mask_);
+    if (comfort_reply)
+      comfort_readback_.observe(data, bus_uses_celsius(), confirms_comfort_write);
 
     // Post-write verification (R2): this dialect has no write ACK, so the
     // first real comfort-row reply after a SENT write is compared
@@ -1605,18 +1613,13 @@ void InfinitESPComponent::handle_reply_(bool own_poll_matched, uint32_t poll_tx_
     // just served, so a setpoint the wall moved meanwhile is not
     // overwritten by our stale snapshot; it is throttled to once
     // per 45 s per row.
-    if (comfort_verify_pending_ && comfort_verify_sent_ && own_poll_matched &&
-        infinitesp_core::poll_after_write(poll_tx_seq, comfort_verify_tx_seq_) &&
-        current_frame_.src == ADDR_THERMOSTAT &&
-        reg_key == comfort_reg_for_zone(1)) {
+    if (judges_comfort_write) {
       comfort_verify_pending_ = false;
       comfort_verify_sent_ = false;
       comfort_verify_done_seq_ = comfort_verify_armed_seq_;
       comfort_verify_last_row_ = data;
       uint8_t vbase = comfort_verify_activity_ * COMFORT_ENTRY_SIZE;
-      if (infinitesp_core::comfort_row_valid_for_rmw(data) == infinitesp_core::RowValidation::kOk &&
-          infinitesp_core::comfort_entry_matches(data, comfort_verify_row_, comfort_verify_activity_,
-                                                 comfort_verify_mask_)) {
+      if (confirms_comfort_write) {
         comfort_verify_last_ok_ = true;
         ESP_LOGI("InfinitESP", "400A write verified: thermostat serves the queued row");
       } else {
@@ -1950,19 +1953,35 @@ void InfinitESPComponent::handle_exception_() {
   // FUNC 0x15 addressed to us: the device refuses the register. Match the
   // pending poll by dest + recency — the exception payload is a bare code
   // (observed 0x04 on a 24VNA9 across 3E01/3E02/3E08/0502) with no register
-  // echo, so register-level matching is impossible. Unambiguous in practice:
-  // only one poll per destination is outstanding (fast poll -> thermostat,
-  // slow polls -> one target per cycle).
+  // echo, so register-level matching is impossible. Handled only when
+  // exactly one poll to that destination is outstanding.
   // Refusal codes (PROTOCOL.md): 0x04 absent and 0x10 write-only are
   // permanent, so drop the pair. 0x0a = row exists but empty: the device is
   // alive, so reset misses and keep polling (the row can gain data).
-  // Counted as an answered poll (diag_reply_received_) so STATS keeps the
-  // invariant expected = received + timeout; no POLL TIMEOUT warn fires and
-  // reply_timeout stays clean, because the pending is erased here.
-  diag_reply_received_++;
-  uint8_t code = current_frame_.payload.size() >= 4 ? current_frame_.payload[3] : 0x04;
+  // Counted as an answered poll (diag_reply_received_) only when it matches
+  // a pending poll, so STATS keeps the invariant expected = received +
+  // timeout; no POLL TIMEOUT warn fires and reply_timeout stays clean,
+  // because the pending is erased here. An unmatched refusal (poll already
+  // timed out) is not counted a second time.
+  const auto &payload = current_frame_.payload;
+  if (payload.size() != 1 && payload.size() < 4)
+    return;
+  const uint8_t code = payload.size() == 1 ? payload.front() : payload[3];
+  // A fast and a slow poll (or a poll whose reply was late) can both be
+  // outstanding for one destination. With no register echo the refusal
+  // cannot be matched to a register, so a permanent drop could hit the wrong
+  // one (e.g. 400A). Leave every pending poll to its normal timeout instead.
+  size_t outstanding = 0;
+  for (const auto &p : pending_polls_)
+    if (p.dest == current_frame_.src) outstanding++;
+  if (outstanding > 1) {
+    ESP_LOGD("InfinitESP", "Ambiguous FUNC 0x15 code %02X from %02X (%zu polls outstanding): ignored",
+             code, current_frame_.src, outstanding);
+    return;
+  }
   for (auto it = pending_polls_.rbegin(); it != pending_polls_.rend(); ++it) {
     if (it->dest == current_frame_.src) {
+      diag_reply_received_++;
       auto fwd = std::prev(it.base());
       uint16_t rk = fwd->reg_key;
       pending_polls_.erase(fwd);
@@ -1988,15 +2007,18 @@ void InfinitESPComponent::handle_discovery_exception_() {
   // cycle makes the most recent outstanding probe from this source the
   // refused one.
   std::pair<uint8_t, uint8_t> best{0, 0};
-  uint32_t best_ts = 0;
+  uint32_t best_age = UINT32_MAX;
   bool found = false;
+  const uint32_t now_ms = millis();
   for (const auto &kv : discovery_query_ms_) {
     if (kv.first.first != current_frame_.src)
       continue;
     if (table_names_.count(kv.first) || no_tabledef_.count(kv.first))
       continue;
-    if (kv.second > best_ts) {
-      best_ts = kv.second;
+    // Age by unsigned subtraction so the pick survives the millis() wrap.
+    const uint32_t age = now_ms - kv.second;
+    if (age < best_age) {
+      best_age = age;
       best = kv.first;
       found = true;
     }
@@ -2193,13 +2215,17 @@ void InfinitESPComponent::store_register_(uint8_t addr, uint16_t key, const std:
 
 void InfinitESPComponent::notify_entities_(uint8_t device_addr, uint16_t register_key) {
   uint8_t src_class = device_addr >> 4;
+  // The bus-status notification (0, 0) is about the whole bus, not a node: it
+  // reaches pinned entities too, or a pinned sensor would keep its last value
+  // after the bus went silent.
+  const bool bus_status = device_addr == 0 && register_key == 0;
   for (auto *entity : entities_) {
     // An exact pin (per-entity device_address or the hub idu_address/
     // odu_address override) takes precedence over the class gate: pinned
     // entities follow their node even off the assumed class (0x3E furnace).
     uint8_t pin = entity->get_device_address();
     if (pin != 0) {
-      if (device_addr != pin)
+      if (device_addr != pin && !bus_status)
         continue;
     } else {
       uint8_t dc = entity->get_bus_class();
@@ -2581,6 +2607,8 @@ bool InfinitESPComponent::diag_scan_addr_allowed_(uint8_t addr) const {
 bool InfinitESPComponent::diag_scan_start_all() {
   if (diag_scan_active())
     return false;
+  if (diag_read_.phase != DiagReadState::IDLE || diag_write_.phase != DiagWriteState::IDLE)
+    return false;  // a mailbox frame is in flight
   diag_scan_.devices.clear();
   for (const auto &akv : device_registers_) {
     if (diag_scan_addr_allowed_(akv.first))
@@ -2601,6 +2629,8 @@ bool InfinitESPComponent::diag_scan_start_all() {
 bool InfinitESPComponent::diag_scan_start(uint8_t addr) {
   if (diag_scan_active() || !diag_scan_addr_allowed_(addr))
     return false;
+  if (diag_read_.phase != DiagReadState::IDLE || diag_write_.phase != DiagWriteState::IDLE)
+    return false;  // a mailbox frame is in flight
   diag_scan_.devices.assign(1, addr);
   diag_scan_.active = true;
   diag_scan_.dev_idx = 0;
@@ -2654,9 +2684,9 @@ void InfinitESPComponent::diag_scan_finish_device_(bool absent) {
            absent ? " (absent)" : "");
 }
 
-void InfinitESPComponent::diag_service_(uint32_t now, uint32_t bus_idle_ms) {
+void InfinitESPComponent::diag_service_(uint32_t now, bool tx_ok) {
   // REG? mailbox: send the requested read once, then age it out.
-  if (diag_read_.phase == DiagReadState::REQUESTED) {
+  if (diag_read_.phase == DiagReadState::REQUESTED && tx_ok) {
     std::vector<uint8_t> payload = {0x00, (uint8_t) (diag_read_.reg >> 8), (uint8_t) diag_read_.reg};
     transmit_frame_(diag_read_.dest, 0x01, ADDR_FAKESAM, 0x01, FUNC_READ, payload);
     diag_read_.phase = DiagReadState::SENT;
@@ -2673,7 +2703,7 @@ void InfinitESPComponent::diag_service_(uint32_t now, uint32_t bus_idle_ms) {
   // (ADR: WRITE frames queue behind the bus-idle gate), ACK-wait, bounded
   // retries, then ready with the outcome.
   if (diag_write_.phase == DiagWriteState::QUEUED && (int32_t) (now - diag_write_.fire_ms) >= 0 &&
-      bus_idle_ms > 50) {
+      tx_ok) {
     transmit_frame_(diag_write_.dst, 0x01, ADDR_FAKESAM, 0x01, FUNC_WRITE, diag_write_.payload);
     diag_write_.attempts++;
     diag_write_.phase = DiagWriteState::WAIT_ACK;
@@ -2758,7 +2788,7 @@ void InfinitESPComponent::diag_service_(uint32_t now, uint32_t bus_idle_ms) {
 
   // Fire the next tabledef probe, pace-gated and idle-gated.
   if (!diag_scan_.outstanding && diag_scan_.next_table <= 0xFF &&
-      (now - diag_scan_.last_probe_ms) >= DIAG_SCAN_PROBE_INTERVAL_MS && bus_idle_ms > 50) {
+      (now - diag_scan_.last_probe_ms) >= DIAG_SCAN_PROBE_INTERVAL_MS && tx_ok) {
     uint8_t table = (uint8_t) diag_scan_.next_table++;
     std::vector<uint8_t> payload = {0x00, table, TABLEDEF_ROW};
     transmit_frame_(diag_scan_.cur_addr, 0x01, ADDR_FAKESAM, 0x01, FUNC_READ, payload);
@@ -2867,6 +2897,8 @@ bool InfinitESPComponent::diag_read_request(uint8_t dest, uint16_t reg) {
     return false;  // one mailbox read at a time
   if (diag_scan_active())
     return false;  // the scan owns 0x93-seat replies while running
+  if (diag_write_.phase != DiagWriteState::IDLE)
+    return false;  // one diagnostic frame in flight at a time
   if (register_is_dropped_(reg))
     return false;  // 46xx credential/dealer class: never served as hex
   diag_read_.dest = dest;
@@ -2897,6 +2929,10 @@ bool InfinitESPComponent::diag_write_request(uint8_t dest, uint16_t reg,
   }
   if (diag_scan_active()) {
     *refused = "BUSY";  // the scan owns 0x93-seat traffic while running
+    return false;
+  }
+  if (diag_read_.phase != DiagReadState::IDLE) {
+    *refused = "BUSY";  // a mailbox read is in flight; replies would interleave
     return false;
   }
   if (register_is_dropped_(reg)) {
@@ -3264,6 +3300,7 @@ bool InfinitESPComponent::write_comfort_bytes_(uint8_t activity, int heat_f, int
   // sets this when the frame actually leaves (mark_verify_sent_).
   comfort_verify_sent_ = false;
   comfort_verify_armed_seq_++;  // this arming owns the next completion; a stale OK never counts
+  comfort_readback_.begin_write();
   ESP_LOGI("InfinitESP", "400A %s entry write queued (heat %u, cool %u, fan %u)", ACTIVITY_NAMES[activity],
            new_row[base + 0], new_row[base + 1], new_row[base + 2]);
   return true;

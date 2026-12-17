@@ -1022,19 +1022,25 @@ void SamAsciiComponent::diag_render_scan_event_(const infinitesp::InfinitESPComp
         // Tabledef layout (PROTOCOL): name at [2..9], alloc BE16 at [10..11],
         // row count at [12]. Non-printable names fall back to raw hex only.
         std::string name;
-        bool printable = d.size() >= 10;
-        if (printable) {
-          name.assign(d.begin() + 2, d.begin() + 10);
-          while (!name.empty() && (name.back() == 0 || name.back() == ' ')) name.pop_back();
-          for (char c : name)
-            if ((uint8_t) c < 0x20 || (uint8_t) c > 0x7E) { printable = false; break; }
+        if (d.size() >= 10) {
+          auto last = d.begin() + 10;
+          while (last != d.begin() + 2 && (last[-1] == 0 || last[-1] == ' ')) --last;
+          for (auto byte = d.begin() + 2; byte != last; ++byte) {
+            const auto c = *byte;
+            if (c < 0x20 || c > 0x7E) {
+              name.clear();
+              break;
+            }
+            if (c == '"' || c == '\\') name += '\\';
+            name += static_cast<char>(c);
+          }
         }
         unsigned alloc = (d.size() >= 12) ? (unsigned) ((d[10] << 8) | d[11]) : 0;
         unsigned rows = (d.size() >= 13) ? (unsigned) d[12] : 0;
         snprintf(line, sizeof(line),
                  "{\"ev\":\"table\",%s,\"addr\":\"%02X\",\"table\":\"%s\",\"status\":\"hit\",\"name\":\"%s\"," 
                  "\"alloc\":%u,\"rows\":%u,\"data\":\"%s\"}\r\n",
-                 ts.c_str(), ev.addr, t, printable ? name.c_str() : "", alloc, rows,
+                 ts.c_str(), ev.addr, t, name.c_str(), alloc, rows,
                  diag_hex_(d.data(), d.size()).c_str());
       } else {
         // Refusals and timeouts also land in the device_done summary arrays;

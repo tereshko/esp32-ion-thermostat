@@ -2012,9 +2012,8 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   };
   std::deque<DiagAudit> diag_audit_;
   // Service pass from loop(): drives the scan engine, the mailbox TX, and
-  // the diag write drain, all behind the bus-idle gate (the caller has
-  // already excluded the commissioning holdoff).
-  void diag_service_(uint32_t now, uint32_t bus_idle_ms);
+  // the diag write drain. Bookkeeping runs even while TX is blocked.
+  void diag_service_(uint32_t now, bool tx_ok);
   void diag_scan_finish_device_(bool absent);
   // Offer a dst==0x93 REPLY/EXCEPTION to the diagnostic engines. True when
   // consumed (scan hit / mailbox / write-ACK / refusal).

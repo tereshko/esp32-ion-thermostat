@@ -48,9 +48,8 @@ compile workflow. Items marked *(live)* require confirmation on the wall.
 - `fault_timestamp` latches its signature only after a successful publish.
 - Live-measurement sensors publish NaN once when the bus goes offline
   (counters, hours, levels, vacation limits, fault timestamp and
-  `raw_register` stay sticky). Sensors pinned with `device_address`, or to the
-  hub's `idu_address` / `odu_address`, do not receive the notification and are
-  unchanged.
+  `raw_register` stay sticky). Build 54 also delivers bus status to pinned
+  sensors. Register notifications remain filtered by the device pin.
 - Datetime/number: optimistic publish + wrap-safe read-back hold-off.
 - Climate/select: `control()` does nothing (and logs) when SAM is off or the
   row is not cached, instead of publishing a state the bus will not follow.
