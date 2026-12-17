@@ -33,7 +33,7 @@ namespace infinitesp_core {
 // text sensor and prints it in the boot log, so the build the
 // live node runs is visible in HA. Pinned by
 // tests/test_node_version.cpp.
-inline constexpr int kNodeFwVersion = 51;
+inline constexpr int kNodeFwVersion = 52;
 
 // ------------------------------------------------------------
 // Frame codec (ABCD bus).
@@ -973,9 +973,10 @@ inline bool deadman_may_write(bool steering_on, SteerSensorReason sensor_reason)
 // already running is adopted so the same stop thresholds govern
 // it — compressor running adopts a cool call (sensor still on
 // the calling side of the stop threshold); a turning blower
-// with the stored heat byte above its park adopts a heat call.
+// with the stored heat byte above target - 2 adopts a heat call.
 // The stored-byte condition keeps the furnace's blower tail
-// from re-adopting a call this law just stopped.
+// from re-adopting a call this law just stopped: a stopped call
+// parks at target - 4 (the idle pair), below that boundary.
 //   compressor: -1 unknown, 0 off, 1 running
 //   blower_rpm: -1 unknown, otherwise >= 0
 //   stored_heat_f: the manual row's stored heat byte
@@ -1011,7 +1012,15 @@ inline int steer_next_state(int state, float sensor_f, float target_f, int compr
 // The pair as a pure function of (state, target):
 //   heat call: heat = target + 1, cool = target + 4
 //   cool call: heat = target - 4, cool = target - 1
-//   idle:      heat = target - 2, cool = target + 2
+//   idle:      heat = target - 4, cool = target + 4
+// The idle pair parks the wall setpoint 4 F away from the
+// target on both sides so a stop ends the wall's call for
+// sure: the wall calls heat while its own (corridor) sensor
+// sits below the heat byte, and on the night of 2026-12-17
+// the old target - 2 park (70 at target 72) kept the gas
+// burning because the corridor was below 70. A stop must
+// drop the byte below the corridor temperature, not merely
+// below the nursery target. (Owner, 2026-12-17.)
 // Clamps keep the pair writable at the edges: heat below 50
 // pins heat to 50 and cool to heat + 3; cool above 99 pins cool
 // to 99 and heat to cool - 3 (applied in this order).
@@ -1025,8 +1034,8 @@ inline std::pair<int, int> steer_pair(int state, float target_f) {
     ph = t_i - 4;
     pc = t_i - 1;
   } else {
-    ph = t_i - 2;
-    pc = t_i + 2;
+    ph = t_i - 4;
+    pc = t_i + 4;
   }
   if (ph < 50) {
     ph = 50;

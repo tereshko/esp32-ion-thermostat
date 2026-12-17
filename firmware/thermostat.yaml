@@ -1009,17 +1009,22 @@ interval:
 # parked at the minimum legal separation and never pursued.
 #   HEAT: sensor <= target - on F -> call: wall heat byte
 #     = target + 1 (the furnace starts). Sensor >= target
-#     - off F -> stop: heat byte = target - 2; the furnace's
-#     own blower tail (~2 min) carries the room the rest of
-#     the way, which is why the stop threshold sits below
-#     the target.
+#     - off F -> stop: heat byte = target - 4; the wall
+#     stops calling only when its own (corridor) sensor
+#     sits above the heat byte, so the stop must drop the
+#     byte below the corridor temperature — the old
+#     target - 2 park (70 at target 72) kept the gas
+#     burning on the night of 2026-12-17 because the
+#     corridor was below 70. The furnace's own blower tail
+#     (~2 min) carries the room the rest of the way, which
+#     is why the stop threshold sits below the target.
 #   COOL mirrors: call at target + on (cool byte = target
-#     - 1), stop at target + off (cool byte = target + 2).
+#     - 1), stop at target + off (cool byte = target + 4).
 #   "on" / "off" are the "Nursery On/Off Offset" HA numbers
 #   (defaults 0.7 / 0.3 — the original law; owner,
 #   2026-12-12). The core sanitizes them: an insane pair
 #   falls back to the defaults, never an inverted hysteresis.
-#   IDLE pair: heat = target - 2, cool = target + 2.
+#   IDLE pair: heat = target - 4, cool = target + 4.
 # The pair is a pure function of (state, target); the state
 # (steer_state: 0 idle, 1 heat call, 2 cool call) is kept in
 # RAM and adopts a call the equipment is already running
