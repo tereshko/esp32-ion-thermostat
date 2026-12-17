@@ -124,8 +124,8 @@ TEST(deadman_yaml_deadline_uses_receipt_time_after_wall_clock_steps_back) {
   CHECK(env.hub.requests.empty());
   env.hub.clock_ms++;
   env.tick();
-  CHECK_EQ(env.hub.requests.size(), 1);
-  CHECK(env.hub.requests.front() == std::make_pair(uint8_t{68}, uint8_t{78}));
+  const std::vector<std::pair<uint8_t, uint8_t>> baseline{{68, 78}};
+  CHECK(env.hub.requests == baseline);
   CHECK(env.deadman_requested);
   CHECK(!env.deadman_fired);
 }
