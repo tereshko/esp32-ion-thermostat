@@ -4,10 +4,10 @@ What to do, in order, after PRs #29 (nursery offsets), #31 (node
 firmware version), #33 (tests), #34 (panel BLE picker), #35 (furnace
 telemetry), #37 (docs), the combined node release (F1–F5, B7
 node, R1–R4, R6–R8), PR #50 (verify-record fixes), PRs #51–#52
-(readback evidence) and PRs #53–#54 (queue/age/telemetry guards,
-monotonic heartbeat) have merged.
+(readback evidence), PRs #53–#54 (queue/age/telemetry guards,
+monotonic heartbeat) and PR #56 (idle pair target±4) have merged.
 The device flash is Anton's job (OTA); this file is the HA side.
-PRs #50–#54 add no entities and no dashboard changes — the checks
+PRs #50–#54 and #56 add no entities and no dashboard changes — the checks
 below are unchanged except the version number in §4.1.
 
 ## 1. Flash the node (OTA)
