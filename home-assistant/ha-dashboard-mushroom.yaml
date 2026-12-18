@@ -12,7 +12,7 @@ views:
             primary: >-
               {{ states('sensor.diy_thermostat_room_1_temperature') | float(0) | round(1) }}°
             secondary: >-
-              Детская · {{ states('number.korridor_diy_thermostat_manual_heat_setpoint') }}° / {{ states('number.korridor_diy_thermostat_manual_cool_setpoint') }}°
+              Детская · цель {{ states('number.korridor_diy_thermostat_nursery_target_degf') }}°
             icon: mdi:baby-room
             icon_color: >-
               {% if is_state('switch.korridor_diy_thermostat_nursery_temperature_control', 'on') %}orange{% else %}grey{% endif %}
@@ -23,6 +23,30 @@ views:
             secondary: Улица
             icon: mdi:weather-partly-cloudy
             layout: horizontal
+      - type: grid
+        title: Управление
+        cards:
+          - type: custom:mushroom-select-card
+            entity: select.korridor_diy_thermostat_hvac_mode
+            name: Режим
+            icon: mdi:thermostat
+          - type: custom:mushroom-number-card
+            entity: number.korridor_diy_thermostat_nursery_target_degf
+            name: Цель
+            icon: mdi:thermometer
+            display_mode: slider
+          - type: custom:mushroom-number-card
+            entity: number.korridor_diy_thermostat_nursery_heat_on_degf
+            name: Включаем тепло при
+            icon: mdi:thermometer-plus
+          - type: custom:mushroom-number-card
+            entity: number.korridor_diy_thermostat_nursery_heat_off_degf
+            name: Выключаем тепло при
+            icon: mdi:thermometer-minus
+          - type: custom:mushroom-entity-card
+            entity: switch.korridor_diy_thermostat_nursery_temperature_control
+            name: Держать по детской
+            icon: mdi:thermometer-check
       - type: grid
         title: Слежение и диагностика
         cards:
@@ -35,16 +59,6 @@ views:
               {% set s = states('sensor.korridor_diy_thermostat_steering_status') %}
               {% if s == 'ok' %}green{% elif s == 'off' %}grey{% else %}red{% endif %}
             layout: horizontal
-          - type: custom:mushroom-number-card
-            entity: number.korridor_diy_thermostat_nursery_on_offset_degf
-            name: Включение (сдвиг)
-            icon: mdi:thermometer-plus
-            display_mode: slider
-          - type: custom:mushroom-number-card
-            entity: number.korridor_diy_thermostat_nursery_off_offset_degf
-            name: Выключение (сдвиг)
-            icon: mdi:thermometer-minus
-            display_mode: slider
           - type: custom:mushroom-template-card
             primary: Dump Log
             secondary: Журнал узла в лог
@@ -59,40 +73,6 @@ views:
             entity: sensor.korridor_diy_thermostat_node_firmware_version
             name: Прошивка узла
             icon: mdi:information
-      - type: grid
-        title: Управление
-        cards:
-          - type: custom:mushroom-select-card
-            entity: select.korridor_diy_thermostat_hvac_mode
-            name: Режим
-            icon: mdi:thermostat
-          - type: custom:mushroom-number-card
-            entity: number.korridor_diy_thermostat_nursery_stop_drop_degf
-            name: Отступ при остановке
-            icon: mdi:baby-room
-            display_mode: slider
-          - type: custom:mushroom-entity-card
-            entity: switch.korridor_diy_thermostat_nursery_temperature_control
-            name: Держать по детской
-            icon: mdi:thermometer-check
-          - type: custom:mushroom-number-card
-            entity: number.korridor_diy_thermostat_manual_heat_setpoint
-            name: Тепло вручную
-            icon: mdi:fire
-            display_mode: slider
-          - type: custom:mushroom-number-card
-            entity: number.korridor_diy_thermostat_manual_cool_setpoint
-            name: Холод вручную
-            icon: mdi:snowflake
-            display_mode: slider
-          - type: custom:mushroom-entity-card
-            entity: sensor.korridor_diy_thermostat_wall_manual_heat_setpoint
-            name: Тепло на стене
-            icon: mdi:fire
-          - type: custom:mushroom-entity-card
-            entity: sensor.korridor_diy_thermostat_wall_manual_cool_setpoint
-            name: Холод на стене
-            icon: mdi:snowflake
       - type: grid
         title: Печь
         cards:
