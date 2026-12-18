@@ -12,7 +12,7 @@ views:
             primary: >-
               {{ states('sensor.diy_thermostat_room_1_temperature') | float(0) | round(1) }}°
             secondary: >-
-              Детская · цель {{ states('number.korridor_diy_thermostat_nursery_target_degf') | float(0) | round(0) }}°
+              Детская · {{ states('number.korridor_diy_thermostat_manual_heat_setpoint') }}° / {{ states('number.korridor_diy_thermostat_manual_cool_setpoint') }}°
             icon: mdi:baby-room
             icon_color: >-
               {% if is_state('switch.korridor_diy_thermostat_nursery_temperature_control', 'on') %}orange{% else %}grey{% endif %}
@@ -67,8 +67,8 @@ views:
             name: Режим
             icon: mdi:thermostat
           - type: custom:mushroom-number-card
-            entity: number.korridor_diy_thermostat_nursery_target_degf
-            name: Цель в детской
+            entity: number.korridor_diy_thermostat_nursery_stop_drop_degf
+            name: Отступ при остановке
             icon: mdi:baby-room
             display_mode: slider
           - type: custom:mushroom-entity-card
@@ -85,6 +85,14 @@ views:
             name: Холод вручную
             icon: mdi:snowflake
             display_mode: slider
+          - type: custom:mushroom-entity-card
+            entity: sensor.korridor_diy_thermostat_wall_manual_heat_setpoint
+            name: Тепло на стене
+            icon: mdi:fire
+          - type: custom:mushroom-entity-card
+            entity: sensor.korridor_diy_thermostat_wall_manual_cool_setpoint
+            name: Холод на стене
+            icon: mdi:snowflake
       - type: grid
         title: Печь
         cards:

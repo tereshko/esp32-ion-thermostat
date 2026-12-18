@@ -28,9 +28,8 @@ Scenario (steering pair write, end to end — the furnace's answer):
   6. The wall serves the golden 400A comfort row (manual activity
      4: heat 72 / cool 83, bytes 28/29) and the component caches it.
   7. The driver drops a pair trigger file "74 77"; the test YAML's
-     interval calls hub.write_activity_pair(4, 74, 77) — the exact
-     call the thermostat.yaml 30 s steering tick makes for a heat
-     call at target 73 (pair = target+1 / target+4). The emitted
+     interval calls hub.write_activity_pair(4, 74, 77) — the same
+     guarded transport the steering tick uses, with a fixed valid pair. The emitted
      write frame must equal, byte for byte, the golden frame: full
      35-byte RMW of the served row with ONLY bytes 28/29 changed.
   8. The wall adopts the row — the emulated furnace's answer — and
@@ -634,7 +633,7 @@ def main():
         time.sleep(1.0)  # let the reply land in the cache
 
         # 7. Trigger the steering pair write (heat 74 / cool 77 —
-        # the pair the law writes for a heat call at target 73).
+        # a fixed legal transport fixture).
         expected_pair = bytearray(COMFORT_ROW)
         expected_pair[28] = 74
         expected_pair[29] = 77

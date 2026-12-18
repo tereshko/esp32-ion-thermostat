@@ -26,6 +26,7 @@
 
 #include "framework.h"
 #include "infinitesp_core.h"
+#include "steer_pair_fixtures.h"
 #include "vectors/vectors.h"
 
 using namespace infinitesp_core;
@@ -331,8 +332,8 @@ BusClient fresh_client(FakeWall &wall) {
 bool steer_tick(BusClient &c, FakeWall &wall, int &state, float sensor_f, float target_f,
                 uint32_t now_ms) {
   int stored_heat = c.manual_heat();
-  state = steer_next_state(state, sensor_f, target_f, -1, -1, stored_heat);
-  std::pair<int, int> p = steer_pair(state, target_f);
+  state = fixture_next(state, sensor_f, target_f, -1, -1, stored_heat);
+  std::pair<int, int> p = fixture_pair(state, target_f);
   return c.write_comfort(wall, kActivityManual, p.first, p.second, -1, now_ms);
 }
 
@@ -677,18 +678,18 @@ TEST(bus_steering_cold_nursery_drives_heat_pair) {
   // heat call; the pair for target 73 is heat 74 / cool 77.
   CHECK(steer_tick(c, wall, state, 71.5f, target, 1000));
   CHECK_EQ(state, kSteerHeat);
-  CHECK_EQ(wall.row400a_stored()[28], 74);
-  CHECK_EQ(wall.row400a_stored()[29], 77);
+  CHECK_EQ(wall.row400a_stored()[28], 73);
+  CHECK_EQ(wall.row400a_stored()[29], 81);
   // The read-back shows the heat the wall adopted.
   CHECK_EQ(c.verify(wall, 2000), Verify::kVerified);
-  CHECK_EQ(c.manual_heat(), 74);
-  CHECK_EQ(c.manual_cool(), 77);
+  CHECK_EQ(c.manual_heat(), 73);
+  CHECK_EQ(c.manual_cool(), 81);
   // The room warms to 72.7 F (target - 0.3): the call stops
   // and the pair returns to the idle park 69/77 on the wall.
   CHECK(steer_tick(c, wall, state, 72.7f, target, 12000));
   CHECK_EQ(state, kSteerIdle);
   CHECK_EQ(wall.row400a_stored()[28], 69);
-  CHECK_EQ(wall.row400a_stored()[29], 77);
+  CHECK_EQ(wall.row400a_stored()[29], 81);
   CHECK_EQ(c.verify(wall, 13000), Verify::kVerified);
 }
 
@@ -702,15 +703,15 @@ TEST(bus_steering_warm_nursery_drives_cool_pair) {
   CHECK(steer_tick(c, wall, state, 74.0f, target, 1000));
   CHECK_EQ(state, kSteerCool);
   CHECK_EQ(wall.row400a_stored()[28], 69);
-  CHECK_EQ(wall.row400a_stored()[29], 72);
+  CHECK_EQ(wall.row400a_stored()[29], 77);
   CHECK_EQ(c.verify(wall, 2000), Verify::kVerified);
   CHECK_EQ(c.manual_heat(), 69);
-  CHECK_EQ(c.manual_cool(), 72);
+  CHECK_EQ(c.manual_cool(), 77);
   // The room cools to 73.3 F (target + 0.3): the call stops.
   CHECK(steer_tick(c, wall, state, 73.3f, target, 12000));
   CHECK_EQ(state, kSteerIdle);
   CHECK_EQ(wall.row400a_stored()[28], 69);
-  CHECK_EQ(wall.row400a_stored()[29], 77);
+  CHECK_EQ(wall.row400a_stored()[29], 81);
 }
 
 TEST(bus_steering_refused_write_leaves_furnace_unchanged) {
@@ -736,7 +737,7 @@ TEST(bus_steering_switch_off_reset_writes_correct_pair) {
     FakeWall wall;
     BusClient c = fresh_client(wall);
     CHECK(c.write_mode(wall, kModeHeat, 1000));
-    SteerOffReset r = steer_off_reset(c.mode(), target);
+    SteerOffReset r = fixture_reset(c.mode(), target);
     CHECK(r.write_heat);
     CHECK_EQ(r.heat_f, 72);
     CHECK(!r.write_cool);
@@ -752,7 +753,7 @@ TEST(bus_steering_switch_off_reset_writes_correct_pair) {
     FakeWall wall;
     BusClient c = fresh_client(wall);
     CHECK(c.write_mode(wall, kModeCool, 1000));
-    SteerOffReset r = steer_off_reset(c.mode(), target);
+    SteerOffReset r = fixture_reset(c.mode(), target);
     CHECK(!r.write_heat);
     CHECK(r.write_cool);
     CHECK_EQ(r.cool_f, 72);
@@ -768,7 +769,7 @@ TEST(bus_steering_switch_off_reset_writes_correct_pair) {
     FakeWall wall;
     BusClient c = fresh_client(wall);
     CHECK(c.write_mode(wall, kModeAuto, 1000));
-    SteerOffReset r = steer_off_reset(c.mode(), target);
+    SteerOffReset r = fixture_reset(c.mode(), target);
     CHECK(r.write_heat);
     CHECK_EQ(r.heat_f, 72);
     CHECK(r.write_cool);

@@ -29,7 +29,7 @@ The HA package is `firmware/home-assistant.yaml`. The dashboard is
 
 Entity IDs below are the **repo-predicted** ones: device name
 `diy-thermostat` + the ESPHome 2026.10.0 slug of the entity name
-(verified: `slugify("Nursery Target °F")` → `nursery_target_f`).
+(verified: `slugify("Nursery Stop Drop °F")` → `nursery_stop_drop_f`).
 The live installation uses different IDs — see
 [Live-vs-repo ID mismatch](#live-vs-repo-id-mismatch).
 
@@ -78,9 +78,9 @@ stored bytes, not a live bus re-read on demand.
 
 | Entity (repo-predicted) | Range / default | What it is |
 |---|---|---|
-| `number.diy_thermostat_nursery_target_f` | 60–80 °F, default 72 | Nursery target (D12). The single target the steering law holds at the Room 1 sensor. `restore_value: true`. |
-| `number.diy_thermostat_nursery_on_offset_f` | 0.1–1.5 °F, default 0.7 | Heat starts at target − on; cool mirrors at target + on (PR #29). |
-| `number.diy_thermostat_nursery_off_offset_f` | 0.1–1.0 °F, default 0.3 | Heat stops at target − off; cool mirrors at target + off (PR #29). On must stay strictly above off: a set that would invert the hysteresis is rejected with a warning and the number keeps its old value. |
+| `number.diy_thermostat_nursery_stop_drop_f` | 2–8 °F, default 4, step 0.5 | Park offset D, persisted by the node. |
+| `number.diy_thermostat_nursery_on_offset_f` | 0.1–1.5 °F, default 0.7 | Heat starts at H − on; cool starts at C + on (PR #29). |
+| `number.diy_thermostat_nursery_off_offset_f` | 0.1–1.0 °F, default 0.3 | Heat stops at H − off; cool stops at C + off (PR #29). On must stay strictly above off: a set that would invert the hysteresis is rejected with a warning and the number keeps its old value. |
 | `number.diy_thermostat_fan_minutes_per_hour` | 5–60, default 15 | Circulation budget, minutes per hour (call minutes credited). Hidden while automations are off. |
 | `number.diy_thermostat_ha_heartbeat` | 0–2,000,000,000, step 1 | HA writes the current epoch every 5 min. The node measures elapsed time from local receipt using its monotonic clock. Zero clears the heartbeat, and every reboot starts unarmed. Never hidden: the HA heartbeat automation must be able to write it even while automations are off. |
 | `number.diy_thermostat_deadman_hours` | 1–24 h, default 6 | Dead-man limit. Hidden while automations are off. |
@@ -90,7 +90,7 @@ stored bytes, not a live bus re-read on demand.
 | Entity (repo-predicted) | What it is |
 |---|---|
 | `select.diy_thermostat_hvac_mode` | Wall system mode: Off / Heat / Cool / Auto / Fan Only. One guarded 4605 write (byte 8) per choice; the 30 s publisher mirrors the mode the thermostat actually serves, so a wall-side flip lands here within ~45 s. Fan Only was not separately live-tested. |
-| `switch.diy_thermostat_nursery_temperature_control` | Nursery Temperature Control (D12). `RESTORE_DEFAULT_OFF` restores the last saved state from flash — a switch left ON comes back ON — and defaults to OFF only when nothing was ever saved (ESPHome 2026.10.0); it does NOT mean "stays off after every reboot" (correction 2026-12-15, proven from ESPHome source). Turning it **off** writes the mode-aware switch-off reset pair once (Heat: heat = target; Cool: cool = target; otherwise target / target + 3). One-shot, no retry. |
+| `switch.diy_thermostat_nursery_temperature_control` | Nursery Temperature Control (D12). `RESTORE_DEFAULT_OFF` restores the last saved state from flash — a switch left ON comes back ON — and defaults to OFF only when nothing was ever saved (ESPHome 2026.10.0); it does NOT mean "stays off after every reboot" (correction 2026-12-15, proven from ESPHome source). Turning it **off** writes the mode-aware switch-off reset pair once (Heat: heat = H; Cool: cool = C; otherwise H / C). One-shot, no retry. |
 | `switch.diy_thermostat_fan_circulation` | Fan circulation gate. Hidden while automations are off. |
 | `switch.diy_thermostat_fan_control_enable` | First-test gate for the 400A fan byte. Hidden while automations are off. |
 | `switch.diy_thermostat_deadman_return` | Arms the dead-man return. Hidden while automations are off. |
@@ -171,7 +171,7 @@ max 2 columns) built on
 
 - **Nursery template card** (top): Room 1 temperature
   (`sensor.diy_thermostat_room_1_temperature`) and the nursery
-  target as secondary text. Icon turns orange while Nursery
+  manual H/C pair as secondary text. Icon turns orange while Nursery
   Temperature Control is on, grey otherwise.
 - **Outdoor template card**: `sensor.diy_thermostat_outdoor_temperature`
   (hub-spawned ODU value), secondary text "Улица".
@@ -189,7 +189,7 @@ max 2 columns) built on
   moved here from the Rooms chips, e.g. `node-fw build 47`).
 - **Управление (Control) grid**:
   - Mode select — `select.*_hvac_mode`.
-  - \"Цель в детской\" — nursery target number, slider display.
+  - \"Отступ при остановке\" — parking drop D, slider display.
   - \"Держать по детской\" — the nursery control switch.
   - \"Тепло вручную\" / \"Холод вручную\" — manual heat/cool setpoint
     numbers, slider display.
@@ -227,7 +227,7 @@ repo names would break the live dashboard.
 | `sensor.diy_thermostat_outdoor_temperature` | same (hub-spawned) | ✓ matches |
 | `sensor.diy_thermostat_heat_source` | same (hub-spawned text sensor) | ✓ matches |
 | `select.korridor_diy_thermostat_hvac_mode` | `select.diy_thermostat_hvac_mode` | ✗ prefix differs — live ID is `korridor_` |
-| `number.korridor_diy_thermostat_nursery_target_degf` | `number.diy_thermostat_nursery_target_f` | ✗ prefix **and** suffix differ — live ID is `korridor_…_degf` |
+| `number.korridor_diy_thermostat_nursery_stop_drop_degf` | `number.diy_thermostat_nursery_stop_drop_f` | Expected new build 55 ID; verify after discovery. |
 | `switch.korridor_diy_thermostat_nursery_temperature_control` | `switch.diy_thermostat_nursery_temperature_control` | ✗ prefix differs — live ID is `korridor_` |
 | `number.korridor_diy_thermostat_manual_heat_setpoint` | `number.diy_thermostat_manual_heat_setpoint` | ✗ prefix differs — live ID is `korridor_` |
 | `number.korridor_diy_thermostat_manual_cool_setpoint` | `number.diy_thermostat_manual_cool_setpoint` | ✗ prefix differs — live ID is `korridor_` |
@@ -250,18 +250,9 @@ Why:
   from the repo — do not guess it here; the table above is the
   observed fact. Any new entity the node exposes appears under the
   live device's name.
-- **Suffix `_degf` vs `_f`.** ESPHome 2026.10.0 generates
-  `nursery_target_f` from "Nursery Target °F" (verified against the
-  installed ESPHome slugify). The live `_degf` ID is frozen in HA's
-  entity registry from an earlier discovery and survives reflashes —
-  HA entity IDs are created at first discovery and do not change when
-  firmware is reflashed. Do not rename the live target entity to
-  match the repo; the dashboard uses the live ID. The PR #29 offsets
-  appeared the same way: live IDs are
-  `number.korridor_diy_thermostat_nursery_on_offset_degf` and
-  `number.korridor_diy_thermostat_nursery_off_offset_degf`
-  (confirmed 2026-12-16) — the earlier expectation of an `_f`
-  suffix was wrong.
+- **Suffix `_degf` vs `_f`.** The new Stop Drop entity is expected
+  under the live device prefix; verify its ID after flashing build 55.
+  The previous offset entities keep their live IDs.
 - **Domain `sensor` vs `text_sensor`.** HA 2026.8.3 exposes ESPHome
   text sensors as `sensor` entities, not `text_sensor`: the live
   version and steering-status entities are
@@ -275,7 +266,7 @@ Rules for future edits:
 1. Dashboard edits use the **live** IDs: `korridor_` for the YAML
    template entities (control numbers, mode select, switch, burner,
    version, steering status, Dump Log), `_degf` for the °F numbers
-   (target, on/off offsets), `diy_` for the hub-spawned sensors
+   (stop drop, on/off offsets), `diy_` for the hub-spawned sensors
    (stage, blower RPM, airflow CFM, Room 1, outdoor), and the
    `sensor` domain (not `text_sensor`) for the version and
    steering-status entities. When in doubt, read the live IDs from
@@ -293,12 +284,12 @@ Rules for future edits:
   steering law writes nothing when the Room 1 BLE data is older than
   900 s, but the HA card keeps showing the last value. Check the
   entity's last-updated time when heat does not start.
-- **The manual pair is the law's output, not just an input.** While
-  Nursery Temperature Control is on, the 30 s tick rewrites the
-  manual heat/cool pair (idle target−4/target+4, heat call
-  target+1/target+4, cool call target−4/target−1). Hand-editing a
-  manual number while the switch is on is overwritten at the next
-  tick if the law's pair differs.
+- **Manual H/C are persisted inputs.** Set the heat and cool manual
+  numbers to the desired nursery limits and D to the stop drop.
+  The wall bytes change between (H,C+D), (H−D,C) and (H−D,C+D).
+  Read-back is shown by the two Wall Manual Setpoint sensors. With
+  steering off, an external number change also requests a guarded
+  wall-side write; check the wall sensor for adoption.
 - **D11 (manual-only mode).** `automations: "false"` +
   `automations_internal: "true"`: fan circulation, dead-man return,
   the heartbeat numbers and the profile package are inert/hidden.

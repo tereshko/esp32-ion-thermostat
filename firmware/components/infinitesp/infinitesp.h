@@ -897,23 +897,16 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // pinned by tests/; see steer_next_state / steer_pair there
   // for the thresholds, adoption rules, and pair table.
   // ============================================================
-  int steer_next_state(int state, float sensor_f, float target_f, int compressor, int blower_rpm,
-                       int stored_heat_f) const {
-    return infinitesp_core::steer_next_state(state, sensor_f, target_f, compressor, blower_rpm,
-                                             stored_heat_f);
+  int steer_next_state(int state, float sensor_f, float heat, float cool, float drop,
+                       int compressor, int blower_rpm, int stored_heat_f, float on_off, float off_off) const {
+    return infinitesp_core::steer_next_state(state, sensor_f, heat, cool, drop, compressor, blower_rpm,
+                                            stored_heat_f, on_off, off_off);
   }
-  // Parameterized thresholds (HA numbers; insane pairs fall back
-  // to the 0.7 / 0.3 defaults inside the core, never inverted).
-  int steer_next_state(int state, float sensor_f, float target_f, int compressor, int blower_rpm,
-                       int stored_heat_f, float on_off, float off_off) const {
-    return infinitesp_core::steer_next_state(state, sensor_f, target_f, compressor, blower_rpm,
-                                             stored_heat_f, on_off, off_off);
+  std::pair<int, int> steer_pair(int state, float heat, float cool, float drop) const {
+    return infinitesp_core::steer_pair(state, heat, cool, drop);
   }
-  std::pair<int, int> steer_pair(int state, float target_f) const {
-    return infinitesp_core::steer_pair(state, target_f);
-  }
-  infinitesp_core::SteerOffReset steer_off_reset(int mode, float target_f) const {
-    return infinitesp_core::steer_off_reset(mode, target_f);
+  infinitesp_core::SteerOffReset steer_off_reset(int mode, float heat, float cool) const {
+    return infinitesp_core::steer_off_reset(mode, heat, cool);
   }
   // Steering sensor-input validation (D12 + B7): why the law
   // stays silent on a tick. The thermostat.yaml steering lambda

@@ -24,10 +24,11 @@ below are unchanged except the version number in §4.1.
 
 ## 2. What HA discovers on its own
 
-Nothing to install or update in HA itself. When the reflashed node
+Build 55 includes an updated package and dashboard. Remove the obsolete Nursery Target card and refresh the ESPHome device. When the reflashed node
 reconnects, the ESPHome integration discovers the new entities
 automatically:
 
+- `number.korridor_diy_thermostat_nursery_stop_drop_degf` (D, default 4) and the two Wall Manual Setpoint sensors.
 - `number.korridor_diy_thermostat_nursery_on_offset_f` and
   `number.korridor_diy_thermostat_nursery_off_offset_f` (PR #29)
 - `text_sensor.korridor_diy_thermostat_node_firmware_version`
@@ -70,9 +71,9 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
 ## 4. Verify after flashing
 
 1. **Version:** `text_sensor.korridor_diy_thermostat_node_firmware_version`
-   reads `node-fw build 54`. If it reads an older build, the flash
+   reads `node-fw build 55`. If it reads an older build, the flash
    did not land — do not trust the new entities yet.
-2. **Offsets move the law:** set nursery target 72, On Offset 0.8,
+2. **Offsets move the law:** set Manual Heat 72, Manual Cool 76, Nursery Stop Drop 4, On Offset 0.8,
    Off Offset 0.2, steering on. Heat must start at 71.2 °F and stop
    at 71.8 °F (Room 1 sensor). The steering log line shows
    `on=0.8 off=0.2`.
@@ -85,7 +86,7 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
    blower RPM > 0, airflow CFM > 0. Stage is the stage the furnace
    accepted, not flame proof (see `docs/HOW-IT-WORKS.md` §5).
 5. **No-heat check (12.12 incident):** with steering on, nursery
-   below target − 0.7 and a fresh Room 1 reading (last-updated in HA
+   below H − 0.7 and a fresh Room 1 reading (last-updated in HA
    under 15 min), the law must write a heating pair and the wall
    HEAT TO must rise. If it does not, pull the node log (`steering` /
    `InfinitESP` lines) — see `docs/OPEN-ITEMS.md`. The "Steering
@@ -115,10 +116,14 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
    pair the normal path would refuse. No live check forces these
    paths; they are covered by the host scenario (scenario 5).
 
+10. **Manual H/C:** at 71/76, D=4, on/off=0.6/0.2, the
+    idle wall pair is 67/80; at 70.4 °F it becomes 71/80;
+    at 70.8 °F it returns to 67/80. H/C stay 71/76.
+    With 74/76 the status is invalid manual pair and the law
+    issues no write. The old Nursery Target entity is obsolete.
+
 ## 5. What is still pending — NOT in this update
 
-- **Unified steering** (manual setpoint is the target, no separate
-  nursery target): proposal awaiting Anton's go — not implemented.
 - **Panel build 28** bench verdict and the panel BLE picker (PR #34)
   bench check: panel items, separate from this node update.
 - **HA package** (`firmware/home-assistant.yaml`): still not

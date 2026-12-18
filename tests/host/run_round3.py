@@ -30,8 +30,8 @@ def main():
                     output = log.snapshot()
                     print("\n".join(output))
                     checks = [line for line in output if "Round3Test" in line and "PASS " in line]
-                    if len(checks) != 18 or any("Round3Test" in line and "FAIL " in line for line in output):
-                        raise AssertionError(f"Expected 18 passing round 3 checks, found {len(checks)}")
+                    if len(checks) != 21 or any("Round3Test" in line and "FAIL " in line for line in output):
+                        raise AssertionError(f"Expected 21 passing round 3 checks, found {len(checks)}")
                 finally:
                     proc.terminate()
                     proc.wait(timeout=5)

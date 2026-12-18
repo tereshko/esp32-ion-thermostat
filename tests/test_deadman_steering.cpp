@@ -1,6 +1,6 @@
 // R3 (owner, 2026-12-15) — dead-man vs nursery steering mutual
 // exclusion. Both write the manual pair through the same
-// write_activity_pair(): the dead-man writes the baseline 68/78
+// write_activity_pair(): the dead-man writes the parked H-D/C+D pair
 // when the HA heartbeat goes stale, the steering law writes its
 // own pair every 30 s. The rule, pinned here through the pure
 // core decision (infinitesp_core::deadman_may_write): while

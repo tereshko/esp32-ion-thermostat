@@ -71,3 +71,8 @@ HA package (`home-assistant.yaml`) relies on those ids being exactly
 what they are today: they are hardcoded there (see
 `TODO-REVIEW-2026-12-05.md` in the repository root). Renaming the
 device or the numbers in the YAML will silently break the package.
+
+Build 55: Manual Heat/Cool setpoints are persistent nursery limits H/C.
+Nursery Stop Drop D replaces the separate Nursery Target. Run
+`python tools/package_node.py node-fw.zip` from the repository root to
+prepare the source kit without credentials or build caches.

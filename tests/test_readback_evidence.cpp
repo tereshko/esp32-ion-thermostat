@@ -38,21 +38,21 @@ TEST(deadman_settles_requested_baseline_before_safe_band_early_exit) {
   ComfortReadback evidence;
   evidence.observe(comfort(73, 78));
   auto queued = evidence.generation();
-  CHECK(deadman_baseline_action(false, false, false, evidence.heat(4), evidence.cool(4)) ==
+  CHECK(deadman_baseline_action(false, false, false, evidence.heat(4), evidence.cool(4), 68, 78) ==
         DeadmanBaselineAction::kWrite);
-  CHECK(deadman_baseline_action(true, false, true, evidence.heat(4), evidence.cool(4)) ==
+  CHECK(deadman_baseline_action(true, false, true, evidence.heat(4), evidence.cool(4), 68, 78) ==
         DeadmanBaselineAction::kWait);
   evidence.observe(comfort(68, 78));
   CHECK(deadman_baseline_action(true, evidence.pair_since(queued, 4, 68, 78), false,
-                                evidence.heat(4), evidence.cool(4)) ==
+                                evidence.heat(4), evidence.cool(4), 68, 78) ==
         DeadmanBaselineAction::kSettled);
-  CHECK(deadman_baseline_action(false, true, false, evidence.heat(4), evidence.cool(4)) ==
+  CHECK(deadman_baseline_action(false, true, false, evidence.heat(4), evidence.cool(4), 68, 78) ==
         DeadmanBaselineAction::kWait);
   queued = evidence.generation();  // a fresh outage cannot inherit an earlier reply
   CHECK(!evidence.pair_since(queued, 4, 68, 78));
   evidence.observe(comfort(73, 78));
   CHECK(deadman_baseline_action(false, evidence.pair_since(queued, 4, 68, 78), false,
-                                evidence.heat(4), evidence.cool(4)) ==
+                                evidence.heat(4), evidence.cool(4), 68, 78) ==
         DeadmanBaselineAction::kWrite);
 }
 
