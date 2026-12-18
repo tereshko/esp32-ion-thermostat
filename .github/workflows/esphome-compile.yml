@@ -28,3 +28,15 @@ jobs:
       - name: Compile node firmware
         working-directory: firmware
         run: esphome compile thermostat.yaml
+
+      - name: Package node source and compile clean copy
+        run: |
+          python tools/package_node.py "${{ runner.temp }}/node-fw.zip"
+          python -m zipfile -e "${{ runner.temp }}/node-fw.zip" "${{ runner.temp }}/node-clean"
+          cp firmware/secrets.yaml "${{ runner.temp }}/node-clean/secrets.yaml"
+          cd "${{ runner.temp }}/node-clean"
+          esphome compile thermostat.yaml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: node-fw-source
+          path: ${{ runner.temp }}/node-fw.zip

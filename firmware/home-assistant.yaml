@@ -10,7 +10,9 @@
 #
 # What this adds:
 #   1. Time-of-day profiles (Day / Evening / Night) written
-#      into the ESP's MANUAL 400A row at each period start.
+#      into the ESP's persisted H/C manual numbers at each period start.
+#      The node's Nursery Stop Drop number (D) is the parking distance;
+#      the package uses that node entity directly, without another helper.
 #      The wall must be in Touch-N-Go Manual for them to
 #      govern - the same wall contract.
 #   2. Hold semantics on top of the profiles:
@@ -28,7 +30,7 @@
 #   3. The ESP heartbeat for the dead-man return: the current
 #      epoch is written into the node's "HA Heartbeat" number
 #      every 5 minutes. If HA dies, the node notices on its
-#      own SNTP clock (thermostat.yaml).
+#      own monotonic clock (thermostat.yaml).
 #   4. An alert if the node itself goes unavailable > 1 h.
 #   5. A filter reminder based on real equipment run hours
 #      (compressor running OR blower turning), counted from
@@ -207,7 +209,10 @@ script:
                 'evening': states('input_number.hvac_evening_cool'),
                 'night': states('input_number.hvac_night_cool'),
                 'vacation': states('input_number.hvac_vacation_cool')}.get(period) | float(none) }}
-          cur_cool: "{{ states('number.diy_thermostat_manual_cool_setpoint') | float(none) }}"
+          cur_cool: >-
+            {%- set wanted = states('number.diy_thermostat_manual_cool_setpoint') | float(none) -%}
+            {%- set wall = states('sensor.diy_thermostat_wall_manual_cool_setpoint') | float(none) -%}
+            {{- wanted if states('switch.diy_thermostat_nursery_temperature_control') == 'on' or wall is none else wall -}}
           cool_first: "{{ cur_cool is not none and new_heat is not none and new_heat > cur_cool - 3 }}"
       # Unknown period or an unavailable helper: write nothing.
       - condition: template

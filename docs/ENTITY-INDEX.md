@@ -124,6 +124,14 @@ Entity ids the package expects on the node side (check at install):
   `object_id:` in the firmware) and
   `number.diy_thermostat_ha_heartbeat`.
 
+## Build 55 steering entities
+
+- Manual Heat Setpoint (H), Manual Cool Setpoint (C) are persisted inputs.
+- Nursery Stop Drop °F (D, 2–8, step 0.5, default 4) replaces Nursery Target.
+  Expected live ID: `number.korridor_diy_thermostat_nursery_stop_drop_degf`.
+- Wall Manual Heat/Cool Setpoint are independent, read-only 400A readings.
+- Steering Status reports `write refused: invalid manual pair` if C < H+3.
+
 ## Home Assistant package — automation logic in one line each
 
 - `script.hvac_apply_period` — writes one period's pair (or the

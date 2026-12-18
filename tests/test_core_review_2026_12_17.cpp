@@ -10,31 +10,29 @@
 
 using namespace infinitesp_core;
 
-TEST(CR_steer_pair_nan_target_uses_fallback) {
-  const float nan = std::nanf("");
-  CHECK(steer_pair(kSteerIdle, nan) == steer_pair(kSteerIdle, kSteerFallbackTargetF));
-  CHECK(steer_pair(kSteerHeat, nan) == steer_pair(kSteerHeat, kSteerFallbackTargetF));
-  CHECK(steer_pair(kSteerCool, nan) == steer_pair(kSteerCool, kSteerFallbackTargetF));
-  CHECK(steer_pair(kSteerIdle, INFINITY) == steer_pair(kSteerIdle, kSteerFallbackTargetF));
+TEST(CR_steer_pair_nan_target_refuses_invalid_manual_pair) {
+  for (int state : {kSteerIdle, kSteerHeat, kSteerCool}) {
+    const auto nan_heat = steer_pair(state, NAN, 76, 4);
+    const auto nan_cool = steer_pair(state, 72, NAN, 4);
+    CHECK(nan_heat.first < 0 && nan_heat.second < 0);
+    CHECK(nan_cool.first < 0 && nan_cool.second < 0);
+  }
+  CHECK(steer_pair(kSteerIdle, INFINITY, 76, 4).first < 0);
 }
 
 TEST(CR_steer_pair_nan_never_reaches_max_cooling) {
-  // Without the guard lroundf(NaN) landed on 50/53 (maximum cooling).
-  auto p = steer_pair(kSteerIdle, std::nanf(""));
-  CHECK_EQ(p.first, 68);
-  CHECK_EQ(p.second, 76);
+  auto p = steer_pair(kSteerIdle, NAN, 76, 4);
+  CHECK_EQ(p.first, -1);
+  CHECK_EQ(p.second, -1);
 }
 
-TEST(CR_steer_off_reset_nan_target_uses_fallback) {
-  const float nan = std::nanf("");
-  for (int mode : {kModeHeat, kModeCool, kModeAuto}) {
-    SteerOffReset a = steer_off_reset(mode, nan);
-    SteerOffReset b = steer_off_reset(mode, kSteerFallbackTargetF);
-    CHECK_EQ(a.write_heat, b.write_heat);
-    CHECK_EQ(a.heat_f, b.heat_f);
-    CHECK_EQ(a.write_cool, b.write_cool);
-    CHECK_EQ(a.cool_f, b.cool_f);
-  }
+TEST(CR_steer_off_reset_nan_target_refuses_invalid_active_value) {
+  CHECK(!steer_off_reset(kModeHeat, NAN, 76).write_heat);
+  CHECK(!steer_off_reset(kModeCool, 72, NAN).write_cool);
+  CHECK(!steer_off_reset(kModeAuto, NAN, 76).write_heat);
+  CHECK(!steer_off_reset(kModeAuto, 72, NAN).write_cool);
+  CHECK(steer_off_reset(kModeHeat, 72, NAN).write_heat);
+  CHECK(steer_off_reset(kModeCool, NAN, 76).write_cool);
 }
 
 TEST(CR_steer_status_text_no_ble_yet) {

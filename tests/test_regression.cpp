@@ -31,6 +31,7 @@
 
 #include "framework.h"
 #include "infinitesp_core.h"
+#include "steer_pair_fixtures.h"
 #include "vectors/vectors.h"
 
 using namespace infinitesp_core;
@@ -294,7 +295,7 @@ struct FakeDeadman {
   bool fired{false};
   int hb_epoch{0};  // 0 = never received since boot
   int hours{6};
-  int sh{68}, sc{78};  // manual pair; -1 = row not cached
+  int sh{68}, sc{80};  // manual pair; -1 = row not cached
   bool write_ok{true};
   int writes{0};
   bool steering_on{false};
@@ -320,7 +321,7 @@ struct FakeDeadman {
       return false;  // once per outage
     if (sh < 0 || sc < 0)
       return false;  // row not cached yet
-    if (sh >= 60 && sh <= 72 && sc >= 74 && sc <= 85)
+    if (sh == 68 && sc == 80)
       return false;  // inside the safe band: nothing stranded
     // R3: steering owns the pair while it is live — standing
     // down leaves fired clear, so the shot is not spent.
@@ -329,7 +330,7 @@ struct FakeDeadman {
     if (!write_ok)
       return false;  // refused by a hub guard: retry next tick
     sh = 68;
-    sc = 78;
+    sc = 80;
     fired = true;
     writes++;
     return true;
@@ -347,7 +348,7 @@ TEST(regr_deadman_default_6h_limit) {
   d.hb_epoch = now - 21600;  // age == limit fires (age < limit returns)
   CHECK(d.tick(now));
   CHECK_EQ(d.sh, 68);
-  CHECK_EQ(d.sc, 78);
+  CHECK_EQ(d.sc, 80);
   CHECK(d.fired);
   CHECK_EQ(d.writes, 1);
 }
@@ -392,8 +393,8 @@ TEST(regr_deadman_safe_band_grid) {
   // Fires iff EITHER byte sits outside the safe band
   // (heat 60-72, cool 74-85); a pair inside is left alone.
   const int now = 1800000000;
-  const int heats[] = {59, 60, 66, 72, 73};
-  const int cools[] = {73, 74, 79, 85, 86};
+  const int heats[] = {59, 60, 68, 72, 73};
+  const int cools[] = {73, 74, 80, 85, 86};
   int fires = 0;
   for (int h : heats) {
     for (int c : cools) {
@@ -401,19 +402,19 @@ TEST(regr_deadman_safe_band_grid) {
       d.hb_epoch = now - 30000;  // 8 h 20 m old, past the 6 h limit
       d.sh = h;
       d.sc = c;
-      bool expect = !(h >= 60 && h <= 72 && c >= 74 && c <= 85);
+      bool expect = !(h == 68 && c == 80);
       CHECK_EQ(d.tick(now), expect);
       if (expect) {
         fires++;
         CHECK_EQ(d.sh, 68);
-        CHECK_EQ(d.sc, 78);
+        CHECK_EQ(d.sc, 80);
       } else {
         CHECK_EQ(d.sh, h);
         CHECK_EQ(d.sc, c);
       }
     }
   }
-  CHECK_EQ(fires, 16);  // 25 cells minus the 9 inside the band
+  CHECK_EQ(fires, 24);  // only the parked pair needs no write
 }
 
 TEST(regr_deadman_hours_range_sweep) {
@@ -487,7 +488,7 @@ TEST(regr_deadman_row_not_cached_and_baseline_in_band) {
   // The baseline pair itself sits inside the safe band, so a
   // fired dead-man can never re-trigger on its own result.
   CHECK(68 >= 60 && 68 <= 72 && 78 >= 74 && 78 <= 85);
-  CHECK(comfort_pair_ok(68, 78));
+  CHECK(comfort_pair_ok(68, 80));
 }
 
 TEST(regr_deadman_steering_live_defers_without_spending_shot) {
@@ -516,7 +517,7 @@ TEST(regr_deadman_steering_live_defers_without_spending_shot) {
   CHECK(d.fired);
   CHECK_EQ(d.writes, 1);
   CHECK_EQ(d.sh, 68);
-  CHECK_EQ(d.sc, 78);
+  CHECK_EQ(d.sc, 80);
 }
 
 TEST(regr_deadman_steering_silent_sensor_still_rescues) {
@@ -570,9 +571,9 @@ TEST(regr_deadman_steering_off_with_good_sensor_fires) {
 TEST(regr_coldjump_law_cannot_emit_83_from_target_72) {
   const int states[] = {kSteerIdle, kSteerHeat, kSteerCool};
   for (int s : states) {
-    std::pair<int, int> p = steer_pair(s, 72.0f);
+    std::pair<int, int> p = fixture_pair(s, 72.0f);
     CHECK(p.first <= 74);  // heat call tops out at target + 1 + rounding
-    CHECK(p.second <= 76);  // idle tops out at target + 2, heat at + 4
+    CHECK(p.second <= 80);  // idle tops out at target + 2, heat at + 4
     CHECK(p.first != 83 && p.second != 83);
   }
 }
@@ -584,7 +585,7 @@ TEST(regr_steer_pair_bounded_by_target_full_sweep) {
   // where the band clamps pin it to an edge.
   for (int t = 40; t <= 110; t++) {
     for (int s : {kSteerIdle, kSteerHeat, kSteerCool}) {
-      std::pair<int, int> p = steer_pair(s, (float) t);
+      std::pair<int, int> p = fixture_pair(s, (float) t);
       CHECK(comfort_pair_ok(p.first, p.second));
       CHECK(p.first >= 50 && p.first <= 99);
       CHECK(p.second >= 50 && p.second <= 99);
@@ -598,7 +599,7 @@ TEST(regr_steer_pair_bounded_by_target_full_sweep) {
   for (int i = 100; i <= 198; i++) {
     float t = i * 0.5f;
     for (int s : {kSteerIdle, kSteerHeat, kSteerCool}) {
-      std::pair<int, int> p = steer_pair(s, t);
+      std::pair<int, int> p = fixture_pair(s, t);
       CHECK(comfort_pair_ok(p.first, p.second));
       CHECK(p.first >= 50 && p.second <= 99);
     }
@@ -612,7 +613,7 @@ TEST(regr_steer_pair_monotone_in_target) {
   for (int s : {kSteerIdle, kSteerHeat, kSteerCool}) {
     int prev_h = -1, prev_c = -1;
     for (int t = 40; t <= 110; t++) {
-      std::pair<int, int> p = steer_pair(s, (float) t);
+      std::pair<int, int> p = fixture_pair(s, (float) t);
       if (prev_h >= 0) {
         CHECK(p.first >= prev_h);
         CHECK(p.second >= prev_c);
@@ -655,7 +656,7 @@ TEST(regr_thresholds_full_grid_law_boundaries) {
       float on = oi / 10.0f;
       float off = fi / 10.0f;
       auto next_p = [on, off, t](int state, float sensor) {
-        return steer_next_state(state, sensor, t, -1, -1, 71, on, off);
+        return fixture_next(state, sensor, t, -1, -1, 71, on, off);
       };
       if (on > off) {
         CHECK_EQ(next_p(kSteerIdle, t - on), kSteerHeat);
@@ -717,14 +718,14 @@ TEST(regr_steer_no_direct_heat_cool_jump_sweep) {
   const float t = 73.0f;
   for (int i = -50; i <= 50; i++) {
     float sensor = t + i * 0.1f;
-    int from_heat = steer_next_state(kSteerHeat, sensor, t, -1, -1, 71);
-    int from_cool = steer_next_state(kSteerCool, sensor, t, -1, -1, 71);
+    int from_heat = fixture_next(kSteerHeat, sensor, t, -1, -1, 71);
+    int from_cool = fixture_next(kSteerCool, sensor, t, -1, -1, 71);
     CHECK(from_heat != kSteerCool);
     CHECK(from_cool != kSteerHeat);
     CHECK(from_heat == kSteerHeat || from_heat == kSteerIdle);
     CHECK(from_cool == kSteerCool || from_cool == kSteerIdle);
     // From idle the start thresholds are exact on this grid.
-    int from_idle = steer_next_state(kSteerIdle, sensor, t, -1, -1, 71);
+    int from_idle = fixture_next(kSteerIdle, sensor, t, -1, -1, 71);
     if (sensor <= t - 0.7f)
       CHECK_EQ(from_idle, kSteerHeat);
     else if (sensor >= t + 0.7f)
@@ -750,7 +751,7 @@ TEST(regr_steer_adoption_matrix) {
     for (int rpm : blowers) {
       for (int st : stored) {
         for (float s : sensors) {
-          int got = steer_next_state(kSteerIdle, s, t, comp, rpm, st);
+          int got = fixture_next(kSteerIdle, s, t, comp, rpm, st);
           int expect = kSteerIdle;
           if (comp == 1 && s > t + 0.3f)
             expect = kSteerCool;
@@ -765,8 +766,8 @@ TEST(regr_steer_adoption_matrix) {
   // heat call to cool, but a blower tail never flips a cool
   // call to heat (heat adoption is idle-only; the cool call
   // stops to idle on the cold sensor instead).
-  CHECK_EQ(steer_next_state(kSteerHeat, t + 0.5f, t, 1, -1, 71), kSteerCool);
-  CHECK_EQ(steer_next_state(kSteerCool, t - 0.5f, t, 0, 800, 74), kSteerIdle);
+  CHECK_EQ(fixture_next(kSteerHeat, t + 0.5f, t, 1, -1, 71), kSteerCool);
+  CHECK_EQ(fixture_next(kSteerCool, t - 0.5f, t, 0, 800, 74), kSteerIdle);
 }
 
 TEST(regr_steer_nan_sensor_never_starts_a_call) {
@@ -774,16 +775,16 @@ TEST(regr_steer_nan_sensor_never_starts_a_call) {
   // the law (isnan gate); the pure law itself also never
   // starts a call on NaN — every comparison is false.
   const float t = 73.0f;
-  CHECK_EQ(steer_next_state(kSteerIdle, NAN, t, -1, -1, 71), kSteerIdle);
-  CHECK_EQ(steer_next_state(kSteerIdle, NAN, t, 1, 800, 74), kSteerIdle);
+  CHECK_EQ(fixture_next(kSteerIdle, NAN, t, -1, -1, 71), kSteerIdle);
+  CHECK_EQ(fixture_next(kSteerIdle, NAN, t, 1, 800, 74), kSteerIdle);
   // NOTE (pinned current behaviour, not a verdict): NaN also
   // cannot STOP an active call in the pure law — the stop
   // comparison is false too, so a heat call stays a heat call.
   // The yaml's isnan gate is the protection that keeps a NaN
   // sensor from ever reaching the law mid-call; if that gate
   // is ever removed, this behaviour must be revisited.
-  CHECK_EQ(steer_next_state(kSteerHeat, NAN, t, -1, -1, 71), kSteerHeat);
-  CHECK_EQ(steer_next_state(kSteerCool, NAN, t, -1, -1, 71), kSteerCool);
+  CHECK_EQ(fixture_next(kSteerHeat, NAN, t, -1, -1, 71), kSteerHeat);
+  CHECK_EQ(fixture_next(kSteerCool, NAN, t, -1, -1, 71), kSteerCool);
 }
 
 TEST(regr_steer_target_rounding_sweep) {
@@ -791,41 +792,41 @@ TEST(regr_steer_target_rounding_sweep) {
   // n + 0.5 rounds to n + 1, n + 0.49 rounds to n — checked
   // where neither band clamp fires (t_i in 54..95); the
   // clamp edges get their own expectations below.
-  for (int n = 54; n <= 94; n++) {
-    std::pair<int, int> up = steer_pair(kSteerIdle, n + 0.5f);
+  for (int n = 54; n <= 90; n++) {
+    std::pair<int, int> up = fixture_pair(kSteerIdle, n + 0.5f);
     CHECK_EQ(up.first, n - 3);   // (n+1) - 4
-    CHECK_EQ(up.second, n + 5);  // (n+1) + 4
-    std::pair<int, int> down = steer_pair(kSteerIdle, n + 0.49f);
+    CHECK_EQ(up.second, n + 9);  // (n+1) + 4
+    std::pair<int, int> down = fixture_pair(kSteerIdle, n + 0.49f);
     CHECK_EQ(down.first, n - 4);
-    CHECK_EQ(down.second, n + 4);
+    CHECK_EQ(down.second, n + 8);
   }
   // Clamp edges: the rounding is the same, the clamps pin the
   // pair to the band (low: heat 50 / cool heat+3; high: cool
   // 99 / heat cool-3).
   std::pair<int, int> p;
-  p = steer_pair(kSteerIdle, 50.5f);  // -> 51 -> (47,55) -> (50,53)
+  p = fixture_pair(kSteerIdle, 50.5f);  // -> 51 -> (47,55) -> (50,53)
   CHECK_EQ(p.first, 50);
-  CHECK_EQ(p.second, 53);
-  p = steer_pair(kSteerIdle, 50.49f);  // -> 50 -> (46,54) -> (50,53)
+  CHECK_EQ(p.second, 59);
+  p = fixture_pair(kSteerIdle, 50.49f);  // -> 50 -> (46,54) -> (50,53)
   CHECK_EQ(p.first, 50);
-  CHECK_EQ(p.second, 53);
-  p = steer_pair(kSteerIdle, 51.5f);  // -> 52 -> (48,56) -> (50,53)
+  CHECK_EQ(p.second, 58);
+  p = fixture_pair(kSteerIdle, 51.5f);  // -> 52 -> (48,56) -> (50,53)
   CHECK_EQ(p.first, 50);
-  CHECK_EQ(p.second, 53);
-  p = steer_pair(kSteerIdle, 51.49f);  // -> 51 -> (47,55) -> (50,53)
+  CHECK_EQ(p.second, 60);
+  p = fixture_pair(kSteerIdle, 51.49f);  // -> 51 -> (47,55) -> (50,53)
   CHECK_EQ(p.first, 50);
-  CHECK_EQ(p.second, 53);
-  p = steer_pair(kSteerIdle, 97.5f);  // -> 98 -> (94,102) -> (96,99)
-  CHECK_EQ(p.first, 96);
+  CHECK_EQ(p.second, 59);
+  p = fixture_pair(kSteerIdle, 97.5f);  // -> 98 -> (94,102) -> (96,99)
+  CHECK_EQ(p.first, 92);
   CHECK_EQ(p.second, 99);
-  p = steer_pair(kSteerIdle, 97.49f);  // -> 97 -> (93,101) -> (96,99)
-  CHECK_EQ(p.first, 96);
+  p = fixture_pair(kSteerIdle, 97.49f);  // -> 97 -> (93,101) -> (96,99)
+  CHECK_EQ(p.first, 92);
   CHECK_EQ(p.second, 99);
-  p = steer_pair(kSteerIdle, 98.5f);  // -> 99 -> (95,103) -> (96,99)
-  CHECK_EQ(p.first, 96);
+  p = fixture_pair(kSteerIdle, 98.5f);  // -> 99 -> (95,103) -> (96,99)
+  CHECK_EQ(p.first, 92);
   CHECK_EQ(p.second, 99);
-  p = steer_pair(kSteerIdle, 98.49f);  // -> 98 -> (94,102) -> (96,99)
-  CHECK_EQ(p.first, 96);
+  p = fixture_pair(kSteerIdle, 98.49f);  // -> 98 -> (94,102) -> (96,99)
+  CHECK_EQ(p.first, 92);
   CHECK_EQ(p.second, 99);
 }
 
@@ -835,10 +836,10 @@ TEST(regr_steer_invalid_state_passes_through) {
   // out-of-range state passes through unchanged (except
   // compressor adoption, which can still claim a cool call).
   const float t = 73.0f;
-  CHECK_EQ(steer_next_state(7, t, t, -1, -1, 71), 7);
-  CHECK_EQ(steer_next_state(-1, t, t, -1, -1, 71), -1);
-  CHECK_EQ(steer_next_state(7, t + 0.5f, t, 1, -1, 71), kSteerCool);
-  CHECK_EQ(steer_next_state(7, t - 0.5f, t, 0, 800, 74), 7);
+  CHECK_EQ(fixture_next(7, t, t, -1, -1, 71), 7);
+  CHECK_EQ(fixture_next(-1, t, t, -1, -1, 71), -1);
+  CHECK_EQ(fixture_next(7, t + 0.5f, t, 1, -1, 71), kSteerCool);
+  CHECK_EQ(fixture_next(7, t - 0.5f, t, 0, 800, 74), 7);
 }
 
 // ------------------------------------------------------------
@@ -853,15 +854,15 @@ TEST(regr_off_reset_target_clamp_sweep) {
                            98.0f, 99.0f, 99.4f, 99.5f, 99.6f, 100.0f, 120.0f};
   const int clamped[] = {50, 50, 50, 50, 50, 50, 98, 99, 99, 99, 99, 99, 99};
   for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
-    SteerOffReset h = steer_off_reset(kModeHeat, targets[i]);
+    SteerOffReset h = fixture_reset(kModeHeat, targets[i]);
     CHECK(h.write_heat);
     CHECK_EQ(h.heat_f, clamped[i]);
     CHECK(!h.write_cool);
-    SteerOffReset c = steer_off_reset(kModeCool, targets[i]);
+    SteerOffReset c = fixture_reset(kModeCool, targets[i]);
     CHECK(!c.write_heat);
     CHECK(c.write_cool);
     CHECK_EQ(c.cool_f, clamped[i]);
-    SteerOffReset a = steer_off_reset(kModeAuto, targets[i]);
+    SteerOffReset a = fixture_reset(kModeAuto, targets[i]);
     // The top clamp fires when t + 3 > 99, i.e. t >= 97:
     // heat is pulled down to 96, cool pins at 99.
     int want_h = clamped[i] >= 97 ? 96 : clamped[i];
@@ -872,7 +873,7 @@ TEST(regr_off_reset_target_clamp_sweep) {
   // Whole-degree sweep: the Auto pair gap is exactly 3
   // everywhere, both bytes inside 50..99.
   for (int t = 50; t <= 99; t++) {
-    SteerOffReset r = steer_off_reset(kModeAuto, (float) t);
+    SteerOffReset r = fixture_reset(kModeAuto, (float) t);
     CHECK_EQ(r.cool_f - r.heat_f, 3);
     CHECK(r.heat_f >= 50 && r.cool_f <= 99);
   }
@@ -885,7 +886,7 @@ TEST(regr_off_reset_mode_sweep) {
   // the pair.
   const int modes[] = {-2, -1, 0, 1, 2, 3, 4, 5, 255};
   for (int m : modes) {
-    SteerOffReset r = steer_off_reset(m, 72.0f);
+    SteerOffReset r = fixture_reset(m, 72.0f);
     if (m == kModeHeat) {
       CHECK(r.write_heat && !r.write_cool);
       CHECK_EQ(r.heat_f, 72);

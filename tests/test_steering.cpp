@@ -9,12 +9,13 @@
 
 #include "framework.h"
 #include "infinitesp_core.h"
+#include "steer_pair_fixtures.h"
 
 using namespace infinitesp_core;
 
 // No equipment information: adoption can never fire.
 static int next(int state, float sensor, float target) {
-  return steer_next_state(state, sensor, target, -1, -1, 71);
+  return fixture_next(state, sensor, target, -1, -1, 71);
 }
 
 TEST(steer_start_stop_thresholds) {
@@ -55,16 +56,16 @@ TEST(steer_adoption_cool_from_compressor) {
   const float t = 73.0f;
   // Compressor running + sensor on the calling side of the stop
   // threshold: adopt the cool call from any state.
-  CHECK_EQ(steer_next_state(kSteerIdle, t + 0.5f, t, 1, -1, 71), kSteerCool);
-  CHECK_EQ(steer_next_state(kSteerHeat, t + 0.5f, t, 1, -1, 71), kSteerCool);
-  CHECK_EQ(steer_next_state(kSteerCool, t + 0.5f, t, 1, -1, 71), kSteerCool);
+  CHECK_EQ(fixture_next(kSteerIdle, t + 0.5f, t, 1, -1, 71), kSteerCool);
+  CHECK_EQ(fixture_next(kSteerHeat, t + 0.5f, t, 1, -1, 71), kSteerCool);
+  CHECK_EQ(fixture_next(kSteerCool, t + 0.5f, t, 1, -1, 71), kSteerCool);
   // At the stop threshold itself there is nothing to adopt: the
   // call is ending (adoption requires strictly above it), and a
   // just-stopped call cannot re-adopt itself.
-  CHECK_EQ(steer_next_state(kSteerIdle, t + 0.3f, t, 1, -1, 71), kSteerIdle);
+  CHECK_EQ(fixture_next(kSteerIdle, t + 0.3f, t, 1, -1, 71), kSteerIdle);
   // Compressor state unknown: no adoption.
-  CHECK_EQ(steer_next_state(kSteerIdle, t + 0.5f, t, -1, -1, 71), kSteerIdle);
-  CHECK_EQ(steer_next_state(kSteerIdle, t + 0.5f, t, 0, -1, 71), kSteerIdle);
+  CHECK_EQ(fixture_next(kSteerIdle, t + 0.5f, t, -1, -1, 71), kSteerIdle);
+  CHECK_EQ(fixture_next(kSteerIdle, t + 0.5f, t, 0, -1, 71), kSteerIdle);
 }
 
 TEST(steer_adoption_heat_from_blower) {
@@ -72,48 +73,48 @@ TEST(steer_adoption_heat_from_blower) {
   // Blower turning, compressor off, sensor below the stop
   // threshold, stored heat byte above target - 2 (71):
   // adopt the heat call.
-  CHECK_EQ(steer_next_state(kSteerIdle, t - 0.5f, t, 0, 800, 74), kSteerHeat);
-  CHECK_EQ(steer_next_state(kSteerIdle, t - 0.5f, t, 0, 800, 72), kSteerHeat);
+  CHECK_EQ(fixture_next(kSteerIdle, t - 0.5f, t, 0, 800, 74), kSteerHeat);
+  CHECK_EQ(fixture_next(kSteerIdle, t - 0.5f, t, 0, 800, 72), kSteerHeat);
   // Stored byte AT target - 2: below the adoption boundary,
   // so no adoption. A call the law itself just stopped parks
   // lower still (target - 4, the idle pair), so its blower
   // tail cannot re-adopt it either.
-  CHECK_EQ(steer_next_state(kSteerIdle, t - 0.5f, t, 0, 800, 71), kSteerIdle);
+  CHECK_EQ(fixture_next(kSteerIdle, t - 0.5f, t, 0, 800, 71), kSteerIdle);
   // Blower unknown or still: no adoption.
-  CHECK_EQ(steer_next_state(kSteerIdle, t - 0.5f, t, 0, -1, 74), kSteerIdle);
-  CHECK_EQ(steer_next_state(kSteerIdle, t - 0.5f, t, 0, 0, 74), kSteerIdle);
+  CHECK_EQ(fixture_next(kSteerIdle, t - 0.5f, t, 0, -1, 74), kSteerIdle);
+  CHECK_EQ(fixture_next(kSteerIdle, t - 0.5f, t, 0, 0, 74), kSteerIdle);
   // Compressor running rules the cool side first: with the
   // sensor this cold the compressor branch cannot fire, and a
   // running compressor also blocks heat adoption (comp != 0).
-  CHECK_EQ(steer_next_state(kSteerIdle, t - 0.5f, t, 1, 800, 74), kSteerIdle);
+  CHECK_EQ(fixture_next(kSteerIdle, t - 0.5f, t, 1, 800, 74), kSteerIdle);
   // Adoption only happens from idle.
-  CHECK_EQ(steer_next_state(kSteerCool, t - 0.5f, t, 0, 800, 74), kSteerIdle);
+  CHECK_EQ(fixture_next(kSteerCool, t - 0.5f, t, 0, 800, 74), kSteerIdle);
 }
 
 TEST(steer_pair_table) {
   std::pair<int, int> p;
-  p = steer_pair(kSteerIdle, 73.0f);
+  p = fixture_pair(kSteerIdle, 73.0f);
+  CHECK_EQ(p.first, 69);
+  CHECK_EQ(p.second, 81);
+  p = fixture_pair(kSteerHeat, 73.0f);
+  CHECK_EQ(p.first, 73);
+  CHECK_EQ(p.second, 81);
+  p = fixture_pair(kSteerCool, 73.0f);
   CHECK_EQ(p.first, 69);
   CHECK_EQ(p.second, 77);
-  p = steer_pair(kSteerHeat, 73.0f);
-  CHECK_EQ(p.first, 74);
-  CHECK_EQ(p.second, 77);
-  p = steer_pair(kSteerCool, 73.0f);
-  CHECK_EQ(p.first, 69);
-  CHECK_EQ(p.second, 72);
 }
 
 TEST(steer_pair_target_rounding) {
   // The pair works on lroundf(target): halves round away from 0.
-  std::pair<int, int> p = steer_pair(kSteerIdle, 73.5f);
+  std::pair<int, int> p = fixture_pair(kSteerIdle, 73.5f);
   CHECK_EQ(p.first, 70);
-  CHECK_EQ(p.second, 78);
-  p = steer_pair(kSteerIdle, 73.4f);
+  CHECK_EQ(p.second, 82);
+  p = fixture_pair(kSteerIdle, 73.4f);
   CHECK_EQ(p.first, 69);
-  CHECK_EQ(p.second, 77);
-  p = steer_pair(kSteerIdle, 72.5f);
+  CHECK_EQ(p.second, 81);
+  p = fixture_pair(kSteerIdle, 72.5f);
   CHECK_EQ(p.first, 69);
-  CHECK_EQ(p.second, 77);
+  CHECK_EQ(p.second, 81);
 }
 
 TEST(steer_pair_idle_drops_below_corridor) {
@@ -123,33 +124,33 @@ TEST(steer_pair_idle_drops_below_corridor) {
   // and the corridor was below 70. The idle pair must park
   // the heat byte below the corridor temperature, so a stop
   // ends the wall's call for sure: target - 4 / target + 4.
-  std::pair<int, int> p = steer_pair(kSteerIdle, 72.0f);
+  std::pair<int, int> p = fixture_pair(kSteerIdle, 72.0f);
   CHECK_EQ(p.first, 68);
-  CHECK_EQ(p.second, 76);
+  CHECK_EQ(p.second, 80);
 }
 
 TEST(steer_pair_edge_clamps) {
   std::pair<int, int> p;
   // Low edge: heat below 50 pins heat = 50, cool = heat + 3.
-  p = steer_pair(kSteerIdle, 51.0f);
+  p = fixture_pair(kSteerIdle, 51.0f);
   CHECK_EQ(p.first, 50);
-  CHECK_EQ(p.second, 53);
-  p = steer_pair(kSteerCool, 51.0f);
+  CHECK_EQ(p.second, 59);
+  p = fixture_pair(kSteerCool, 51.0f);
   CHECK_EQ(p.first, 50);
-  CHECK_EQ(p.second, 53);
-  p = steer_pair(kSteerHeat, 51.0f);
-  CHECK_EQ(p.first, 52);
   CHECK_EQ(p.second, 55);
+  p = fixture_pair(kSteerHeat, 51.0f);
+  CHECK_EQ(p.first, 51);
+  CHECK_EQ(p.second, 59);
   // High edge: cool above 99 pins cool = 99, heat = cool - 3.
-  p = steer_pair(kSteerIdle, 98.0f);
+  p = fixture_pair(kSteerIdle, 98.0f);
+  CHECK_EQ(p.first, 92);
+  CHECK_EQ(p.second, 99);
+  p = fixture_pair(kSteerHeat, 98.0f);
   CHECK_EQ(p.first, 96);
   CHECK_EQ(p.second, 99);
-  p = steer_pair(kSteerHeat, 98.0f);
-  CHECK_EQ(p.first, 96);
+  p = fixture_pair(kSteerCool, 98.0f);
+  CHECK_EQ(p.first, 92);
   CHECK_EQ(p.second, 99);
-  p = steer_pair(kSteerCool, 98.0f);
-  CHECK_EQ(p.first, 94);
-  CHECK_EQ(p.second, 97);
 }
 
 TEST(steer_pair_always_respects_deadband) {
@@ -160,7 +161,7 @@ TEST(steer_pair_always_respects_deadband) {
   const int states[] = {kSteerIdle, kSteerHeat, kSteerCool};
   for (float t : targets) {
     for (int s : states) {
-      std::pair<int, int> p = steer_pair(s, t);
+      std::pair<int, int> p = fixture_pair(s, t);
       CHECK(comfort_pair_ok(p.first, p.second));
       CHECK(p.first >= 50);
       CHECK(p.second <= 99);
@@ -174,17 +175,17 @@ TEST(steer_off_reset_is_mode_aware) {
   // Auto/Off/Fan Only write the pair target / target + 3, and
   // an unknown mode (-1, incl. the caller's stale-mode mapping)
   // falls back to the same pair.
-  SteerOffReset r = steer_off_reset(kModeHeat, 72.0f);
+  SteerOffReset r = fixture_reset(kModeHeat, 72.0f);
   CHECK(r.write_heat);
   CHECK_EQ(r.heat_f, 72);
   CHECK(!r.write_cool);
-  r = steer_off_reset(kModeCool, 72.0f);
+  r = fixture_reset(kModeCool, 72.0f);
   CHECK(!r.write_heat);
   CHECK(r.write_cool);
   CHECK_EQ(r.cool_f, 72);
   const int pair_modes[] = {kModeAuto, kModeOff, kModeFanOnly, -1};
   for (int m : pair_modes) {
-    r = steer_off_reset(m, 72.0f);
+    r = fixture_reset(m, 72.0f);
     CHECK(r.write_heat);
     CHECK_EQ(r.heat_f, 72);
     CHECK(r.write_cool);
@@ -197,7 +198,7 @@ TEST(steer_thresholds_defaults_match_old_law) {
   // original law at every boundary.
   const float t = 73.0f;
   auto next_p = [](int state, float sensor, float target) {
-    return steer_next_state(state, sensor, target, -1, -1, 71, 0.7f, 0.3f);
+    return fixture_next(state, sensor, target, -1, -1, 71, 0.7f, 0.3f);
   };
   CHECK_EQ(next_p(kSteerIdle, t - 0.7f, t), kSteerHeat);
   CHECK_EQ(next_p(kSteerIdle, t - 0.69f, t), kSteerIdle);
@@ -208,9 +209,9 @@ TEST(steer_thresholds_defaults_match_old_law) {
   CHECK_EQ(next_p(kSteerCool, t + 0.3f, t), kSteerIdle);
   CHECK_EQ(next_p(kSteerCool, t + 0.31f, t), kSteerCool);
   // And the no-threshold overload agrees with it everywhere.
-  CHECK_EQ(steer_next_state(kSteerIdle, t - 0.7f, t, -1, -1, 71),
+  CHECK_EQ(fixture_next(kSteerIdle, t - 0.7f, t, -1, -1, 71),
            next_p(kSteerIdle, t - 0.7f, t));
-  CHECK_EQ(steer_next_state(kSteerHeat, t - 0.3f, t, -1, -1, 71),
+  CHECK_EQ(fixture_next(kSteerHeat, t - 0.3f, t, -1, -1, 71),
            next_p(kSteerHeat, t - 0.3f, t));
 }
 
@@ -219,7 +220,7 @@ TEST(steer_thresholds_anton_example) {
   // the furnace starts at 71.2 and stops at 71.8; cool mirrors.
   const float t = 72.0f;
   auto next_p = [](int state, float sensor, float target) {
-    return steer_next_state(state, sensor, target, -1, -1, 71, 0.8f, 0.2f);
+    return fixture_next(state, sensor, target, -1, -1, 71, 0.8f, 0.2f);
   };
   // Boundaries computed with the same float expressions the law
   // compares against, so the edges are hit exactly.
@@ -252,7 +253,7 @@ TEST(steer_thresholds_invalid_fall_back_to_defaults) {
   // on the 0.7 / 0.3 defaults instead.
   const float t = 73.0f;
   auto next_bad = [](int state, float sensor, float target, float on, float off) {
-    return steer_next_state(state, sensor, target, -1, -1, 71, on, off);
+    return fixture_next(state, sensor, target, -1, -1, 71, on, off);
   };
   // Inverted (0.2 on / 0.5 off): behaves as 0.7 / 0.3.
   CHECK_EQ(next_bad(kSteerIdle, t - 0.7f, t, 0.2f, 0.5f), kSteerHeat);
@@ -269,13 +270,13 @@ TEST(steer_thresholds_invalid_fall_back_to_defaults) {
 TEST(steer_off_reset_pair_always_respects_deadband) {
   const float targets[] = {50.0f, 60.0f, 68.0f, 72.0f, 80.0f, 90.0f, 98.0f, 99.0f};
   for (float t : targets) {
-    SteerOffReset r = steer_off_reset(kModeAuto, t);
+    SteerOffReset r = fixture_reset(kModeAuto, t);
     CHECK(comfort_pair_ok(r.heat_f, r.cool_f));
     CHECK(r.heat_f >= 50);
     CHECK(r.cool_f <= 99);
     CHECK_EQ(r.cool_f, r.heat_f + 3);
     // Single-side writes land exactly on the target.
-    CHECK_EQ(steer_off_reset(kModeHeat, t).heat_f, (int) t);
-    CHECK_EQ(steer_off_reset(kModeCool, t).cool_f, (int) t);
+    CHECK_EQ(fixture_reset(kModeHeat, t).heat_f, (int) t);
+    CHECK_EQ(fixture_reset(kModeCool, t).cool_f, (int) t);
   }
 }

@@ -426,38 +426,28 @@ node build; `firmware/home-assistant.yaml` is its HA package.
   bus health).
 - Control: ten setpoint numbers (heat/cool × 5 activities) through the
   single guarded write-core of §6 — no climate component.
-- Sensor steering (nursery control, D12 in
-  `docs/STATUS-AND-PLAN.md`): the owner's two-state on/off law on
-  the BLE nursery sensor, evaluated every 30 s. HEAT — sensor ≤
-  target − 0.7 °F starts a call (wall heat byte = target + 1);
-  sensor ≥ target − 0.3 °F stops it (heat byte = target − 4; the
-  furnace's ~2 min blower tail carries the room the rest of the
-  way). COOL mirrors (+0.7 / +0.3, bytes target − 1 / target + 4).
-  Idle pair = target − 4 / target + 4: the stop drops the wall
-  setpoint below the corridor temperature so the wall's call ends
-  for sure (owner, 2026-12-17 — the old −2 park kept the gas
-  burning when the corridor sat below 70). The 0.7 / 0.3 offsets are
-  two HA numbers since PR #29 ("Nursery On/Off Offset °F",
-  defaults 0.7 / 0.3; a set that would invert the hysteresis is
-  rejected). Inert when the sensor is stale (>900 s) — no writes
-  without fresh data — and inert when the reading is outside
-  −10…50 °C (B7, 2026-12-15: discarded as invalid, law silent
-  exactly as if there were no temperature). Every 30 s tick
-  publishes why it did or did not move the pair on the
-  diagnostic "Steering Status" text sensor (R1: `ok` / `off` /
-  `BLE stale N s` / `BLE out of range` / `clock unsynced` /
-  `NaN` / `row cache stale` / `write refused`), logs every early
-  return, and the boot log states the restored steering state
-  (`steering = ON/OFF (restore)`). The last ~100 `steering` /
-  `InfinitESP` log lines sit in a RAM ring buffer (~11.7 KiB)
-  and replay to the log on the diagnostic "Dump Log" button
-  (R7), so a silent exit can be read after the fact. Switching
-  the control off writes the manual setpoint(s) back from the
-  target once, mode-aware (PR #23).
-  (The phase-4/phase-5 gradient form — manual bytes nudged toward
-  the room target, step clamped to ±6 °F per tick — is superseded
-  since 2026-12-01: this thermostat serves no wall temperature to
-  a SAM. See firmware-history/PHASE5 §3.)
+- Sensor steering (D12, build 55) uses the persisted manual heat H and
+  manual cool C numbers as independent nursery thresholds, with a shared
+  On/Off offset (defaults 0.7 / 0.3 °F) and Nursery Stop Drop D
+  (default 4 °F, range 2–8, step 0.5). There is no separate nursery target.
+  Every 30 s:
+  - Heat starts at sensor ≤ H − on and stops at sensor ≥ H − off.
+    The heat pair is (H, C+D).
+  - Cool starts at sensor ≥ C + on and stops at sensor ≤ C + off.
+    The cool pair is (H−D, C).
+  - Idle is (H−D, C+D). A running compressor may adopt cool above
+    C+off; a running blower with compressor off and stored heat above
+    H−2 may adopt heat below H−off. The parked byte cannot adopt a
+    stopped call merely from the blower tail.
+  The write-core preserves the 3 °F deadband and the 50–99 °F limit.
+  The rails change the other byte only when needed to retain the gap.
+  An invalid input pair (C < H+3) reports `write refused: invalid manual pair`
+  and does not write. Stale (>900 s), missing or out-of-range BLE
+  (−10…50 °C) also prevents writes. Manual H/C survive the wall's
+  read-back, which is shown separately as Wall Manual Heat/Cool Setpoint.
+  Switching off restores H only in Heat, C only in Cool, and H/C in
+  Auto, Off, Fan Only or an unknown/stale system mode. The wall remains
+  the controller and must be in Touch-N-Go Manual.
 - Fan circulation with call credit: real heating/cooling fan minutes
   count toward the hourly circulation target; the node only tops up
   the remainder, and only under its ownership rules. A parked fan
@@ -467,19 +457,12 @@ node build; `firmware/home-assistant.yaml` is its HA package.
   and the machine re-decides (PR #50, 2026-12-16 — before that, a
   steering write overwriting the shared verify record could park
   the tick forever).
-- Autonomy: SNTP clock next to the HA clock; a **dead-man return** —
-  if the Home Assistant heartbeat is older than the configured limit
-  (default 6 h) *and* the manual pair sits outside the safe band
-  (heat 60–72 °F, cool 74–85 °F), the node writes the safe pair
-  68/78 °F once and waits. Never fires before the first heartbeat.
-  While nursery steering is live (switch on, sensor reading
-  usable) the dead-man stands down — steering owns the pair (R3);
-  standing down does not spend the once-per-outage shot. The
-  outage counts as handled only once the wall serves 68/78 on a
-  poll read-back (R2): a queued write is not proof — and since
-  PR #50 (2026-12-16) the CURRENT cached pair must agree with the
-  last verification, so a stale 68/78 confirmation cannot mark a
-  new outage handled after the pair left the band again.
+- Autonomy: the dead-man measures HA heartbeat age from local monotonic
+  receipt. When the limit expires, it requests the parked H−D/C+D pair
+  if needed and waits for confirmation. A live nursery steering law
+  retains ownership while its sensor is usable. A stale/missing reading
+  allows the dead-man to park; it never spends the once-per-outage
+  action until a matching post-write poll confirms the pair.
 - HA side: Day/Evening/Night profiles (10:00 / 17:30 / 00:00), hold
   modes (Schedule / Temporary / Permanent / Vacation with a 55/85 °F
   vacation pair), a 5-minute heartbeat, node-offline alert, and a

@@ -17,6 +17,7 @@ mkdir -p build
   test_comfort.cpp \
   test_sysctrl.cpp \
   test_steering.cpp \
+  test_steering_manual.cpp \
   test_steering2.cpp \
   test_deadman_steering.cpp \
   test_deadman_heartbeat.cpp \

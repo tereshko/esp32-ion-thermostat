@@ -35,6 +35,7 @@
 
 #include "framework.h"
 #include "infinitesp_core.h"
+#include "steer_pair_fixtures.h"
 #include "../panel-fw/src/temp_units.h"
 #include "vectors/vectors.h"
 
@@ -179,7 +180,7 @@ TEST(modes2_off_reset_unknown_mode_values_fall_back_to_pair) {
   // rest of the "not Heat/Cool" set.
   const int modes[] = {5, 255, -2, -100};
   for (int m : modes) {
-    SteerOffReset r = steer_off_reset(m, 72.0f);
+    SteerOffReset r = fixture_reset(m, 72.0f);
     CHECK(r.write_heat);
     CHECK_EQ(r.heat_f, 72);
     CHECK(r.write_cool);

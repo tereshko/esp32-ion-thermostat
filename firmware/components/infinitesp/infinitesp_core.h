@@ -33,7 +33,7 @@ namespace infinitesp_core {
 // text sensor and prints it in the boot log, so the build the
 // live node runs is visible in HA. Pinned by
 // tests/test_node_version.cpp.
-inline constexpr int kNodeFwVersion = 54;
+inline constexpr int kNodeFwVersion = 55;
 
 // ------------------------------------------------------------
 // Frame codec (ABCD bus).
@@ -765,9 +765,9 @@ class ComfortReadback {
 
 enum class DeadmanBaselineAction { kWait, kWrite, kSettled };
 inline DeadmanBaselineAction deadman_baseline_action(bool requested, bool confirmed,
-                                                       bool in_flight, int heat, int cool) {
+                                                       bool in_flight, int heat, int cool, int parked_heat, int parked_cool) {
   if (requested && confirmed) return DeadmanBaselineAction::kSettled;
-  if (in_flight || heat < 0 || cool < 0 || (heat >= 60 && heat <= 72 && cool >= 74 && cool <= 85))
+  if (in_flight || heat < 0 || cool < 0 || (heat == parked_heat && cool == parked_cool))
     return DeadmanBaselineAction::kWait;
   return DeadmanBaselineAction::kWrite;
 }
@@ -848,7 +848,7 @@ inline bool rate_limit_ok(uint32_t last_write_ms, uint32_t now_ms, uint32_t min_
 constexpr int kSteerIdle = 0;
 constexpr int kSteerHeat = 1;
 constexpr int kSteerCool = 2;
-constexpr float kSteerFallbackTargetF = 72.0f;  // used when the target is NaN/inf
+constexpr float kSteerStopDropDefault = 4.0f;
 constexpr float kSteerOnOffsetDefault = 0.7f;
 constexpr float kSteerOffOffsetDefault = 0.3f;
 constexpr float kSteerOnOffsetMin = 0.1f;
@@ -923,6 +923,7 @@ enum class SteerSensorReason : uint8_t {
   // unanswerable from the status entity.
   kRowCacheStale = 6,  // 400A manual row not cached yet, or its cache older than the 90 s write ceiling
   kWriteRefused = 7,   // row cache fresh, but the hub write-core refused the law's write
+  kInvalidManualPair = 8,
 };
 
 inline SteerSensorReason steer_sensor_reason(float t_c, int ble_age_s, int now_ts) {
@@ -957,6 +958,8 @@ inline const char *steer_sensor_reason_name(SteerSensorReason r) {
       return "row cache stale";
     case SteerSensorReason::kWriteRefused:
       return "write refused";
+    case SteerSensorReason::kInvalidManualPair:
+      return "write refused: invalid manual pair";
   }
   return "unknown";
 }
@@ -981,11 +984,11 @@ inline std::string steer_status_text(SteerSensorReason r, int ble_age_s) {
 
 // R3 (owner, 2026-12-15) — dead-man vs nursery steering mutual
 // exclusion. Both write the manual pair through the same
-// write_activity_pair(): the dead-man writes the baseline 68/78
+// write_activity_pair(): the dead-man writes the parked H-D/C+D pair
 // when the HA heartbeat goes stale, the steering law writes its
 // own pair every 30 s. Without a rule the dead-man can kill a
 // call the law just started (a heat call at target 73 parks
-// heat at 74, outside the dead-man's safe band, so the dead-man
+// a heat call writes H rather than its parked H-D, so the dead-man
 // would "rescue" it back to 68) — and the law would then rewrite
 // its pair one tick later, so the two would fight once per
 // outage. The rule: while steering is enabled AND its sensor
@@ -1003,105 +1006,67 @@ inline bool deadman_may_write(bool steering_on, SteerSensorReason sensor_reason)
   return !(steering_on && sensor_reason == SteerSensorReason::kOk);
 }
 
-// Next call state. Adoption runs first: a call the equipment is
-// already running is adopted so the same stop thresholds govern
-// it — compressor running adopts a cool call (sensor still on
-// the calling side of the stop threshold); a turning blower
-// with the stored heat byte above target - 2 adopts a heat call.
-// The stored-byte condition keeps the furnace's blower tail
-// from re-adopting a call this law just stopped: a stopped call
-// parks at target - 4 (the idle pair), below that boundary.
-//   compressor: -1 unknown, 0 off, 1 running
-//   blower_rpm: -1 unknown, otherwise >= 0
-//   stored_heat_f: the manual row's stored heat byte
-// The threshold parameters are sanitized (insane pairs fall
-// back to the 0.7 / 0.3 defaults); the no-threshold overload
-// below is exactly the original law.
-inline int steer_next_state(int state, float sensor_f, float target_f, int compressor,
-                            int blower_rpm, int stored_heat_f, float on_off, float off_off) {
-  SteerThresholds th = steer_sanitize_thresholds(on_off, off_off);
-  int t_i = (int) lroundf(target_f);
-  if (compressor == 1 && state != kSteerCool && sensor_f > target_f + th.off_off)
-    state = kSteerCool;
-  else if (compressor == 0 && blower_rpm > 0 && state == kSteerIdle &&
-           sensor_f < target_f - th.off_off && stored_heat_f > t_i - 2)
-    state = kSteerHeat;
-  if (state == kSteerHeat && sensor_f >= target_f - th.off_off)
-    state = kSteerIdle;
-  else if (state == kSteerCool && sensor_f <= target_f + th.off_off)
-    state = kSteerIdle;
-  else if (state == kSteerIdle && sensor_f <= target_f - th.on_off)
-    state = kSteerHeat;
-  else if (state == kSteerIdle && sensor_f >= target_f + th.on_off)
-    state = kSteerCool;
-  return state;
+// Manual H/C are the user's targets. D only moves the parked bytes.
+inline bool steer_manual_pair_valid(float heat, float cool) {
+  return std::isfinite(heat) && std::isfinite(cool) &&
+         heat >= 40 && heat <= 99 && cool >= 40 && cool <= 99 &&
+         cool >= heat + 3;
 }
 
-inline int steer_next_state(int state, float sensor_f, float target_f, int compressor,
-                            int blower_rpm, int stored_heat_f) {
-  return steer_next_state(state, sensor_f, target_f, compressor, blower_rpm, stored_heat_f,
-                          kSteerOnOffsetDefault, kSteerOffOffsetDefault);
+inline bool steer_stop_drop_valid(float drop) {
+  return std::isfinite(drop) && drop >= 2 && drop <= 8;
 }
 
-// The pair as a pure function of (state, target):
-//   heat call: heat = target + 1, cool = target + 4
-//   cool call: heat = target - 4, cool = target - 1
-//   idle:      heat = target - 4, cool = target + 4
-// The idle pair parks the wall setpoint 4 F away from the
-// target on both sides so a stop ends the wall's call for
-// sure: the wall calls heat while its own (corridor) sensor
-// sits below the heat byte, and on the night of 2026-12-17
-// the old target - 2 park (70 at target 72) kept the gas
-// burning because the corridor was below 70. A stop must
-// drop the byte below the corridor temperature, not merely
-// below the nursery target. (Owner, 2026-12-17.)
-// Clamps keep the pair writable at the edges: heat below 50
-// pins heat to 50 and cool to heat + 3; cool above 99 pins cool
-// to 99 and heat to cool - 3 (applied in this order).
-inline std::pair<int, int> steer_pair(int state, float target_f) {
-  // A non-finite target (a corrupt restored value) must not reach lroundf:
-  // it would land on 50/53, i.e. maximum cooling.
-  if (!std::isfinite(target_f))
-    target_f = kSteerFallbackTargetF;
-  int t_i = (int) lroundf(target_f);
-  int ph, pc;
-  if (state == kSteerHeat) {
-    ph = t_i + 1;
-    pc = t_i + 4;
-  } else if (state == kSteerCool) {
-    ph = t_i - 4;
-    pc = t_i - 1;
-  } else {
-    ph = t_i - 4;
-    pc = t_i + 4;
-  }
+inline float steer_sanitize_stop_drop(float drop) {
+  return steer_stop_drop_valid(drop) ? drop : kSteerStopDropDefault;
+}
+
+inline std::pair<int, int> steer_pair(int state, float heat, float cool, float drop) {
+  if (!steer_manual_pair_valid(heat, cool))
+    return {-1, -1};
+  drop = steer_sanitize_stop_drop(drop);
+  int ph = (int) lroundf(state == kSteerHeat ? heat : heat - drop);
+  int pc = (int) lroundf(state == kSteerCool ? cool : cool + drop);
+  // Clamp the lower heat rail first, then the upper cool rail.
+  // Repair a deadband only if the clamp actually narrowed it.
   if (ph < 50) {
     ph = 50;
-    pc = ph + 3;
+    pc = std::max(pc, ph + 3);
   }
   if (pc > 99) {
     pc = 99;
-    ph = pc - 3;
+    ph = std::min(ph, pc - 3);
   }
   return {ph, pc};
 }
 
-// What the nursery switch-off reset writes (owner, 2026-12-10).
-// The heat/cool pair with its 3 F gap is an AUTO-mode concept:
-// in Heat mode only heat matters and cool may sit anywhere
-// (even equal to heat); in Cool mode only cool matters. So the
-// reset is mode-aware, using the polled 4605 system mode:
-//   Heat: heat := target, cool untouched
-//   Cool: cool := target, heat untouched
-//   Auto / Off / Fan Only / unknown: heat := target,
-//     cool := target + 3 (no active side to privilege, so the
-//     pair lands with its gap; unknown/stale mode falls back
-//     to the same pair — the caller maps stale to -1)
-// Before this, switch-off wrote nothing and the house heated to
-// whatever heat byte tracking had last left standing (target 72,
-// heat at 74 -> house heated to 74; the mirror image over-cools
-// in summer). A false write_* flag means "do not touch that
-// byte"; the value beside it is then meaningless (-1).
+// Adoption precedes normal hysteresis. The blower tail alone never adopts a
+// parked byte, including the lower clamp. A colder sensor can always start.
+inline int steer_next_state(int state, float sensor_f, float heat, float cool, float drop,
+                            int compressor, int blower_rpm, int stored_heat_f,
+                            float on_off = kSteerOnOffsetDefault,
+                            float off_off = kSteerOffOffsetDefault) {
+  if (!steer_manual_pair_valid(heat, cool))
+    return state;
+  const auto th = steer_sanitize_thresholds(on_off, off_off);
+  const int parked_heat = steer_pair(kSteerIdle, heat, cool, drop).first;
+  if (compressor == 1 && state != kSteerCool && sensor_f > cool + th.off_off)
+    state = kSteerCool;
+  else if (compressor == 0 && blower_rpm > 0 && state == kSteerIdle &&
+           sensor_f < heat - th.off_off && stored_heat_f > heat - 2 && stored_heat_f > parked_heat)
+    state = kSteerHeat;
+  if (state == kSteerHeat && sensor_f >= heat - th.off_off)
+    state = kSteerIdle;
+  else if (state == kSteerCool && sensor_f <= cool + th.off_off)
+    state = kSteerIdle;
+  else if (state == kSteerIdle && sensor_f <= heat - th.on_off)
+    state = kSteerHeat;
+  else if (state == kSteerIdle && sensor_f >= cool + th.on_off)
+    state = kSteerCool;
+  return state;
+}
+
+// Restore the active setpoint alone in Heat/Cool; a paired reset must be valid.
 struct SteerOffReset {
   bool write_heat;
   int heat_f;
@@ -1109,24 +1074,16 @@ struct SteerOffReset {
   int cool_f;
 };
 
-inline SteerOffReset steer_off_reset(int mode, float target_f) {
-  if (!std::isfinite(target_f))
-    target_f = kSteerFallbackTargetF;
-  int t = (int) lroundf(target_f);
-  if (t < 50)
-    t = 50;
-  if (t > 99)
-    t = 99;
-  if (mode == kModeHeat)
-    return {true, t, false, -1};
-  if (mode == kModeCool)
-    return {false, -1, true, t};
-  int pc = t + 3;
-  if (pc > 99) {
-    pc = 99;
-    t = pc - 3;
-  }
-  return {true, t, true, pc};
+inline SteerOffReset steer_off_reset(int mode, float heat, float cool) {
+  if (mode == kModeHeat && std::isfinite(heat) && heat >= 40 && heat <= 99)
+    return {true, std::max(50, (int) lroundf(heat)), false, -1};
+  if (mode == kModeCool && std::isfinite(cool) && cool >= 40 && cool <= 99)
+    return {false, -1, true, std::max(50, (int) lroundf(cool))};
+  if (mode == kModeHeat || mode == kModeCool || !steer_manual_pair_valid(heat, cool))
+    return {false, -1, false, -1};
+  int ph = std::max(50, (int) lroundf(heat));
+  int pc = std::max(ph + 3, (int) lroundf(cool));
+  return {true, ph, true, pc};
 }
 
 // ------------------------------------------------------------
