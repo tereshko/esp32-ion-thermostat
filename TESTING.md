@@ -152,3 +152,8 @@ Additional host coverage:
 - `bash tests/host/run_units.sh` checks SAM replies and pushes,
   passive and fixed units, comfort write guards, and diagnostic
   frame size and CRC over a PTY.
+
+- `bash tests/host/run_round3.sh` exercises reply attribution, diagnostic
+  timeouts on a busy bus, pinned notifications, and 400A confirmation
+  from the production parser and main loop. Unit tests also cover
+  overlapping writes and unsolicited read-backs.

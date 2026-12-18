@@ -33,7 +33,7 @@ namespace infinitesp_core {
 // text sensor and prints it in the boot log, so the build the
 // live node runs is visible in HA. Pinned by
 // tests/test_node_version.cpp.
-inline constexpr int kNodeFwVersion = 53;
+inline constexpr int kNodeFwVersion = 54;
 
 // ------------------------------------------------------------
 // Frame codec (ABCD bus).
@@ -703,32 +703,64 @@ inline RowValidation build_sysctrl_repeat(const std::vector<uint8_t> &served,
   return result;
 }
 
-// Capture the actual 400A reply separately from the write-through RMW cache.
+// Keep live telemetry separate from evidence for the current logical write.
 class ComfortReadback {
  public:
-  void observe(const std::vector<uint8_t> &row, bool celsius = false) {
+  // Take a new token at enqueue. A repeat keeps the original token, while a
+  // new writer cannot accidentally settle an older caller's request.
+  void begin_write() {
+    advance_generation_();
+    request_ = generation_;
+    confirmed_ = false;
+  }
+
+  void observe(const std::vector<uint8_t> &row, bool celsius = false, bool confirms_write = true) {
     if (comfort_row_valid_for_rmw(row, celsius) != RowValidation::kOk) return;
     for (size_t i = 0; i < bytes_.size(); ++i) bytes_[i] = row[i];
-    if (++generation_ == 0) ++generation_;  // reserve zero for "no reply"
+    has_bytes_ = true;
+    if (!confirms_write) return;
+    verified_bytes_ = bytes_;
+    confirmed_ = true;
+    advance_generation_();
   }
+
   uint32_t generation() const { return generation_; }
   int heat(uint8_t activity) const { return field(activity, 0); }
   int cool(uint8_t activity) const { return field(activity, 1); }
   int fan(uint8_t activity) const { return field(activity, 2); }
   bool fan_since(uint32_t since, uint8_t activity, uint8_t fan) const {
-    return generation_ != since && this->fan(activity) == fan;
+    return confirmed_since_(since, activity) && matches_(activity, 2, fan);
   }
   bool pair_since(uint32_t since, uint8_t activity, uint8_t heat_f, uint8_t cool_f) const {
-    return generation_ != since && heat(activity) == heat_f && cool(activity) == cool_f;
+    return confirmed_since_(since, activity) && matches_(activity, 0, heat_f) && matches_(activity, 1, cool_f);
   }
 
  private:
+  void advance_generation_() {
+    if (++generation_ == 0) ++generation_;  // reserve zero for no reply/request
+  }
+
+  bool confirmed_since_(uint32_t since, uint8_t activity) const {
+    return confirmed_ && generation_ != since && activity < kComfortActivityCount &&
+           (request_ == 0 || request_ == since);
+  }
+
+  bool matches_(uint8_t activity, size_t offset, uint8_t value) const {
+    const size_t index = activity * kComfortEntrySize + offset;
+    return verified_bytes_[index] == value && bytes_[index] == value;
+  }
+
   int field(uint8_t activity, size_t offset) const {
-    if (generation_ == 0 || activity >= kComfortActivityCount) return -1;
+    if (!has_bytes_ || activity >= kComfortActivityCount) return -1;
     return bytes_[activity * kComfortEntrySize + offset];
   }
+
   std::array<uint8_t, kComfortRowSize> bytes_{};
+  std::array<uint8_t, kComfortRowSize> verified_bytes_{};
   uint32_t generation_{};
+  uint32_t request_{};
+  bool has_bytes_{false};
+  bool confirmed_{false};
 };
 
 enum class DeadmanBaselineAction { kWait, kWrite, kSettled };

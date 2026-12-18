@@ -35,6 +35,7 @@ mkdir -p build
   test_verify_repeat.cpp \
   test_verify_fixes.cpp \
   test_readback_evidence.cpp \
+  test_core_round3.cpp \
   test_queue_ble_telemetry.cpp \
   test_panel_wifi.cpp \
   test_panel_clock.cpp \
