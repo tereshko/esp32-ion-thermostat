@@ -1098,6 +1098,25 @@ inline std::pair<int, int> steer_pair(int state, float target, float manual_heat
   return {ph, pc};
 }
 
+// Build 61 (owner, 2026-12-19 — re-seed adopt gate): a wall row
+// equal to one of the wall's schedule profiles (home/away/sleep/
+// wake, activities 0-3 of the 400A row) is a RE-SEED, not a hand
+// edit — the wall re-seeds its Manual slot from the active
+// profile whenever the user enters manual mode or the profile
+// changes. Adopting it would copy the schedule's numbers into
+// the owner's manual pair (a re-seed to a 73/79 profile would
+// set H=73). The tick treats such a row as a re-seed and
+// re-asserts the law's pair instead of adopting. The false
+// positive is a hand edit to exactly a profile value: it is
+// overwritten too, and the owner can put it back — or set H/C
+// in HA instead, or steer off while hand-driving the wall.
+inline bool steer_pair_matches_profile(std::pair<int, int> row, const std::pair<int, int> profiles[4]) {
+  for (int i = 0; i < 4; i++)
+    if (row == profiles[i])
+      return true;
+  return false;
+}
+
 // Build 57 (owner, 2026-12-18) — who owns the wall pair on a
 // tick. The 30 s law tick recomputes the pair it wants and
 // compares it with the pair the wall actually serves (the poll

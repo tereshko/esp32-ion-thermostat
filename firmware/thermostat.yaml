@@ -1561,6 +1561,22 @@ interval:
               write_in_flight);
           if (supersede)
             decision = {infinitesp_core::SteerPairAction::kWrite, desired.first, desired.second};
+          // BUILD 61 (re-seed adopt gate): the decision above
+          // cannot tell a hand edit from a wall re-seed — both
+          // move the row. A row equal to one of the wall's
+          // schedule profiles is a re-seed: adopt would copy the
+          // schedule's numbers into the owner's manual pair, so
+          // re-assert the law's pair instead. See
+          // steer_pair_matches_profile. The false positive is a
+          // hand edit to exactly a profile value — overwritten
+          // here too; H/C in HA is the way to set such a pair.
+          if (decision.action == infinitesp_core::SteerPairAction::kAdopt) {
+            std::pair<int, int> profiles[4];
+            for (int a = 0; a < 4; a++)
+              profiles[a] = {hub->get_activity_heat_f(a), hub->get_activity_cool_f(a)};
+            if (infinitesp_core::steer_pair_matches_profile({decision.heat_f, decision.cool_f}, profiles))
+              decision = {infinitesp_core::SteerPairAction::kWrite, desired.first, desired.second};
+          }
           if (decision.action == infinitesp_core::SteerPairAction::kNothing) {
             // Actual wall readback already satisfies the law.
             if (served == desired) {

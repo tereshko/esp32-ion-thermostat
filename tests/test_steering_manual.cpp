@@ -621,6 +621,17 @@ TEST(manual_pair_decision_adopted_edit_still_preserved) {
   CHECK_EQ((int) d.action, (int) SteerPairAction::kNothing);
 }
 
+TEST(manual_pair_matches_profile) {
+  // BUILD 61 (re-seed adopt gate): the helper the tick uses to
+  // tell a wall re-seed from a hand edit.
+  const std::pair<int, int> profiles[4] = {{68, 76}, {60, 80}, {68, 76}, {68, 76}};
+  CHECK(steer_pair_matches_profile({68, 76}, profiles));
+  CHECK(steer_pair_matches_profile({60, 80}, profiles));
+  CHECK(!steer_pair_matches_profile({75, 79}, profiles));
+  CHECK(!steer_pair_matches_profile({73, 79}, profiles));
+  CHECK(!steer_pair_matches_profile({-1, -1}, profiles));
+}
+
 TEST(manual_next_state_parked_row_goes_idle) {
   // BUILD 59 (state-machine hunt, bug 1): a wall row parked
   // (by hand, or by the dead-man) while the law is calling

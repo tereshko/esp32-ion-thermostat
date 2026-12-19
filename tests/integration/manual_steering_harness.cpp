@@ -46,8 +46,16 @@ struct Hub {
     wall.cool_f = cool = c;
   }
   std::vector<std::pair<int,int>> writes;
-  int get_activity_heat_f(int a) const { return a == 4 ? heat : 70; }
-  int get_activity_cool_f(int a) const { return a == 4 ? cool : 75; }
+  // Schedule profiles (home/away/sleep/wake) — the documented
+  // wall values (68/76, 60/80, 68/76, 68/76); a test may move
+  // one to model a re-seed source.
+  std::pair<int, int> profiles[4] = {{68, 76}, {60, 80}, {68, 76}, {68, 76}};
+  int get_activity_heat_f(int a) const {
+    return a == 4 ? heat : (a >= 0 && a < 4 ? profiles[a].first : 70);
+  }
+  int get_activity_cool_f(int a) const {
+    return a == 4 ? cool : (a >= 0 && a < 4 ? profiles[a].second : 75);
+  }
   int get_compressor_state() const { return comp; }
   int get_blower_rpm() const { return rpm; }
   int get_system_mode() const { return mode; }
@@ -351,6 +359,35 @@ TEST(steering_yaml_confirmed_park_then_wall_restores_call_pair) {
   CHECK(env.hub.writes.back() == std::make_pair(71, 83));
   env.tick(72);
   env.tick(72);
+  CHECK_EQ(env.hub.wall.heat_f, 71);
+}
+TEST(steering_yaml_reseed_to_profile_is_not_adopted) {
+  // BUILD 61 (re-seed adopt gate, 08:25 evidence): call (75, 79)
+  // → stop, park (71, 83) confirmed → the wall re-seeds Manual
+  // to the active (home) profile (73, 79) → ticks: the law
+  // re-asserts the park and does NOT adopt 73 into the manual
+  // numbers. (The wall row is integral — the 73.5 on the live
+  // dashboard can only be an HA-side set, not an adopt; the
+  // repro uses the integer 73 the wall can actually hold.)
+  Controller env;
+  env.nursery_heat_on_f.state = 71.5f;
+  env.nursery_heat_off_f.state = 71.7f;
+  env.set_cool(79);
+  env.set_heat(75);
+  env.hub.profiles[0] = {73, 79};  // home profile holds 73/79
+  env.tick(71.4);  // call (75, 79)
+  CHECK(env.hub.writes.back() == std::make_pair(75, 79));
+  env.tick(71.8);  // stop: park (71, 83) confirmed
+  CHECK(env.hub.writes.back() == std::make_pair(71, 83));
+  CHECK_EQ(env.hub.wall.heat_f, 71);
+  env.hub.poll(73, 79);  // the wall re-seeds Manual from its home profile
+  env.tick(72);
+  CHECK(env.hub.writes.back() == std::make_pair(71, 83));  // park re-asserted, not adopted
+  CHECK_EQ(env.manual_heat_setpoint.state, 75);
+  CHECK_EQ(env.manual_cool_setpoint.state, 79);
+  env.tick(72);
+  env.tick(72);
+  CHECK_EQ(env.hub.writes.size(), 3);
   CHECK_EQ(env.hub.wall.heat_f, 71);
 }
 TEST(steering_yaml_new_call_supersedes_pending_stop) {
