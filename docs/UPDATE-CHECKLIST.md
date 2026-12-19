@@ -9,11 +9,13 @@ monotonic heartbeat), PR #56 (idle pair target±4), PR #57 (reviewed
 core fixes, build 53), PR #58 (integration tests) and PR #59
 (review-regression fixes, build 54), PR #61 (manual-pair law, build 55), PR #63
 (absolute thresholds, build 56) and PR #64 (manual pair is the call pair,
-build 57) have merged. Build 58 (PR #65, in flight): the parked pair moves
+build 57) have merged. Build 58 (PR #65): the parked pair moves
 from (target−4, target+4) to (H−4, C+4) = (71, 83), a refused stop write is
 retried (stop-stick fix), and the -Wformat warning in the 400A row-cache-age
 log is fixed. No entities change — the checks below are unchanged except the
-version number in §4.1 and the idle pair in §4 check 10.
+version number in §4.1 and the idle pair in §4 check 10. Build 59 retries
+a dropped/unverified steering write after verification disarms and preserves
+wall edits across subsequent idle ticks.
 The device flash is Anton's job (OTA); this file is the HA side.
 PRs #50–#54 and #56–#59 add no entities and no dashboard changes — the checks
 below are unchanged except the version number in §4.1.
@@ -87,7 +89,7 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
 ## 4. Verify after flashing
 
 1. **Version:** `text_sensor.korridor_diy_thermostat_node_firmware_version`
-   reads `node-fw build 58`. If it reads an older build, the flash
+   reads `node-fw build 59`. If it reads an older build, the flash
    did not land — do not trust the new entities yet.
 2. **Thresholds move the law:** set Target 72, Heat On 71.4,
    Heat Off 71.8, steering on. Heat must start at 71.4 °F and stop

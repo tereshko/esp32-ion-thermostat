@@ -289,14 +289,11 @@ globals:
     type: uint32_t
     restore_value: false
     initial_value: '0'
-  # --- Steering pair ownership (build 57, RAM only) ---
-  # The pair the law last WROTE itself (-1 = none yet this
-  # boot, or invalidated by a switch-off reset / dead-man
-  # write). It means "the law wrote this", never "the wall
-  # holds this": an adopted manual pair does NOT update it.
-  # The tick decision (infinitesp_core::steer_pair_decision)
-  # reads it to tell a refused write (retry) from a manual
-  # wall edit (adopt).
+  # --- Steering pair ownership (RAM only) ---
+  # Last requested or acknowledged law pair. A queued write
+  # remains pending until actual wall readback or verification.
+  # An adopted manual edit acknowledges the newly calculated
+  # law pair without writing it. -1 invalidates ownership.
   - id: steer_written_heat
     type: int
     restore_value: false
@@ -305,7 +302,11 @@ globals:
     type: int
     restore_value: false
     initial_value: '-1'
-  # The law state, manual numbers, and cached wall pair as of
+  - id: steer_write_pending
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  # The law state, manual numbers, and served wall pair as of
   # the previous tick that reached the pair logic (-1 / NaN /
   # -1 = none seen yet). The tick compares against them to
   # tell a law-side change (write) from a wall-side change
@@ -1326,8 +1327,9 @@ interval:
             publish_status();
             return;
           }
-          int stored_heat = id(infinitesp_hub).get_activity_heat_f(4);
-          int stored_cool = id(infinitesp_hub).get_activity_cool_f(4);
+          auto *hub = id(infinitesp_hub);
+          int stored_heat = hub->comfort_readback().heat(4);
+          int stored_cool = hub->comfort_readback().cool(4);
           // The law writes the 400A manual pair as a full-row
           // read-modify-write from the poll cache, so without a
           // cached row there is no write base at all — the law
@@ -1388,50 +1390,64 @@ interval:
             publish_status();
             return;
           }
-          // Trackers for the pair-ownership decision: the state
-          // and manual numbers as of the previous tick that
-          // reached this point, and the wall pair cached then.
-          // Updated on every tick that reaches here, so a
-          // change made while the law was silent is still seen
-          // as a change on the first live tick after it.
-          int prev_state = id(steer_prev_state);
-          bool manual_changed = (mh != id(steer_prev_manual_heat)) || (mc != id(steer_prev_manual_cool));
-          id(steer_prev_state) = state;
-          id(steer_prev_manual_heat) = mh;
-          id(steer_prev_manual_cool) = mc;
-          std::pair<int, int> prev_cached{id(steer_prev_cached_heat), id(steer_prev_cached_cool)};
-          id(steer_prev_cached_heat) = stored_heat;
-          id(steer_prev_cached_cool) = stored_cool;
-          id(steer_state) = state;
-          std::pair<int, int> steer_pr = id(infinitesp_hub).steer_pair(state, target, mh, mc);
-          int ph = steer_pr.first;
-          int pc = steer_pr.second;
-          // The pair builder refuses a non-finite target with
-          // (-1, -1); the threshold check above already rules
-          // that out, so this is belt and braces, not a path.
-          if (ph < 0 || pc < 0) {
+          const auto desired = hub->steer_pair(state, target, mh, mc);
+          if (desired.first < 0 || desired.second < 0) {
             id(steer_sensor_reason) = (int) infinitesp_core::SteerSensorReason::kInvalidManualPair;
-            if (warn_due(infinitesp_core::SteerSensorReason::kInvalidManualPair))
-              ESP_LOGW(TAG, "no pair for state %d target %.1f - no steering", state, target);
             publish_status();
             return;
           }
-          // (4) PAIR OWNERSHIP (build 57): write only on a
-          // state change, a manual-number change while
-          // calling, or when nothing was ever written; adopt
-          // a manual wall edit instead of overwriting it; a
-          // refused write is retried, not adopted. See
-          // infinitesp_core::steer_pair_decision.
+          const std::pair<int, int> served{stored_heat, stored_cool};
+          std::pair<int, int> written{id(steer_written_heat), id(steer_written_cool)};
+          bool supersede = false;
+          if (id(steer_write_pending)) {
+            if (written.first < 0 || written.second < 0) {
+              // Switch-off reset or dead-man took ownership.
+              id(steer_write_pending) = false;
+            } else if (hub->comfort_verify_armed_for(4, written.first, written.second)) {
+              if (desired == written) {
+                // The hub owns the retry until it settles or disarms.
+                id(steer_state) = state;
+                publish_status();
+                return;
+              }
+              // The law changed its mind while an older write is queued.
+              // Supersede it even if the current wall pair equals the new intent.
+              supersede = true;
+            } else {
+              id(steer_write_pending) = false;
+              if (served == written || hub->comfort_pair_verified(4, written.first, written.second)) {
+                // The verified pair is the wall baseline, even if the owner
+                // edited it again before this tick (including back to the old pair).
+                id(steer_prev_cached_heat) = written.first;
+                id(steer_prev_cached_cool) = written.second;
+              } else {
+                // The queue dropped the frame or verification was disarmed.
+                // No matching readback: retry instead of adopting the old pair.
+                written = {-1, -1};
+                id(steer_written_heat) = -1;
+                id(steer_written_cool) = -1;
+              }
+            }
+          }
+          int prev_state = id(steer_prev_state);
+          bool manual_changed = (mh != id(steer_prev_manual_heat)) || (mc != id(steer_prev_manual_cool));
+          std::pair<int, int> prev_cached{id(steer_prev_cached_heat), id(steer_prev_cached_cool)};
+          id(steer_prev_state) = state;
+          id(steer_prev_manual_heat) = mh;
+          id(steer_prev_manual_cool) = mc;
+          id(steer_prev_cached_heat) = stored_heat;
+          id(steer_prev_cached_cool) = stored_cool;
+          id(steer_state) = state;
           auto decision = infinitesp_core::steer_pair_decision(
-              state, prev_state, manual_changed, steer_pr,
-              std::pair<int, int>{id(steer_written_heat), id(steer_written_cool)},
-              std::pair<int, int>{stored_heat, stored_cool}, prev_cached, mh, mc);
+              state, prev_state, manual_changed, desired, written, served, prev_cached, mh, mc);
+          if (supersede)
+            decision = {infinitesp_core::SteerPairAction::kWrite, desired.first, desired.second};
           if (decision.action == infinitesp_core::SteerPairAction::kNothing) {
-            // Steady state: the pair is where the law wants
-            // it, or the wall already holds the owner's pair.
-            // The "written" tracker is untouched on purpose:
-            // it means "the law wrote this", and nothing was
-            // written here.
+            // Actual wall readback already satisfies the law.
+            if (served == desired) {
+              id(steer_written_heat) = desired.first;
+              id(steer_written_cool) = desired.second;
+            }
             id(steer_last_logged_reason) = -1;
             ESP_LOGD(TAG, "pair heat %d cool %d - nothing to write", stored_heat, stored_cool);
             publish_status();
@@ -1443,9 +1459,8 @@ interval:
             // HA shows what the wall actually holds and the
             // next tick treats it as the owner's pair — never
             // overwrite it. The prev trackers already hold
-            // the pre-adopt numbers, so the next tick sees
-            // the adopted pair as the manual pair, not as a
-            // change to write.
+            // the pre-adopt numbers. Update them and acknowledge
+            // the new computed pair so the next tick preserves the edit.
             float ah = (float) decision.heat_f;
             float ac = (float) decision.cool_f;
             auto h_pref = id(manual_heat_setpoint).make_entity_preference<float>();
@@ -1456,6 +1471,9 @@ interval:
             id(manual_cool_setpoint).publish_state(ac);
             id(steer_prev_manual_heat) = ah;
             id(steer_prev_manual_cool) = ac;
+            const auto acknowledged = hub->steer_pair(state, target, ah, ac);
+            id(steer_written_heat) = acknowledged.first;
+            id(steer_written_cool) = acknowledged.second;
             id(steer_last_logged_reason) = -1;
             ESP_LOGI(TAG, "wall manual pair heat %d cool %d adopted - not overwritten",
                      decision.heat_f, decision.cool_f);
@@ -1463,8 +1481,10 @@ interval:
             return;
           }
           // kWrite.
-          if (id(infinitesp_hub).write_activity_pair(4, (uint8_t) decision.heat_f,
-                                                     (uint8_t) decision.cool_f)) {
+          const uint32_t sequence = hub->comfort_write_sequence();
+          if (hub->write_activity_pair(4, (uint8_t) decision.heat_f, (uint8_t) decision.cool_f) &&
+              hub->comfort_write_sequence() != sequence) {
+            id(steer_write_pending) = true;
             id(steer_written_heat) = decision.heat_f;
             id(steer_written_cool) = decision.cool_f;
             id(steer_last_logged_reason) = -1;
@@ -1474,8 +1494,8 @@ interval:
             publish_status();
           } else {
             // The row cache was fresh (checked above), so this
-            // refusal is a live guard — SAM on, bus unhealthy,
-            // rate limit, or deadband — and the status must
+            // refusal is a live guard or an optimistic cache
+            // no-op without a new queued write. The status must
             // say so (R1): a refused write that shows "ok"
             // would send the C1 diagnosis down the wrong path.
             id(steer_sensor_reason) = (int) infinitesp_core::SteerSensorReason::kWriteRefused;
