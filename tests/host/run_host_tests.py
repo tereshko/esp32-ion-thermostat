@@ -549,7 +549,9 @@ def ensure_built():
         print("Build OK.")
 
 
-def main():
+def main(scenario="all"):
+    if scenario not in ("all", "basic", "repeat", "flood", "races"):
+        raise ValueError(f"unknown host scenario: {scenario}")
     failures = []
 
     def check(ok, label):
@@ -578,6 +580,12 @@ def main():
     ensure_built()
 
     wall = FakeWall(master)
+    # Isolated runners start from the served wall row left by the previous
+    # phase of the full run. The real component still acquires it by polling.
+    if scenario in ("repeat", "flood", "races"):
+        wall.sysctrl_row[8] = MODE_HEAT
+        wall.comfort_row[28:30] = bytes((74, 77) if scenario == "repeat" else (75, 78))
+        wall.furnace_phase = "commissioning"
     wall.start()
 
     proc = subprocess.Popen([PROGRAM], stdout=subprocess.PIPE,
@@ -585,374 +593,387 @@ def main():
     log = LogCollector(proc.stdout)
     log.start()
     try:
-        # 1. The component polls 4605 and the wall's golden row lands.
-        ok = wait_for(lambda: wall.sysctrl_reads >= 1, 90,
-                      "component SYSCTRL 4605 poll")
-        check(ok, "component polls 4605 and caches the golden row")
-        if not ok:
-            print(log.dump_tail())
-            return 1
-        time.sleep(1.0)  # let the reply land in the cache
+        if scenario in ("repeat", "flood", "races"):
+            ready = wait_for(lambda: wall.sysctrl_reads >= 1 and wall.comfort_reads >= 1,
+                             90, "isolated phase initial wall polls")
+            check(ready, "isolated phase receives its initial wall rows")
+            if not ready:
+                print(log.dump_tail())
+                return 1
+            time.sleep(1.0)  # let the replies land in the cache
+        if scenario in ("all", "basic"):
+            # 1. The component polls 4605 and the wall's golden row lands.
+            ok = wait_for(lambda: wall.sysctrl_reads >= 1, 90,
+                          "component SYSCTRL 4605 poll")
+            check(ok, "component polls 4605 and caches the golden row")
+            if not ok:
+                print(log.dump_tail())
+                return 1
+            time.sleep(1.0)  # let the reply land in the cache
 
-        # 2. Trigger "Heat" through the template select (HA's path).
-        expected_row = bytearray(SYSCTRL_ROW_INITIAL)
-        expected_row[8] = MODE_HEAT
-        golden = build_frame(ADDR_TSTAT, 0x01, ADDR_SAM, 0x01, FUNC_WRITE,
-                             bytes([0x00, 0x46, 0x05]) + bytes(expected_row))
-        with open(TRIGGER, "w") as f:
-            f.write("Heat\n")
+            # 2. Trigger "Heat" through the template select (HA's path).
+            expected_row = bytearray(SYSCTRL_ROW_INITIAL)
+            expected_row[8] = MODE_HEAT
+            golden = build_frame(ADDR_TSTAT, 0x01, ADDR_SAM, 0x01, FUNC_WRITE,
+                                 bytes([0x00, 0x46, 0x05]) + bytes(expected_row))
+            with open(TRIGGER, "w") as f:
+                f.write("Heat\n")
 
-        # 3. The emitted write frame must equal the golden frame.
-        ok = wait_for(lambda: any(w.reg == 0x4605 for w in wall.writes), 30,
-                      "4605 write frame on the bus")
-        check(ok, "mode change emits a 4605 write frame")
-        mode_writes = [w for w in wall.writes if w.reg == 0x4605]
-        if mode_writes:
-            check(all(w.raw == golden for w in mode_writes),
-                  "write frame is byte-identical to golden (full-row RMW, "
-                  "only byte 8 changed, CRC valid)")
+            # 3. The emitted write frame must equal the golden frame.
+            ok = wait_for(lambda: any(w.reg == 0x4605 for w in wall.writes), 30,
+                          "4605 write frame on the bus")
+            check(ok, "mode change emits a 4605 write frame")
+            mode_writes = [w for w in wall.writes if w.reg == 0x4605]
+            if mode_writes:
+                check(all(w.raw == golden for w in mode_writes),
+                      "write frame is byte-identical to golden (full-row RMW, "
+                      "only byte 8 changed, CRC valid)")
 
-        # 4. The wall now serves mode 1; the component must verify.
-        ok = wait_for(lambda: log.has("4605 mode write verified: "
-                                      "thermostat serves mode 1"), 100,
-                      "'4605 mode write verified' log line")
-        check(ok, "component verifies the write against the next 4605 reply")
-        check(not log.has("4605 mode write VERIFY MISMATCH"),
-              "no VERIFY MISMATCH logged")
-        check(not log.has("4605 write refused"),
-              "no guard refused the mode write")
+            # 4. The wall now serves mode 1; the component must verify.
+            ok = wait_for(lambda: log.has("4605 mode write verified: "
+                                          "thermostat serves mode 1"), 100,
+                          "'4605 mode write verified' log line")
+            check(ok, "component verifies the write against the next 4605 reply")
+            check(not log.has("4605 mode write VERIFY MISMATCH"),
+                  "no VERIFY MISMATCH logged")
+            check(not log.has("4605 write refused"),
+                  "no guard refused the mode write")
 
-        # 5. Wall contract: no writes to any register but 4605/400A.
-        other = [w for w in wall.writes if w.reg not in (0x4605, 0x400A)]
-        check(not other, "no writes to registers other than 4605/400A "
-                         f"(saw: {[hex(w.reg) for w in other]})")
+            # 5. Wall contract: no writes to any register but 4605/400A.
+            other = [w for w in wall.writes if w.reg not in (0x4605, 0x400A)]
+            check(not other, "no writes to registers other than 4605/400A "
+                             f"(saw: {[hex(w.reg) for w in other]})")
 
-        # 6. Steering pair write: wait until the component has
-        # polled 400A at least once, so the row cache is fresh and
-        # the write-core's guards can pass.
-        ok = wait_for(lambda: wall.comfort_reads >= 1, 90,
-                      "component 400A comfort poll")
-        check(ok, "component polls 400A and caches the golden row")
-        if not ok:
-            print(log.dump_tail())
-            return 1
-        time.sleep(1.0)  # let the reply land in the cache
+            # 6. Steering pair write: wait until the component has
+            # polled 400A at least once, so the row cache is fresh and
+            # the write-core's guards can pass.
+            ok = wait_for(lambda: wall.comfort_reads >= 1, 90,
+                          "component 400A comfort poll")
+            check(ok, "component polls 400A and caches the golden row")
+            if not ok:
+                print(log.dump_tail())
+                return 1
+            time.sleep(1.0)  # let the reply land in the cache
 
-        # 7. Trigger the steering pair write (heat 74 / cool 77 —
-        # a fixed legal transport fixture).
-        expected_pair = bytearray(COMFORT_ROW)
-        expected_pair[28] = 74
-        expected_pair[29] = 77
-        golden_pair = build_frame(ADDR_TSTAT, 0x01, ADDR_SAM, 0x01, FUNC_WRITE,
-                                  bytes([0x00, 0x40, 0x0A]) + bytes(expected_pair))
-        with open(PAIR_TRIGGER, "w") as f:
-            f.write("74 77\n")
-
-        ok = wait_for(lambda: any(w.reg == 0x400A for w in wall.writes), 30,
-                      "400A write frame on the bus")
-        check(ok, "steering pair write emits a 400A write frame")
-        pair_writes = [w for w in wall.writes if w.reg == 0x400A]
-        if pair_writes:
-            check(all(w.raw == golden_pair for w in pair_writes),
-                  "400A write frame is byte-identical to golden "
-                  "(full-row RMW, only bytes 28/29 changed, CRC valid)")
-            check(all(w.payload[3 + 28] == 74 and w.payload[3 + 29] == 77
-                      for w in pair_writes),
-                  "written manual pair is heat 74 / cool 77")
-
-        # 8. The wall now serves the adopted pair; the component
-        # must verify it against the next 400A reply.
-        ok = wait_for(lambda: log.has("400A write verified: thermostat "
-                                      "serves the queued row"), 100,
-                      "'400A write verified' log line")
-        check(ok, "component verifies the pair against the next 400A reply")
-        check(not log.has("400A write VERIFY MISMATCH"),
-              "no 400A VERIFY MISMATCH logged")
-        check(not log.has("400A write refused"),
-              "no guard refused the pair write")
-        with wall.lock:
-            adopted = bytes(wall.comfort_row)
-        check(adopted[28] == 74 and adopted[29] == 77,
-              "emulated wall serves back heat 74 / cool 77")
-
-        # 9. Furnace operating state: the wall has played the
-        # idle furnace script since startup (0305 steady idle,
-        # 0306 idle, 0316 stage 0). The hub's 5 s log line must
-        # read burner=0 stage=0 rpm=0.
-        ok = wait_for(lambda: log.has(FURNACE_EXPECTED["idle"]), 40,
-                      "'FURNACE STATE burner=0 stage=0 rpm=0' (idle)")
-        check(ok, "idle furnace: burner=0 stage=0 rpm=0")
-
-        # Switch to the burning script and expect burner=1,
-        # stage=2, rpm=1304 — the stage-2 heat call.
-        with open(FURNACE_TRIGGER, "w") as f:
-            f.write("burning\n")
-        ok = wait_for(
-            lambda: (log.last_matching("FURNACE STATE") or "").find(
-                FURNACE_EXPECTED["burning"]) >= 0, 40,
-            "'FURNACE STATE burner=1 stage=2 rpm=1304' (burning)")
-        check(ok, "burning furnace: burner=1 stage=2 rpm=1304")
-        check(log.last_matching("FURNACE STATE") is not None and
-              FURNACE_EXPECTED["burning"] in log.last_matching("FURNACE STATE"),
-              "latest FURNACE STATE line is the burning one")
-
-        # Switch to the commissioning script: the furnace serves
-        # the 02 A8 word with a 0x00 demand marker (the power-up
-        # default). The demand gate must keep the burner OFF —
-        # the newest log line, not just any line, must read
-        # burner=0, because the idle phase already logged the
-        # same values.
-        before = log.count("FURNACE STATE")
-        with open(FURNACE_TRIGGER, "w") as f:
-            f.write("commissioning\n")
-        ok = wait_for(
-            lambda: (log.count("FURNACE STATE") > before and
-                     (log.last_matching("FURNACE STATE") or "").find(
-                         FURNACE_EXPECTED["commissioning"]) >= 0), 40,
-            "new 'FURNACE STATE burner=0 stage=0 rpm=0' "
-            "(commissioning)")
-        check(ok, "commissioning word suppressed: burner=0 stage=0 rpm=0")
-        with wall.lock:
-            served = FURNACE_PHASES[wall.furnace_phase]
-        check(served[1][5] == 0x02 and served[1][6] == 0xA8,
-              "wall was serving the 02 A8 word during commissioning")
-
-        # 10. R2 read-back repeat: refuse 400A writes, then issue
-        # a fresh pair write (75/78 — the wall still serves the
-        # scenario-2 pair 74/77, so the write must go out).
-        with open(ADOPT_TRIGGER, "w") as f:
-            f.write("off\n")
-        time.sleep(1.0)  # let the wall pick the trigger up
-        expected_r2 = bytearray(COMFORT_ROW)
-        expected_r2[28] = 75
-        expected_r2[29] = 78
-        golden_r2 = build_frame(ADDR_TSTAT, 0x01, ADDR_SAM, 0x01, FUNC_WRITE,
-                                bytes([0x00, 0x40, 0x0A]) + bytes(expected_r2))
-        with wall.lock:
-            r2_base = len([w for w in wall.writes if w.reg == 0x400A])
-        log_mark = len(log.snapshot())  # R2 log slice starts here
-        with open(PAIR_TRIGGER, "w") as f:
-            f.write("75 78\n")
-
-        ok = wait_for(lambda: len([w for w in wall.writes if w.reg == 0x400A]) > r2_base,
-                      30, "R2 pair write frame on the bus")
-        check(ok, "R2 pair write emits a 400A write frame")
-        if not ok:
-            print(log.dump_tail())
-            return 1
-
-        # Sent once: no second 400A frame may appear before the
-        # first 400A reply proves the write did not land. The old
-        # code sent two blind retransmits at +4 s / +8 s. The
-        # proof is read off the component's own ordered log: the
-        # repeat is queued only after the mismatch line is
-        # emitted, so every "TX WRITE 400A" before that line is
-        # a send the read-back did not trigger. The waits below
-        # are scoped to the R2 log slice (log_mark): scenario 2
-        # already logged a "400A write verified" line, and an
-        # unscoped wait would match that stale line and check
-        # the wall before the repeat has even landed.
-        def r2_log_has(needle):
-            return any(needle in ln for ln in log.snapshot()[log_mark:])
-        ok = wait_for(lambda: r2_log_has("400A write VERIFY MISMATCH"), 120,
-                      "'400A write VERIFY MISMATCH' log line")
-        check(ok, "refused write logs VERIFY MISMATCH on the next 400A reply")
-        r2_lines = log.snapshot()[log_mark:]
-        mismatch_at = next((i for i, ln in enumerate(r2_lines)
-                            if "400A write VERIFY MISMATCH" in ln), None)
-        if mismatch_at is None:
-            check(False, "mismatch log line present in the R2 log slice")
-        else:
-            tx_before = sum(1 for ln in r2_lines[:mismatch_at] if "TX WRITE 400A" in ln)
-            check(tx_before == 1,
-                  "write was sent exactly once before the mismatch "
-                  f"(saw {tx_before} TX WRITE 400A lines, no blind retransmit)")
-        def r2_frames():
-            with wall.lock:
-                return [w for w in wall.writes if w.reg == 0x400A][r2_base:]
-        if r2_frames():
-            check(all(w.raw == golden_r2 for w in r2_frames()),
-                  "R2 write frame is byte-identical to golden "
-                  "(full-row RMW, only bytes 28/29 changed)")
-
-        # Repeated only on mismatch: a repeat frame must appear
-        # after the mismatch log.
-        ok = wait_for(lambda: len(r2_frames()) >= 2, 60,
-                      "400A repeat frame after VERIFY MISMATCH")
-        check(ok, "component repeats the write after VERIFY MISMATCH")
-        if len(r2_frames()) >= 2:
-            check(all(w.raw == golden_r2 for w in r2_frames()),
-                  "repeat frame is byte-identical to golden")
-        # Flip the wall back to adopting the moment a repeat is
-        # seen: the repeat already on the wire was sent while the
-        # wall refused, so it does not land — a later repeat (or
-        # the throttled retry) is the one that must stick.
-        with open(ADOPT_TRIGGER, "w") as f:
-            f.write("on\n")
-
-        # Never on verified read-back: once the wall serves the
-        # pair, the component must verify and then stay silent.
-        ok = wait_for(lambda: r2_log_has("400A write verified: thermostat "
-                                         "serves the queued row"), 180,
-                      "'400A write verified' log line after the repeat lands")
-        check(ok, "component verifies the repeat against the next 400A reply")
-        with wall.lock:
-            adopted_r2 = bytes(wall.comfort_row)
-        check(adopted_r2[28] == 75 and adopted_r2[29] == 78,
-              "emulated wall serves back heat 75 / cool 78")
-        n_after_verified = len(r2_frames())
-        time.sleep(15)  # quiet window: a verified write is never repeated
-        check(len(r2_frames()) == n_after_verified,
-              "no further 400A write after verification "
-              f"(saw {len(r2_frames()) - n_after_verified} more)")
-
-        # The 4605 mode write from scenario 1 was also sent once.
-        with wall.lock:
-            mode_frames = [w for w in wall.writes if w.reg == 0x4605]
-        check(len(mode_frames) == 1,
-              "4605 mode write was sent exactly once (no blind repeats)")
-
-        # 11. Issue 1 (PR #50): a reply must not verify a write
-        # that is still queued, and a dropped write must not be
-        # verified or resurrected. Flood the bus so the drain
-        # cannot send (the bus never idles 50 ms) and arm a fresh
-        # pair write (76/79) while flooded. The flood first serves
-        # the current row (75/78) so the write arms as a real
-        # write; once the queued log is seen, the flood switches
-        # to serving the armed pair — without the fix the first
-        # such reply "verifies" a write that never left the node.
-        # The flood runs ~40 s, so the queued write is stale
-        # (>30 s queue age) when the bus idles again: the drain
-        # must drop it and disarm the verification, and the next
-        # real poll reply (the wall still serves 75/78) must
-        # neither verify it nor resurrect it with a repeat.
-        with wall.lock:
-            s5_base = len([w for w in wall.writes if w.reg == 0x400A])
-            s5_reads = wall.comfort_reads
-        log_mark5 = len(log.snapshot())
-        with open(FLOOD_TRIGGER, "w") as f:
-            f.write("75 78 60\n")
-        time.sleep(2.0)  # let the flood start and the bus go busy
-        with open(PAIR_TRIGGER, "w") as f:
-            f.write("76 79\n")
-
-        def s5_log_has(needle):
-            return any(needle in ln for ln in log.snapshot()[log_mark5:])
-
-        ok = wait_for(lambda: s5_log_has(
-            "400A manual entry write queued (heat 76, cool 79, fan 0)"), 30,
-            "scenario-5 pair write queued")
-        check(ok, "flooded pair write arms (queued, not sent)")
-        # Switch the flood to serving the armed pair: these replies
-        # must not verify the still-queued write.
-        with open(FLOOD_TRIGGER, "w") as f:
-            f.write("76 79 40\n")
-        time.sleep(5)  # flood replies keep serving the armed pair
-        with wall.lock:
-            s5_during = len([w for w in wall.writes if w.reg == 0x400A])
-        check(s5_during == s5_base,
-              "no 400A frame on the bus while flooded")
-        check(not s5_log_has("400A write verified"),
-              "flood replies do not verify the still-queued write")
-        # Wait out the flood (40 s from the switch): the drain's
-        # first attempt after the bus idles must drop the stale
-        # write and disarm its verification.
-        ok = wait_for(lambda: s5_log_has("400A verification disarmed"), 60,
-                      "'400A verification disarmed' log line")
-        check(ok, "dropped write disarms its verification")
-        # The wall still serves 75/78: wait for the next real 400A
-        # poll reply, then give any wrongful repeat time to appear.
-        ok = wait_for(lambda: wall.comfort_reads > s5_reads, 120,
-                      "next real 400A poll reply after the flood")
-        check(ok, "component resumes polling 400A after the flood")
-        time.sleep(10)
-        check(not s5_log_has("400A write verified"),
-              "no verification of the dropped write after the flood")
-        check(not s5_log_has("400A write VERIFY MISMATCH"),
-              "no mismatch (and no repeat) for the dropped write")
-        with wall.lock:
-            s5_after = len([w for w in wall.writes if w.reg == 0x400A])
-        check(s5_after == s5_base,
-              "no 400A frame after the flood (no resurrection)")
-        # Diagnostic (scenario 5 only): how many flood frames the
-        # wall actually emitted, so a failure can tell a broken
-        # flood from a component that sent despite the flood.
-        with wall.lock:
-            s5_flood_n = wall.flood_emitted
-            s5_flood_t0 = wall.flood_started_at
-        print(f"[scenario-5] flood emitted {s5_flood_n} frames, "
-              f"started {s5_flood_t0:.1f} (now {time.time():.1f})")
-
-        # Hold an actual pre-write poll reply. Release it after the
-        # write has reached the wall, before a post-write poll.
-        with wall.lock:
-            wall.hold_next_comfort_reply = True
-            before_late = len([w for w in wall.writes if w.reg == 0x400A])
-        log_mark_late = len(log.snapshot())
-        if wait_for(lambda: wall.held_comfort_reply is not None, 65, "held pre-write 400A reply"):
+            # 7. Trigger the steering pair write (heat 74 / cool 77 —
+            # a fixed legal transport fixture).
+            expected_pair = bytearray(COMFORT_ROW)
+            expected_pair[28] = 74
+            expected_pair[29] = 77
+            golden_pair = build_frame(ADDR_TSTAT, 0x01, ADDR_SAM, 0x01, FUNC_WRITE,
+                                      bytes([0x00, 0x40, 0x0A]) + bytes(expected_pair))
             with open(PAIR_TRIGGER, "w") as f:
-                f.write("73 78\n")
-            sent = wait_for(lambda: len([w for w in wall.writes if w.reg == 0x400A]) > before_late,
-                            4, "400A write while older poll is outstanding")
-            check(sent, "write can reach the wall while an earlier read-back is outstanding")
-            wall.reply(*wall.held_comfort_reply)
-            check(wait_for(lambda: any("400A write verified" in line
-                                       for line in log.snapshot()[log_mark_late:]),
-                           75, "verification from a poll sent after the write"),
-                  "new poll verifies the actual setpoint write")
-            check(not any("400A write VERIFY MISMATCH" in line
-                          for line in log.snapshot()[log_mark_late:]),
-                  "delayed pre-write reply does not trigger a repeat")
-        else:
-            check(False, "emulator captured the pre-write reply")
+                f.write("74 77\n")
 
-        # A newer row during a short queue delay must cancel the full-row
-        # write even though the queue is well within its 30-second limit.
-        with wall.lock:
-            before_changed = len([w for w in wall.writes if w.reg == 0x400A])
-        log_mark_changed = len(log.snapshot())
-        with open(FLOOD_TRIGGER, "w") as f:
-            f.write("73 78 12\n")
-        time.sleep(1)
-        with open(PAIR_TRIGGER, "w") as f:
-            f.write("72 79\n")
-        check(wait_for(lambda: any("400A manual entry write queued (heat 72, cool 79" in line
-                                   for line in log.snapshot()[log_mark_changed:]),
-                       8, "fresh write queued during short flood"),
-              "setpoint write was queued before the wall edit")
-        with wall.lock:
-            wall.comfort_row[29] = 80
-        with open(FLOOD_TRIGGER, "w") as f:
-            f.write("73 80 5\n")
-        check(wait_for(lambda: any("TX WRITE 400A dropped: wall row changed before TX" in line
-                                   for line in log.snapshot()[log_mark_changed:]),
-                       15, "new wall row invalidated queued snapshot"),
-              "recent queued write is dropped after a newer wall edit")
-        time.sleep(10)  # clear the normal comfort write rate limit
-        check(len([w for w in wall.writes if w.reg == 0x400A]) == before_changed,
-              "queued write never overwrites the wall's newer setpoint")
+            ok = wait_for(lambda: any(w.reg == 0x400A for w in wall.writes), 30,
+                          "400A write frame on the bus")
+            check(ok, "steering pair write emits a 400A write frame")
+            pair_writes = [w for w in wall.writes if w.reg == 0x400A]
+            if pair_writes:
+                check(all(w.raw == golden_pair for w in pair_writes),
+                      "400A write frame is byte-identical to golden "
+                      "(full-row RMW, only bytes 28/29 changed, CRC valid)")
+                check(all(w.payload[3 + 28] == 74 and w.payload[3 + 29] == 77
+                          for w in pair_writes),
+                      "written manual pair is heat 74 / cool 77")
 
-        # A short read-back with all three manual-entry bytes
-        # still present cannot authorize a full-row retry.
-        with wall.lock:
-            previous_writes = len([w for w in wall.writes if w.reg == 0x400A])
-            wall.adopt_comfort = False
-            wall.short_comfort_after_write = True
-        log_mark6 = len(log.snapshot())
-        with open(PAIR_TRIGGER, "w") as f:
-            f.write("74 78\n")
+            # 8. The wall now serves the adopted pair; the component
+            # must verify it against the next 400A reply.
+            ok = wait_for(lambda: log.has("400A write verified: thermostat "
+                                          "serves the queued row"), 100,
+                          "'400A write verified' log line")
+            check(ok, "component verifies the pair against the next 400A reply")
+            check(not log.has("400A write VERIFY MISMATCH"),
+                  "no 400A VERIFY MISMATCH logged")
+            check(not log.has("400A write refused"),
+                  "no guard refused the pair write")
+            with wall.lock:
+                adopted = bytes(wall.comfort_row)
+            check(adopted[28] == 74 and adopted[29] == 77,
+                  "emulated wall serves back heat 74 / cool 77")
 
-        def short_reply_refused():
-            return any("400A write repeat REFUSED" in line and "row is not 35 bytes" in line
-                       for line in log.snapshot()[log_mark6:])
+            # 9. Furnace operating state: the wall has played the
+            # idle furnace script since startup (0305 steady idle,
+            # 0306 idle, 0316 stage 0). The hub's 5 s log line must
+            # read burner=0 stage=0 rpm=0.
+            ok = wait_for(lambda: log.has(FURNACE_EXPECTED["idle"]), 40,
+                          "'FURNACE STATE burner=0 stage=0 rpm=0' (idle)")
+            check(ok, "idle furnace: burner=0 stage=0 rpm=0")
 
-        check(wait_for(short_reply_refused, 75, "400A short read-back rejected"),
-              "short 400A reply disarms verification instead of repeating an old row")
-        time.sleep(3)
-        with wall.lock:
-            new_writes = [w for w in wall.writes if w.reg == 0x400A][previous_writes:]
-        check(len(new_writes) == 1 and new_writes[0].payload[31:33] == bytes([74, 78]),
-              "short 400A reply leaves only the original setpoint write on the bus")
+            # Switch to the burning script and expect burner=1,
+            # stage=2, rpm=1304 — the stage-2 heat call.
+            with open(FURNACE_TRIGGER, "w") as f:
+                f.write("burning\n")
+            ok = wait_for(
+                lambda: (log.last_matching("FURNACE STATE") or "").find(
+                    FURNACE_EXPECTED["burning"]) >= 0, 40,
+                "'FURNACE STATE burner=1 stage=2 rpm=1304' (burning)")
+            check(ok, "burning furnace: burner=1 stage=2 rpm=1304")
+            check(log.last_matching("FURNACE STATE") is not None and
+                  FURNACE_EXPECTED["burning"] in log.last_matching("FURNACE STATE"),
+                  "latest FURNACE STATE line is the burning one")
+
+            # Switch to the commissioning script: the furnace serves
+            # the 02 A8 word with a 0x00 demand marker (the power-up
+            # default). The demand gate must keep the burner OFF —
+            # the newest log line, not just any line, must read
+            # burner=0, because the idle phase already logged the
+            # same values.
+            before = log.count("FURNACE STATE")
+            with open(FURNACE_TRIGGER, "w") as f:
+                f.write("commissioning\n")
+            ok = wait_for(
+                lambda: (log.count("FURNACE STATE") > before and
+                         (log.last_matching("FURNACE STATE") or "").find(
+                             FURNACE_EXPECTED["commissioning"]) >= 0), 40,
+                "new 'FURNACE STATE burner=0 stage=0 rpm=0' "
+                "(commissioning)")
+            check(ok, "commissioning word suppressed: burner=0 stage=0 rpm=0")
+            with wall.lock:
+                served = FURNACE_PHASES[wall.furnace_phase]
+            check(served[1][5] == 0x02 and served[1][6] == 0xA8,
+                  "wall was serving the 02 A8 word during commissioning")
+
+        if scenario in ("all", "repeat"):
+            # 10. R2 read-back repeat: refuse 400A writes, then issue
+            # a fresh pair write (75/78 — the wall still serves the
+            # scenario-2 pair 74/77, so the write must go out).
+            with open(ADOPT_TRIGGER, "w") as f:
+                f.write("off\n")
+            time.sleep(1.0)  # let the wall pick the trigger up
+            expected_r2 = bytearray(COMFORT_ROW)
+            expected_r2[28] = 75
+            expected_r2[29] = 78
+            golden_r2 = build_frame(ADDR_TSTAT, 0x01, ADDR_SAM, 0x01, FUNC_WRITE,
+                                    bytes([0x00, 0x40, 0x0A]) + bytes(expected_r2))
+            with wall.lock:
+                r2_base = len([w for w in wall.writes if w.reg == 0x400A])
+            log_mark = len(log.snapshot())  # R2 log slice starts here
+            with open(PAIR_TRIGGER, "w") as f:
+                f.write("75 78\n")
+
+            ok = wait_for(lambda: len([w for w in wall.writes if w.reg == 0x400A]) > r2_base,
+                          30, "R2 pair write frame on the bus")
+            check(ok, "R2 pair write emits a 400A write frame")
+            if not ok:
+                print(log.dump_tail())
+                return 1
+
+            # Sent once: no second 400A frame may appear before the
+            # first 400A reply proves the write did not land. The old
+            # code sent two blind retransmits at +4 s / +8 s. The
+            # proof is read off the component's own ordered log: the
+            # repeat is queued only after the mismatch line is
+            # emitted, so every "TX WRITE 400A" before that line is
+            # a send the read-back did not trigger. The waits below
+            # are scoped to the R2 log slice (log_mark): scenario 2
+            # already logged a "400A write verified" line, and an
+            # unscoped wait would match that stale line and check
+            # the wall before the repeat has even landed.
+            def r2_log_has(needle):
+                return any(needle in ln for ln in log.snapshot()[log_mark:])
+            ok = wait_for(lambda: r2_log_has("400A write VERIFY MISMATCH"), 120,
+                          "'400A write VERIFY MISMATCH' log line")
+            check(ok, "refused write logs VERIFY MISMATCH on the next 400A reply")
+            r2_lines = log.snapshot()[log_mark:]
+            mismatch_at = next((i for i, ln in enumerate(r2_lines)
+                                if "400A write VERIFY MISMATCH" in ln), None)
+            if mismatch_at is None:
+                check(False, "mismatch log line present in the R2 log slice")
+            else:
+                tx_before = sum(1 for ln in r2_lines[:mismatch_at] if "TX WRITE 400A" in ln)
+                check(tx_before == 1,
+                      "write was sent exactly once before the mismatch "
+                      f"(saw {tx_before} TX WRITE 400A lines, no blind retransmit)")
+            def r2_frames():
+                with wall.lock:
+                    return [w for w in wall.writes if w.reg == 0x400A][r2_base:]
+            if r2_frames():
+                check(all(w.raw == golden_r2 for w in r2_frames()),
+                      "R2 write frame is byte-identical to golden "
+                      "(full-row RMW, only bytes 28/29 changed)")
+
+            # Repeated only on mismatch: a repeat frame must appear
+            # after the mismatch log.
+            ok = wait_for(lambda: len(r2_frames()) >= 2, 60,
+                          "400A repeat frame after VERIFY MISMATCH")
+            check(ok, "component repeats the write after VERIFY MISMATCH")
+            if len(r2_frames()) >= 2:
+                check(all(w.raw == golden_r2 for w in r2_frames()),
+                      "repeat frame is byte-identical to golden")
+            # Flip the wall back to adopting the moment a repeat is
+            # seen: the repeat already on the wire was sent while the
+            # wall refused, so it does not land — a later repeat (or
+            # the throttled retry) is the one that must stick.
+            with open(ADOPT_TRIGGER, "w") as f:
+                f.write("on\n")
+
+            # Never on verified read-back: once the wall serves the
+            # pair, the component must verify and then stay silent.
+            ok = wait_for(lambda: r2_log_has("400A write verified: thermostat "
+                                             "serves the queued row"), 180,
+                          "'400A write verified' log line after the repeat lands")
+            check(ok, "component verifies the repeat against the next 400A reply")
+            with wall.lock:
+                adopted_r2 = bytes(wall.comfort_row)
+            check(adopted_r2[28] == 75 and adopted_r2[29] == 78,
+                  "emulated wall serves back heat 75 / cool 78")
+            n_after_verified = len(r2_frames())
+            time.sleep(15)  # quiet window: a verified write is never repeated
+            check(len(r2_frames()) == n_after_verified,
+                  "no further 400A write after verification "
+                  f"(saw {len(r2_frames()) - n_after_verified} more)")
+
+        if scenario in ("all", "basic"):
+            # The 4605 mode write from scenario 1 was also sent once.
+            with wall.lock:
+                mode_frames = [w for w in wall.writes if w.reg == 0x4605]
+            check(len(mode_frames) == 1,
+                  "4605 mode write was sent exactly once (no blind repeats)")
+
+        if scenario in ("all", "flood"):
+            # 11. Issue 1 (PR #50): a reply must not verify a write
+            # that is still queued, and a dropped write must not be
+            # verified or resurrected. Flood the bus so the drain
+            # cannot send (the bus never idles 50 ms) and arm a fresh
+            # pair write (76/79) while flooded. The flood first serves
+            # the current row (75/78) so the write arms as a real
+            # write; once the queued log is seen, the flood switches
+            # to serving the armed pair — without the fix the first
+            # such reply "verifies" a write that never left the node.
+            # The flood runs ~40 s, so the queued write is stale
+            # (>30 s queue age) when the bus idles again: the drain
+            # must drop it and disarm the verification, and the next
+            # real poll reply (the wall still serves 75/78) must
+            # neither verify it nor resurrect it with a repeat.
+            with wall.lock:
+                s5_base = len([w for w in wall.writes if w.reg == 0x400A])
+                s5_reads = wall.comfort_reads
+            log_mark5 = len(log.snapshot())
+            with open(FLOOD_TRIGGER, "w") as f:
+                f.write("75 78 60\n")
+            time.sleep(2.0)  # let the flood start and the bus go busy
+            with open(PAIR_TRIGGER, "w") as f:
+                f.write("76 79\n")
+
+            def s5_log_has(needle):
+                return any(needle in ln for ln in log.snapshot()[log_mark5:])
+
+            ok = wait_for(lambda: s5_log_has(
+                "400A manual entry write queued (heat 76, cool 79, fan 0)"), 30,
+                "scenario-5 pair write queued")
+            check(ok, "flooded pair write arms (queued, not sent)")
+            # Switch the flood to serving the armed pair: these replies
+            # must not verify the still-queued write.
+            with open(FLOOD_TRIGGER, "w") as f:
+                f.write("76 79 40\n")
+            time.sleep(5)  # flood replies keep serving the armed pair
+            with wall.lock:
+                s5_during = len([w for w in wall.writes if w.reg == 0x400A])
+            check(s5_during == s5_base,
+                  "no 400A frame on the bus while flooded")
+            check(not s5_log_has("400A write verified"),
+                  "flood replies do not verify the still-queued write")
+            # Wait out the flood (40 s from the switch): the drain's
+            # first attempt after the bus idles must drop the stale
+            # write and disarm its verification.
+            ok = wait_for(lambda: s5_log_has("400A verification disarmed"), 60,
+                          "'400A verification disarmed' log line")
+            check(ok, "dropped write disarms its verification")
+            # The wall still serves 75/78: wait for the next real 400A
+            # poll reply, then give any wrongful repeat time to appear.
+            ok = wait_for(lambda: wall.comfort_reads > s5_reads, 120,
+                          "next real 400A poll reply after the flood")
+            check(ok, "component resumes polling 400A after the flood")
+            time.sleep(10)
+            check(not s5_log_has("400A write verified"),
+                  "no verification of the dropped write after the flood")
+            check(not s5_log_has("400A write VERIFY MISMATCH"),
+                  "no mismatch (and no repeat) for the dropped write")
+            with wall.lock:
+                s5_after = len([w for w in wall.writes if w.reg == 0x400A])
+            check(s5_after == s5_base,
+                  "no 400A frame after the flood (no resurrection)")
+            # Diagnostic (scenario 5 only): how many flood frames the
+            # wall actually emitted, so a failure can tell a broken
+            # flood from a component that sent despite the flood.
+            with wall.lock:
+                s5_flood_n = wall.flood_emitted
+                s5_flood_t0 = wall.flood_started_at
+            print(f"[scenario-5] flood emitted {s5_flood_n} frames, "
+                  f"started {s5_flood_t0:.1f} (now {time.time():.1f})")
+
+        if scenario in ("all", "races"):
+            # Hold an actual pre-write poll reply. Release it after the
+            # write has reached the wall, before a post-write poll.
+            with wall.lock:
+                wall.hold_next_comfort_reply = True
+                before_late = len([w for w in wall.writes if w.reg == 0x400A])
+            log_mark_late = len(log.snapshot())
+            if wait_for(lambda: wall.held_comfort_reply is not None, 65, "held pre-write 400A reply"):
+                with open(PAIR_TRIGGER, "w") as f:
+                    f.write("73 78\n")
+                sent = wait_for(lambda: len([w for w in wall.writes if w.reg == 0x400A]) > before_late,
+                                4, "400A write while older poll is outstanding")
+                check(sent, "write can reach the wall while an earlier read-back is outstanding")
+                wall.reply(*wall.held_comfort_reply)
+                check(wait_for(lambda: any("400A write verified" in line
+                                           for line in log.snapshot()[log_mark_late:]),
+                               75, "verification from a poll sent after the write"),
+                      "new poll verifies the actual setpoint write")
+                check(not any("400A write VERIFY MISMATCH" in line
+                              for line in log.snapshot()[log_mark_late:]),
+                      "delayed pre-write reply does not trigger a repeat")
+            else:
+                check(False, "emulator captured the pre-write reply")
+
+            # A newer row during a short queue delay must cancel the full-row
+            # write even though the queue is well within its 30-second limit.
+            with wall.lock:
+                before_changed = len([w for w in wall.writes if w.reg == 0x400A])
+            log_mark_changed = len(log.snapshot())
+            with open(FLOOD_TRIGGER, "w") as f:
+                f.write("73 78 12\n")
+            time.sleep(1)
+            with open(PAIR_TRIGGER, "w") as f:
+                f.write("72 79\n")
+            check(wait_for(lambda: any("400A manual entry write queued (heat 72, cool 79" in line
+                                       for line in log.snapshot()[log_mark_changed:]),
+                           8, "fresh write queued during short flood"),
+                  "setpoint write was queued before the wall edit")
+            with wall.lock:
+                wall.comfort_row[29] = 80
+            with open(FLOOD_TRIGGER, "w") as f:
+                f.write("73 80 5\n")
+            check(wait_for(lambda: any("TX WRITE 400A dropped: wall row changed before TX" in line
+                                       for line in log.snapshot()[log_mark_changed:]),
+                           15, "new wall row invalidated queued snapshot"),
+                  "recent queued write is dropped after a newer wall edit")
+            time.sleep(10)  # clear the normal comfort write rate limit
+            check(len([w for w in wall.writes if w.reg == 0x400A]) == before_changed,
+                  "queued write never overwrites the wall's newer setpoint")
+
+            # A short read-back with all three manual-entry bytes
+            # still present cannot authorize a full-row retry.
+            with wall.lock:
+                previous_writes = len([w for w in wall.writes if w.reg == 0x400A])
+                wall.adopt_comfort = False
+                wall.short_comfort_after_write = True
+            log_mark6 = len(log.snapshot())
+            with open(PAIR_TRIGGER, "w") as f:
+                f.write("74 78\n")
+
+            def short_reply_refused():
+                return any("400A write repeat REFUSED" in line and "row is not 35 bytes" in line
+                           for line in log.snapshot()[log_mark6:])
+
+            check(wait_for(short_reply_refused, 75, "400A short read-back rejected"),
+                  "short 400A reply disarms verification instead of repeating an old row")
+            time.sleep(3)
+            with wall.lock:
+                new_writes = [w for w in wall.writes if w.reg == 0x400A][previous_writes:]
+            check(len(new_writes) == 1 and new_writes[0].payload[31:33] == bytes([74, 78]),
+                  "short 400A reply leaves only the original setpoint write on the bus")
 
         # Final wall contract over the whole run.
         other = [w for w in wall.writes if w.reg not in (0x4605, 0x400A)]
@@ -975,4 +996,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1] if len(sys.argv) > 1 else "all"))

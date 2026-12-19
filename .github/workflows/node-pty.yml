@@ -31,7 +31,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [run.sh, run_r8.sh, run_scheduler.sh, run_thresholds.sh, run_units.sh, run_round3.sh]
+        runner: [run_scheduler.sh, run_thresholds.sh, run_units.sh, run_round3.sh]
+        # PRs run independent bus scenarios concurrently. Main keeps the
+        # complete sequential drivers as a cross-scenario integration check.
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"runner":"run.sh","scenario":"basic"},{"runner":"run.sh","scenario":"repeat"},{"runner":"run.sh","scenario":"flood"},{"runner":"run.sh","scenario":"races"},{"runner":"run_r8.sh","scenario":"queue"},{"runner":"run_r8.sh","scenario":"stale"},{"runner":"run_r8.sh","scenario":"replay"}]' || '[{"runner":"run.sh"},{"runner":"run_r8.sh"}]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -50,7 +53,15 @@ jobs:
           python -m venv "$HOME/workspace/.venv-esphome"
           "$HOME/workspace/.venv-esphome/bin/python" -m pip install -r .github/ci/requirements-esphome.txt
       - name: Run PTY bus tests
-        run: bash "tests/host/${{ matrix.runner }}"
+        env:
+          RUNNER_SCRIPT: ${{ matrix.runner }}
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          if [ -n "$SCENARIO" ]; then
+            bash "tests/host/$RUNNER_SCRIPT" "$SCENARIO"
+          else
+            bash "tests/host/$RUNNER_SCRIPT"
+          fi
       - name: Show compiler cache statistics
         if: always()
         run: ccache --show-stats

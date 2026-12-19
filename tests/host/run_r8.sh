@@ -10,4 +10,4 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export TMPDIR="${TMPDIR:-$HOME/.cache/esphome-tmp}"
 mkdir -p "$TMPDIR"
-exec python3 run_host_tests_r8.py
+exec python3 run_host_tests_r8.py "$@"

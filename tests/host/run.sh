@@ -6,4 +6,4 @@
 # takes ~3-5 minutes. Exit code is the driver's exit code.
 set -euo pipefail
 cd "$(dirname "$0")"
-exec python3 run_host_tests.py
+exec python3 run_host_tests.py "$@"

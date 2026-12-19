@@ -36,6 +36,16 @@ verification. Superseded PR runs cancel; the release workflow still runs on
 main. The PTY workflow retains its existing node-path filters and also watches
 its setup dependencies.
 
+PR checks run the long PTY drivers as independent real-time groups:
+`run.sh basic|repeat|flood|races` and `run_r8.sh queue|stale|replay`.
+Each isolated job uses its own wall emulator and starts from the served
+row left by the preceding phase, which the production component must
+poll before the scenario begins. All original waits and assertions are
+retained. The full serial drivers (`run.sh` and `run_r8.sh` with no
+arguments) continue to run on main, preserving checks across phase
+boundaries and the full-run wall contract. The four other PTY jobs
+continue on both PRs and main.
+
 CI caches pinned Python downloads, ESP-IDF/PlatformIO toolchains, and compiler
 objects. Every job still executes its own tests, builds and artifact checks;
 no test results, firmware outputs or generated project directories are restored
