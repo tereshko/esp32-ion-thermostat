@@ -33,7 +33,7 @@ namespace infinitesp_core {
 // text sensor and prints it in the boot log, so the build the
 // live node runs is visible in HA. Pinned by
 // tests/test_node_version.cpp.
-inline constexpr int kNodeFwVersion = 58;
+inline constexpr int kNodeFwVersion = 59;
 
 // ------------------------------------------------------------
 // Frame codec (ABCD bus).
@@ -1113,8 +1113,11 @@ inline std::pair<int, int> steer_pair(int state, float target, float manual_heat
 // the stop never lands (D12). So the state change AND the
 // retry are checked BEFORE the wall-holds-the-manual-pair
 // rule.
-// written (-1,-1) means "no pair written yet this boot, or
-// invalidated by a reset/dead-man write". prev_cached (-1,-1)
+// Build 59: the adapter also acknowledges an adopted pair as the
+// current law intent, and invalidates an unsuccessful disarmed write
+// before calling this decision. written (-1,-1) means no acknowledged
+// intent yet, or invalidated by a reset, dead-man or failed write.
+// prev_cached (-1,-1)
 // means "no row seen yet this boot".
 enum class SteerPairAction : uint8_t { kNothing = 0, kWrite = 1, kAdopt = 2 };
 struct SteerPairDecision {

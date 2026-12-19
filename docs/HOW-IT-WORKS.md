@@ -442,7 +442,12 @@ node build; `firmware/home-assistant.yaml` is its HA package.
   overwriting it (build 57 fixed the build 56 overwrite). A
   write the hub refused is retried on the next tick (build 58
   fixed the stop-stick defect: one refused parked write left
-  the wall on the call pair forever). Every 30 s:
+  the wall on the call pair forever). Build 59 uses served wall
+  readback for steering and waits for the hub's pending verification;
+  if the write is dropped or disarmed before settling, the law retries
+  under the normal write guards. An adopted wall edit is acknowledged
+  against the new computed pair, so steady idle ticks preserve it until
+  the next state transition. Every 30 s:
   - Heat starts at sensor ≤ heat on and stops at sensor ≥ heat off.
     The heat pair is the manual pair.
   - Cool starts at sensor ≥ target + (target − heat on) and stops
