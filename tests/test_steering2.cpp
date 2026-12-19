@@ -1,10 +1,11 @@
 // Nursery steering law (D12) — deep coverage, part 2.
 //
-// test_steering.cpp pins the default law, the 0.8/0.2 example,
-// the sanity predicate and the invalid-pair fallback. This file
-// covers what is left: off-by-one float edges, the threshold
-// range edges, parameterized adoption, switch-off reset at the
-// target clamps and for unknown modes, the deadband-exemption
+// test_steering.cpp pins the default law, the owner's 72 /
+// 71.4 / 71.8 example, the triple-validity predicate and the
+// invalid-triple freeze. This file covers what is left:
+// off-by-one float edges, the threshold range edges,
+// parameterized adoption, switch-off reset at the target
+// clamps and for unknown modes, the deadband-exemption
 // contract, NaN/inf sensor behavior of the pure core, and
 // multi-tick sequences (full cycles, overshoot, rapid target
 // changes).
@@ -55,51 +56,47 @@ TEST(steer2_start_stop_off_by_one) {
 }
 
 TEST(steer2_threshold_range_edges) {
-  // steer_thresholds_sane at the exact range ends (the 0.1/0.1
-  // and 1.5/1.0 cases live in test_steering.cpp).
-  CHECK(steer_thresholds_sane(0.11f, 0.1f));   // smallest open hysteresis
-  CHECK(steer_thresholds_sane(0.2f, 0.1f));
-  CHECK(steer_thresholds_sane(1.5f, 0.1f));   // widest spread
-  CHECK(steer_thresholds_sane(1.5f, 0.99f));
-  CHECK(steer_thresholds_sane(1.5f, 1.01f) == false);  // off above its max
-  CHECK(steer_thresholds_sane(1.51f, 1.0f) == false);  // on above its max
-  CHECK(steer_thresholds_sane(0.1f, 0.09f) == false);  // off below its min
-  CHECK(steer_thresholds_sane(0.09f, 0.08f) == false);  // on below its min
-  CHECK(steer_thresholds_sane(0.7f, 1.0f) == false);   // in range, but on < off
-  CHECK(steer_thresholds_sane(1.0f, 1.0f) == false);   // equal, both in range
-  // Non-finite offsets are never sane: NaN/inf comparisons fail
-  // every bound, so they fall through to the defaults too.
+  // steer_thresholds_valid at the exact range ends: the
+  // triple is valid iff every value is finite and in the
+  // 40..99 band and heat_on < heat_off <= target.
+  CHECK(steer_thresholds_valid(72.0f, 50.0f, 72.0f));   // widest in-range triple
+  CHECK(steer_thresholds_valid(72.0f, 71.9f, 72.0f));   // off == target, smallest gap
+  CHECK(steer_thresholds_valid(60.0f, 50.0f, 60.0f));   // low target, off == target
+  CHECK(steer_thresholds_valid(80.0f, 50.0f, 80.0f));   // high target, off == target
+  CHECK(steer_thresholds_valid(72.0f, 71.9f, 71.9f) == false);  // equal: no hysteresis
+  CHECK(steer_thresholds_valid(72.0f, 71.9f, 72.1f) == false);  // off above target
+  CHECK(steer_thresholds_valid(72.0f, 39.9f, 71.8f) == false);  // on below the band
+  CHECK(steer_thresholds_valid(72.0f, 71.4f, 99.1f) == false);  // off above the band
+  CHECK(steer_thresholds_valid(39.9f, 38.0f, 39.0f) == false);  // target below the band
+  CHECK(steer_thresholds_valid(99.1f, 71.4f, 71.8f) == false);  // target above the band
+  // Non-finite values are never valid.
   const float nan = std::numeric_limits<float>::quiet_NaN();
   const float inf = std::numeric_limits<float>::infinity();
-  CHECK(steer_thresholds_sane(nan, 0.3f) == false);
-  CHECK(steer_thresholds_sane(0.7f, nan) == false);
-  CHECK(steer_thresholds_sane(inf, 0.3f) == false);
-  CHECK(steer_thresholds_sane(0.7f, inf) == false);
-  CHECK(steer_thresholds_sane(-inf, 0.3f) == false);
+  CHECK(steer_thresholds_valid(nan, 71.4f, 71.8f) == false);
+  CHECK(steer_thresholds_valid(72.0f, nan, 71.8f) == false);
+  CHECK(steer_thresholds_valid(72.0f, 71.4f, nan) == false);
+  CHECK(steer_thresholds_valid(inf, 71.4f, 71.8f) == false);
+  CHECK(steer_thresholds_valid(72.0f, inf, 71.8f) == false);
+  CHECK(steer_thresholds_valid(72.0f, 71.4f, inf) == false);
+  CHECK(steer_thresholds_valid(-inf, 71.4f, 71.8f) == false);
 }
 
-TEST(steer2_sanitize_passthrough_and_fallback_values) {
-  // A sane pair survives sanitizing byte-for-byte, including
-  // the range edges; an insane pair comes back as exactly the
-  // 0.7 / 0.3 defaults.
-  SteerThresholds th;
-  th = steer_sanitize_thresholds(1.5f, 1.0f);
-  CHECK(th.on_off == 1.5f);
-  CHECK(th.off_off == 1.0f);
-  th = steer_sanitize_thresholds(0.11f, 0.1f);
-  CHECK(th.on_off == 0.11f);
-  CHECK(th.off_off == 0.1f);
-  th = steer_sanitize_thresholds(0.7f, 0.3f);
-  CHECK(th.on_off == 0.7f);
-  CHECK(th.off_off == 0.3f);
-  const float nan = std::numeric_limits<float>::quiet_NaN();
-  const float inf = std::numeric_limits<float>::infinity();
-  const float bad[][2] = {{0.1f, 0.1f}, {1.6f, 0.3f}, {0.7f, 1.1f}, {0.2f, 0.5f},
-                          {nan, 0.3f},  {0.7f, nan},  {inf, 0.3f}, {0.7f, inf}};
+TEST(steer2_invalid_triple_freezes_state_everywhere) {
+  // The freeze (test_steering.cpp pins it for one triple)
+  // holds for every kind of invalid triple and every state:
+  // the law returns the input state, it never starts, stops,
+  // or adopts.
+  const float t = 72.0f;
+  const float bad[][3] = {{t, 71.8f, 71.4f},   // inverted
+                          {t, 71.8f, 71.8f},   // equal
+                          {t, 71.4f, 72.1f},   // off above target
+                          {t, 39.9f, 71.8f},   // on below the band
+                          {t, 71.4f, 99.1f}};  // off above the band
   for (const auto &b : bad) {
-    th = steer_sanitize_thresholds(b[0], b[1]);
-    CHECK(th.on_off == kSteerOnOffsetDefault);
-    CHECK(th.off_off == kSteerOffOffsetDefault);
+    for (int s : {kSteerIdle, kSteerHeat, kSteerCool}) {
+      CHECK_EQ(steer_next_state(s, 60.0f, b[0], b[1], b[2], 1, 800, 74), s);
+      CHECK_EQ(steer_next_state(s, 90.0f, b[0], b[1], b[2], 1, 800, 74), s);
+    }
   }
 }
 
@@ -235,14 +232,15 @@ TEST(steer2_pair_target_extremes) {
   // Absolute low edge: target 50.
   p = fixture_pair(kSteerIdle, 50.0f);
   CHECK_EQ(p.first, 50);
-  CHECK_EQ(p.second, 58);
+  CHECK_EQ(p.second, 54);
   p = fixture_pair(kSteerHeat, 50.0f);
-  CHECK_EQ(p.first, 50);
-  CHECK_EQ(p.second, 58);
+  CHECK_EQ(p.first, 51);
+  CHECK_EQ(p.second, 54);
   p = fixture_pair(kSteerCool, 50.0f);
   CHECK_EQ(p.first, 50);
-  CHECK_EQ(p.second, 54);
+  CHECK_EQ(p.second, 53);
   // Absolute high edge: target 99.
+  // 99 clamps to 96 in the fixture (the pair is built from 96).
   p = fixture_pair(kSteerIdle, 99.0f);
   CHECK_EQ(p.first, 92);
   CHECK_EQ(p.second, 99);
@@ -251,22 +249,22 @@ TEST(steer2_pair_target_extremes) {
   CHECK_EQ(p.second, 99);
   p = fixture_pair(kSteerCool, 99.0f);
   CHECK_EQ(p.first, 92);
-  CHECK_EQ(p.second, 99);
+  CHECK_EQ(p.second, 95);
   // Mid-range spot check.
   p = fixture_pair(kSteerIdle, 85.0f);
   CHECK_EQ(p.first, 81);
-  CHECK_EQ(p.second, 93);
+  CHECK_EQ(p.second, 89);
   p = fixture_pair(kSteerHeat, 85.0f);
-  CHECK_EQ(p.first, 85);
-  CHECK_EQ(p.second, 93);
+  CHECK_EQ(p.first, 86);
+  CHECK_EQ(p.second, 89);
   p = fixture_pair(kSteerCool, 85.0f);
   CHECK_EQ(p.first, 81);
-  CHECK_EQ(p.second, 89);
+  CHECK_EQ(p.second, 84);
   // Half-degree targets round away from zero for the pair.
   p = fixture_pair(kSteerIdle, 50.5f);  // lroundf -> 51
   CHECK_EQ(p.first, 50);
-  CHECK_EQ(p.second, 59);
-  p = fixture_pair(kSteerIdle, 98.5f);  // lroundf -> 99
+  CHECK_EQ(p.second, 55);
+  p = fixture_pair(kSteerIdle, 98.5f);  // lroundf -> 99 -> clamped to 96
   CHECK_EQ(p.first, 92);
   CHECK_EQ(p.second, 99);
   // Every integer target in range: the pair always passes the
@@ -299,17 +297,17 @@ TEST(steer2_fractional_target_thresholds_vs_pair) {
   CHECK_EQ(next2(kSteerIdle, t - 0.7f, t), kSteerHeat);
   CHECK_EQ(next2(kSteerIdle, t - 0.7f + 0.01f, t), kSteerIdle);
   std::pair<int, int> p = fixture_pair(kSteerHeat, t);
-  CHECK_EQ(p.first, 73);
-  CHECK_EQ(p.second, 81);
+  CHECK_EQ(p.first, 74);
+  CHECK_EQ(p.second, 77);
   p = fixture_pair(kSteerIdle, t);
   CHECK_EQ(p.first, 69);
-  CHECK_EQ(p.second, 81);
+  CHECK_EQ(p.second, 77);
   // At 72.4 the pair is built from 72 and the start is at 71.7.
   const float t2 = 72.4f;
   CHECK_EQ(next2(kSteerIdle, t2 - 0.7f, t2), kSteerHeat);
   p = fixture_pair(kSteerHeat, t2);
-  CHECK_EQ(p.first, 72);
-  CHECK_EQ(p.second, 80);
+  CHECK_EQ(p.first, 73);
+  CHECK_EQ(p.second, 76);
 }
 
 TEST(steer2_adoption_parameterized_thresholds) {
@@ -326,8 +324,8 @@ TEST(steer2_adoption_parameterized_thresholds) {
   CHECK_EQ(np(kSteerHeat, t + 0.2f + 0.01f, t, 1, -1, 71), kSteerCool);
   CHECK_EQ(np(kSteerIdle, t - 0.2f, t, 0, 800, 74), kSteerIdle);  // at the stop line: no adopt
   CHECK_EQ(np(kSteerIdle, t - 0.2f - 0.01f, t, 0, 800, 74), kSteerHeat);
-  // Stored-byte park moves with the ROUNDED target: at target
-  // H=72.5 has an adoption boundary of 70.5, so both 72 and 71 adopt.
+  // The stored-byte adoption guard is target - 2: at target
+  // 72.5 the boundary is 70.5, so both 72 and 71 adopt.
   CHECK_EQ(np(kSteerIdle, 72.0f, 72.5f, 0, 800, 72), kSteerHeat);
   CHECK_EQ(np(kSteerIdle, 72.0f, 72.5f, 0, 800, 71), kSteerHeat);
 }
@@ -600,7 +598,8 @@ TEST(steer_r1_reason_values_stable) {
   // R1 extends the enum (B7's 0-5) with the two silences B7 does
   // not cover. The YAML global steer_sensor_reason stores the raw
   // int, so the old values must never move: a renumber would
-  // silently reinterpret a stale reason. Pin all eight.
+  // silently reinterpret a stale reason. Build 56 retires 8
+  // (the manual-pair law is gone) and adds 9; pin 0-7 and 9.
   CHECK_EQ((int) SteerSensorReason::kOk, 0);
   CHECK_EQ((int) SteerSensorReason::kOff, 1);
   CHECK_EQ((int) SteerSensorReason::kNan, 2);
@@ -609,6 +608,7 @@ TEST(steer_r1_reason_values_stable) {
   CHECK_EQ((int) SteerSensorReason::kOutOfRange, 5);
   CHECK_EQ((int) SteerSensorReason::kRowCacheStale, 6);
   CHECK_EQ((int) SteerSensorReason::kWriteRefused, 7);
+  CHECK_EQ((int) SteerSensorReason::kInvalidThresholds, 9);
 }
 
 TEST(steer_r1_reason_names_new) {
@@ -618,6 +618,8 @@ TEST(steer_r1_reason_names_new) {
         "row cache stale");
   CHECK(std::string(steer_sensor_reason_name(SteerSensorReason::kWriteRefused)) ==
         "write refused");
+  CHECK(std::string(steer_sensor_reason_name(SteerSensorReason::kInvalidThresholds)) ==
+        "invalid thresholds");
 }
 
 TEST(steer_r1_status_text) {
@@ -635,6 +637,7 @@ TEST(steer_r1_status_text) {
   CHECK(steer_status_text(SteerSensorReason::kOutOfRange, 0) == "BLE out of range");
   CHECK(steer_status_text(SteerSensorReason::kRowCacheStale, 0) == "row cache stale");
   CHECK(steer_status_text(SteerSensorReason::kWriteRefused, 0) == "write refused");
+  CHECK(steer_status_text(SteerSensorReason::kInvalidThresholds, 0) == "invalid thresholds");
   // The age is only ever shown for a stale reading: a refused
   // write on a 500 s-old sensor reading still says exactly
   // "write refused", never "write refused 500 s".

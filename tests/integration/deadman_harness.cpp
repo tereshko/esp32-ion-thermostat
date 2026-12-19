@@ -19,7 +19,7 @@ struct Hub {
   bool accept = true;
   bool queue = true;
   bool armed = false;
-  int expected_heat = 68, expected_cool = 80;
+  int expected_heat = 68, expected_cool = 76;
   std::vector<std::pair<uint8_t, uint8_t>> requests;
 
   uint64_t monotonic_ms() const { return clock_ms; }
@@ -70,7 +70,7 @@ struct Controller {
   Hub hub;
   Hub *infinitesp_hub = &hub;
   Number ha_heartbeat{0}, deadman_hours{1}, room1_temp{21};
-  Number manual_heat_setpoint{72}, manual_cool_setpoint{76}, nursery_stop_drop{4};
+  Number room_target{72};
   Switch deadman_switch{true}, steering_switch{false};
   bool automations_enabled = true;
   bool deadman_requested = false;
@@ -126,7 +126,7 @@ TEST(deadman_yaml_deadline_uses_receipt_time_after_wall_clock_steps_back) {
   CHECK(env.hub.requests.empty());
   env.hub.clock_ms++;
   env.tick();
-  const std::vector<std::pair<uint8_t, uint8_t>> baseline{{68, 80}};
+  const std::vector<std::pair<uint8_t, uint8_t>> baseline{{68, 76}};
   CHECK(env.hub.requests == baseline);
   CHECK(env.deadman_requested);
   CHECK(!env.deadman_fired);
@@ -144,12 +144,12 @@ TEST(deadman_yaml_refusal_then_confirmation_is_once_per_outage) {
   env.tick();
   CHECK_EQ(env.hub.requests.size(), 2);
   CHECK(env.deadman_requested);
-  env.hub.reply(68, 80, false);
+  env.hub.reply(68, 76, false);
   env.tick();
   CHECK_EQ(env.hub.requests.size(), 2);
   CHECK(!env.deadman_fired);
 
-  env.hub.reply(68, 80);
+  env.hub.reply(68, 76);
   env.tick();
   CHECK(env.deadman_fired && !env.deadman_requested);
   env.hub.armed = false;
@@ -180,7 +180,7 @@ TEST(deadman_yaml_no_op_does_not_create_a_pending_verification) {
   env.tick();
   CHECK_EQ(env.hub.requests.size(), 1);
   CHECK(!env.deadman_requested && !env.deadman_fired);
-  env.hub.reply(68, 80);
+  env.hub.reply(68, 76);
   env.tick();
   CHECK(!env.deadman_fired);
 }
@@ -189,7 +189,7 @@ TEST(deadman_yaml_new_heartbeat_rearms_after_a_settled_outage) {
   Controller env;
   env.expire_with_unsafe_pair();
   env.tick();
-  env.hub.reply(68, 80);
+  env.hub.reply(68, 76);
   env.tick();
   CHECK(env.deadman_fired);
 
@@ -224,7 +224,7 @@ TEST(deadman_yaml_disabled_or_safe_or_unknown_wall_leaves_setpoints_alone) {
   env.hub.clock_ms += HOUR_MS;
   env.tick();  // Empty wall cache
   CHECK(env.hub.requests.empty());
-  for (auto pair : {std::pair{uint8_t{68}, uint8_t{80}}}) {
+  for (auto pair : {std::pair{uint8_t{68}, uint8_t{76}}}) {
     env.hub.reply(pair.first, pair.second);
     env.tick();
     CHECK(env.hub.requests.empty());
@@ -247,24 +247,22 @@ TEST(deadman_yaml_disabling_clears_pending_ownership) {
   env.automations_enabled = false;
   env.tick();
   CHECK(!env.deadman_requested && !env.deadman_fired);
-  env.hub.reply(68, 80);
+  env.hub.reply(68, 76);
   env.automations_enabled = true;
   env.tick();
   CHECK(!env.deadman_fired);
 }
-TEST(deadman_yaml_park_uses_custom_manual_pair_and_drop) {
+TEST(deadman_yaml_park_uses_target) {
   Controller env;
-  env.manual_heat_setpoint.state = 70;
-  env.manual_cool_setpoint.state = 79;
-  env.nursery_stop_drop.state = 5;
-  env.hub.expected_heat = 65;
-  env.hub.expected_cool = 84;
+  env.room_target.state = 70;
+  env.hub.expected_heat = 66;
+  env.hub.expected_cool = 74;
   env.expire_with_unsafe_pair();
   env.tick();
-  const std::vector<std::pair<uint8_t, uint8_t>> baseline{{65, 84}};
+  const std::vector<std::pair<uint8_t, uint8_t>> baseline{{66, 74}};
   CHECK(env.hub.requests == baseline);
   CHECK(!env.deadman_fired);
-  env.hub.reply(65, 84);
+  env.hub.reply(66, 74);
   env.tick();
   CHECK(env.deadman_fired);
 }
