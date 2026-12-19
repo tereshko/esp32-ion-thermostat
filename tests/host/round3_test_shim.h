@@ -128,6 +128,40 @@ class Hub : public esphome::infinitesp::InfinitESPComponent {
     comfort(0, 0x80);
     expect("current AUTO invalidates earlier LOW evidence", !comfort_readback().fan_since(ticket, 4, 1));
   }
+  void test_steering_cancellation() {
+    comfort(0);
+    expect("steering call queues", write_steering_setpoints(76, 81) && steering_write_armed(76, 81));
+    cancel_steering_writes();
+    expect("cancel removes queued heat and restores wall cache", pending_retransmits_.empty() &&
+           !steering_write_armed(76, 81) && get_activity_heat_f(4) == 70);
+    last_comfort_write_ms_ = 0;
+    expect("steering call can be sent", write_steering_setpoints(76, 81));
+    quiet();
+    loop();
+    expect("steering call sent before cancellation", comfort_verify_sent_);
+    cancel_steering_writes();
+    read(0x400A, comfort_verify_tx_seq_ + 1);
+    comfort(0);
+    expect("cancelled sent call cannot repeat on mismatch", !comfort_verify_pending_ && pending_retransmits_.empty());
+    last_comfort_write_ms_ = 0;
+    expect("manual fan write queues", write_activity_fan(4, 1));
+    cancel_steering_writes();
+    expect("steering cancel preserves unrelated fan intent", comfort_verify_pending_ && pending_retransmits_.size() == 1);
+  }
+  void test_steering_copied_pair() {
+    comfort(0);
+    expect("queued heat starts optimistic row", write_steering_setpoints(76, 81));
+    last_comfort_write_ms_ = 0;
+    expect("fan write copies optimistic heat row", write_activity_fan(4, 1));
+    cancel_steering_writes();
+    expect("fan kept but abandoned heat removed", pending_retransmits_.size() == 1 &&
+           pending_retransmits_.front().payload[31] == 70 &&
+           pending_retransmits_.front().payload[32] == 76 &&
+           pending_retransmits_.front().payload[33] == 1 && get_activity_heat_f(4) == 70);
+    quiet();
+    loop();
+    expect("rebased fan row sent and armed", comfort_verify_sent_ && comfort_verify_row_[28] == 70);
+  }
   void test_manual_pair() {
     int state = infinitesp_core::kSteerIdle;
     comfort(0);
@@ -152,9 +186,9 @@ class Hub : public esphome::infinitesp::InfinitESPComponent {
       expect("manual steering pair sent and verified", expected && queued && sent &&
              comfort_readback().pair_since(ticket, 4, expected_heat, expected_cool));
     };
-    step(72.0f, 68, 76);
-    step(71.4f, 76, 79);
-    step(71.6f, 68, 76);
+    step(72.0f, 68, 73);
+    step(71.4f, 76, 81);
+    step(71.6f, 68, 73);
   }
 };
 
@@ -174,6 +208,12 @@ inline void run(esphome::uart::UARTComponent *uart) {
   Hub manual;
   manual.prepare(uart);
   manual.test_manual_pair();
+  Hub cancellation;
+  cancellation.prepare(uart);
+  cancellation.test_steering_cancellation();
+  Hub copied;
+  copied.prepare(uart);
+  copied.test_steering_copied_pair();
   ESP_LOGI("Round3Test", "round 3 complete");
 }
 }  // namespace round3_test

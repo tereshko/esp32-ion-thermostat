@@ -33,9 +33,10 @@ ESPHome 2026.10.0
 6. Для установки на проверяемый узел используйте ESPHome OTA или USB
    по процедуре firmware/README.md репозитория. На стене выберите Touch-N-Go Manual.
 7. В Home Assistant проверьте Nursery Target (72), Nursery Room Heat On
-   (71.4), Nursery Room Heat Off (71.6), Ion Heat On (76), Ion Heat Off (68).
+   (71.4), Nursery Room Heat Off (71.6), Ion Heat On (76), Ion Heat Off (68),
+   Ion Cool Off (73), Ion Cool On (81).
    Пороги комнаты определяют моменты запуска/остановки; уставки Ion
-   определяют байты стены. Пары по умолчанию: 76/79 при нагреве, 68/76
+   определяют байты стены. Пары по умолчанию: 76/81 при нагреве, 68/73
    при остановке, 68/71 при охлаждении. Wall Manual Heat/Cool показывают
    фактические байты стены. Учитывайте показания датчика самого Ion.
 8. Для расписания используйте home-assistant.yaml как пакет HA,

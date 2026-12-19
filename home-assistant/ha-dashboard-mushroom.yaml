@@ -23,6 +23,10 @@ views:
             secondary: Улица
             icon: mdi:weather-partly-cloudy
             layout: horizontal
+          - type: custom:mushroom-entity-card
+            entity: sensor.korridor_diy_thermostat_node_firmware_version
+            name: Прошивка узла
+            icon: mdi:information
       - type: grid
         title: Управление
         cards:
@@ -52,6 +56,21 @@ views:
             name: Ion — уставка остановки
             icon: mdi:fire-off
           - type: custom:mushroom-number-card
+            entity: number.korridor_diy_thermostat_ion_cool_off_degf
+            name: Ion Cool Off
+            icon: mdi:snowflake
+          - type: custom:mushroom-number-card
+            entity: number.korridor_diy_thermostat_ion_cool_on_degf
+            name: Ion Cool On
+            icon: mdi:arrow-expand-vertical
+          - type: custom:mushroom-entity-card
+            entity: switch.korridor_diy_thermostat_nursery_temperature_control
+            name: Держать по детской
+            icon: mdi:thermometer-check
+      - type: grid
+        title: Manual control
+        cards:
+          - type: custom:mushroom-number-card
             entity: number.korridor_diy_thermostat_manual_heat_setpoint
             name: Тепло вручную
             icon: mdi:fire
@@ -59,10 +78,6 @@ views:
             entity: number.korridor_diy_thermostat_manual_cool_setpoint
             name: Холод вручную
             icon: mdi:snowflake
-          - type: custom:mushroom-entity-card
-            entity: switch.korridor_diy_thermostat_nursery_temperature_control
-            name: Держать по детской
-            icon: mdi:thermometer-check
       - type: grid
         title: Слежение и диагностика
         cards:
@@ -85,10 +100,6 @@ views:
               service: button.press
               target:
                 entity_id: button.korridor_diy_thermostat_dump_log
-          - type: custom:mushroom-entity-card
-            entity: sensor.korridor_diy_thermostat_node_firmware_version
-            name: Прошивка узла
-            icon: mdi:information
       - type: grid
         title: Печь
         cards:
