@@ -17,6 +17,8 @@ runs:
     - uses: actions/setup-python@v5
       with:
         python-version: "3.12"
+        cache: pip
+        cache-dependency-path: .github/actions/build-panel-fw/action.yml
     - name: Cache PlatformIO and panel libdeps
       uses: actions/cache@v4
       with:
@@ -26,6 +28,13 @@ runs:
         key: panel-fw-pio-${{ hashFiles('panel-fw/platformio.ini') }}
         restore-keys: |
           panel-fw-pio-
+    - name: Cache PlatformIO build objects
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/panel-pio-objects
+        key: panel-pio-objects-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('panel-fw/platformio.ini') }}-${{ hashFiles('panel-fw/src/**', 'panel-fw/include/**', 'panel-fw/tools/check_rom_symbols.py') }}
+        restore-keys: |
+          panel-pio-objects-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('panel-fw/platformio.ini') }}-
     - name: Install PlatformIO
       shell: bash
       run: pip install platformio
@@ -40,7 +49,12 @@ runs:
     - name: Build panel firmware (default + release envs)
       shell: bash
       working-directory: panel-fw
-      run: pio run
+      env:
+        PLATFORMIO_BUILD_CACHE_DIR: ${{ runner.temp }}/panel-pio-objects
+      run: |
+        set -o pipefail
+        pio run | tee "$RUNNER_TEMP/panel-build.log"
+        test "$(grep -c 'ROM symbol check: no project global collides with ROM linker symbols' "$RUNNER_TEMP/panel-build.log")" -ge 2
     - name: Package deliverables into dist/
       shell: bash
       env:

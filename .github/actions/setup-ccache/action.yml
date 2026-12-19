@@ -1,0 +1,40 @@
+name: Set up compiler object cache
+description: Install ccache if needed, restore its content-checked objects, and export the cache configuration.
+inputs:
+  namespace:
+    description: Toolchain and job cache namespace
+    required: true
+  source-hash:
+    description: Current build inputs, so changed sources can save refreshed caches
+    required: true
+  max-size:
+    description: Maximum compiler cache size
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install ccache
+      shell: bash
+      run: |
+        if ! command -v ccache >/dev/null; then
+          sudo apt-get update
+          sudo apt-get install -y ccache
+        fi
+    - name: Restore compiler objects
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/ci-ccache
+        key: ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.namespace }}-${{ inputs.source-hash }}
+        restore-keys: |
+          ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.namespace }}-
+    - name: Configure ccache
+      shell: bash
+      env:
+        CACHE_LIMIT: ${{ inputs.max-size }}
+      run: |
+        export CCACHE_DIR="$RUNNER_TEMP/ci-ccache"
+        export CCACHE_COMPILERCHECK=content
+        export CCACHE_MAXSIZE="$CACHE_LIMIT"
+        printf 'CCACHE_DIR=%s\nCCACHE_COMPILERCHECK=%s\nCCACHE_MAXSIZE=%s\n' \
+          "$CCACHE_DIR" "$CCACHE_COMPILERCHECK" "$CCACHE_MAXSIZE" >> "$GITHUB_ENV"
+        ccache --zero-stats
