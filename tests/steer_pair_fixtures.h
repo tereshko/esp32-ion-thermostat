@@ -11,9 +11,12 @@
 // in HA, just expressed as distances for readability.
 inline int fixture_next(int state, float sensor, float reference, int comp, int rpm, int stored,
                         float on = 0.7f, float off = 0.3f, float manual_heat = 75.0f,
-                        float manual_cool = 79.0f) {
+                        float manual_cool = 79.0f, int stored_cool = 79, int mode = -1,
+                        uint32_t row_age_ms = 0, int written_heat = -1, int written_cool = -1,
+                        bool write_settled = true) {
   return infinitesp_core::steer_next_state(state, sensor, reference, reference - on, reference - off,
-                                           comp, rpm, stored, manual_heat, manual_cool);
+                                           comp, rpm, stored, stored_cool, manual_heat, manual_cool,
+                                           mode, row_age_ms, written_heat, written_cool, write_settled);
 }
 inline std::pair<int,int> fixture_pair(int state, float reference, float manual_heat = 75.0f,
                                        float manual_cool = 79.0f) {

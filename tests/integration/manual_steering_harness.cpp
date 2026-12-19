@@ -11,6 +11,7 @@ struct Hub {
   int heat = 72, cool = 76;
   uint64_t now = 1000000;
   int comp = 0, rpm = 0;
+  int mode = -1;  // wall system mode (-1 unknown: the core fails open)
   struct Wall {
     int heat_f = 72, cool_f = 76;
     int heat(int a) const { return a == 4 ? heat_f : 70; }
@@ -49,12 +50,16 @@ struct Hub {
   int get_activity_cool_f(int a) const { return a == 4 ? cool : 75; }
   int get_compressor_state() const { return comp; }
   int get_blower_rpm() const { return rpm; }
+  int get_system_mode() const { return mode; }
   uint32_t get_comfort_cache_age_ms() const { return 0; }
   uint64_t monotonic_ms() const { return now; }
   auto steer_sensor_reason(float t, int age, int epoch) { return infinitesp_core::steer_sensor_reason(t, age, epoch); }
   int steer_next_state(int s, float t, float target, float on, float off, int cp, int r, int stored,
-                       float mh = 75.0f, float mc = 79.0f) {
-    return infinitesp_core::steer_next_state(s, t, target, on, off, cp, r, stored, mh, mc);
+                       float mh = 75.0f, float mc = 79.0f, int stored_cool = 79, int mode = -1,
+                       uint32_t row_age_ms = 0, int written_heat = -1, int written_cool = -1,
+                       bool write_settled = true) {
+    return infinitesp_core::steer_next_state(s, t, target, on, off, cp, r, stored, stored_cool, mh, mc,
+                                            mode, row_age_ms, written_heat, written_cool, write_settled);
   }
   auto steer_pair(int s, float target, float mh = 75.0f, float mc = 79.0f) {
     return infinitesp_core::steer_pair(s, target, mh, mc);

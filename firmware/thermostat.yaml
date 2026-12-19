@@ -1374,8 +1374,31 @@ interval:
           // thresholds or the pair table here.
           float mh = id(manual_heat_setpoint).state;
           float mc = id(manual_cool_setpoint).state;
+          // Build 59 (state-machine hunt): the state machine
+          // needs the wall mode (Heat/Cool entries are gated
+          // on it), the stored cool byte (a parked row while
+          // cooling reads the cool byte), and the row age
+          // (adoption fires only on a fresh row — a wall edit
+          // inside one 45 s poll interval is invisible in
+          // the cache). The mode is -1 while the 4605 row is
+          // not cached; the core fails open on an unknown
+          // mode so a missing mode row never freezes the law.
+          int wall_mode = id(infinitesp_hub).get_system_mode();
+          // Build 60: the parked-row rule also needs to know
+          // whether a steering write is outstanding. The tick
+          // calls the state machine BEFORE its pending-settle
+          // below, so the settled `written` local does not
+          // exist yet here — pass the pending flag instead: a
+          // write the drain dropped disarms its verification
+          // (so the row-freshness gate alone cannot tell it
+          // from a real hand stop), but steer_write_pending
+          // stays set until the settle runs, and the rule must
+          // not kill the call on that byte.
           int state = id(infinitesp_hub).steer_next_state(id(steer_state), t_s_f, target, heat_on, heat_off,
-                                                          comp, rpm, stored_heat, mh, mc);
+                                                          comp, rpm, stored_heat, stored_cool, mh, mc,
+                                                          wall_mode, row_age_ms, id(steer_written_heat),
+                                                          id(steer_written_cool),
+                                                          !id(steer_write_pending));
           // A manual pair the core cannot trust (restored
           // garbage, or a pair the guard let through before
           // build 57) freezes the law with its own reason
