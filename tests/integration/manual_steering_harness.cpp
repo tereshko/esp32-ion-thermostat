@@ -11,6 +11,7 @@ struct Hub {
   int heat = 72, cool = 76;
   uint64_t now = 1000000;
   int comp = 0, rpm = 0;
+  int mode = -1;  // wall system mode (-1 unknown: the core fails open)
   struct Wall {
     int heat_f = 72, cool_f = 76;
     int heat(int a) const { return a == 4 ? heat_f : 70; }
@@ -21,6 +22,12 @@ struct Hub {
   std::pair<int, int> verified{-1, -1};
   const Wall &comfort_readback() const { return wall; }
   uint32_t comfort_write_sequence() const { return sequence; }
+  // Build 60 (adopt gates): the steering tick's
+  // write_in_flight flag reads whether the hub's 400A
+  // verification is still pending. In the stub the
+  // verification is pending exactly while a write is armed
+  // and not yet confirmed or dropped.
+  bool comfort_verify_pending() const { return armed; }
   bool comfort_verify_armed_for(int a, int h, int c) const {
     return a == 4 && armed && heat == h && cool == c;
   }
@@ -43,12 +50,16 @@ struct Hub {
   int get_activity_cool_f(int a) const { return a == 4 ? cool : 75; }
   int get_compressor_state() const { return comp; }
   int get_blower_rpm() const { return rpm; }
+  int get_system_mode() const { return mode; }
   uint32_t get_comfort_cache_age_ms() const { return 0; }
   uint64_t monotonic_ms() const { return now; }
   auto steer_sensor_reason(float t, int age, int epoch) { return infinitesp_core::steer_sensor_reason(t, age, epoch); }
   int steer_next_state(int s, float t, float target, float on, float off, int cp, int r, int stored,
-                       float mh = 75.0f, float mc = 79.0f) {
-    return infinitesp_core::steer_next_state(s, t, target, on, off, cp, r, stored, mh, mc);
+                       float mh = 75.0f, float mc = 79.0f, int stored_cool = 79, int mode = -1,
+                       uint32_t row_age_ms = 0, int written_heat = -1, int written_cool = -1,
+                       bool write_settled = true) {
+    return infinitesp_core::steer_next_state(s, t, target, on, off, cp, r, stored, stored_cool, mh, mc,
+                                            mode, row_age_ms, written_heat, written_cool, write_settled);
   }
   auto steer_pair(int s, float target, float mh = 75.0f, float mc = 79.0f) {
     return infinitesp_core::steer_pair(s, target, mh, mc);
@@ -93,6 +104,9 @@ struct Controller {
   Hub hub;
   Hub *infinitesp_hub = &hub;
   int steer_sensor_reason = 0, steer_state = kSteerIdle, steer_last_logged_reason = -1;
+  // Build 60 (E1): the manual-number set_action flags a refused
+  // direct write so the YAML re-set can restore the kept value.
+  bool manual_heat_write_refused = false, manual_cool_write_refused = false;
   // Pair-ownership trackers (build 57), initial values as in
   // thermostat.yaml globals.
   int steer_written_heat = -1, steer_written_cool = -1, steer_prev_state = -1;
@@ -131,6 +145,27 @@ struct Controller {
   }
 #undef id
 };
+TEST(steering_yaml_manual_write_refusal_keeps_value) {
+  // BUILD 60 (E1, four-agent review): with steering OFF the
+  // manual number IS the write. A write the hub refuses must not
+  // publish the requested value as if it landed: the number keeps
+  // (publishes) the old value, queues nothing, and flags the
+  // re-set. An accepted write publishes the new value.
+  Controller env;
+  env.steering_switch.state = false;
+  env.set_cool(79);  // cool first: the heat set needs x + 3 <= cool
+  CHECK_EQ(env.hub.writes.size(), 1);
+  env.hub.refuse = true;
+  env.set_heat(76);
+  CHECK_EQ(env.manual_heat_setpoint.state, 72);  // kept, not 76
+  CHECK_EQ(env.hub.writes.size(), 1);  // nothing queued
+  CHECK(env.manual_heat_write_refused);
+  env.hub.refuse = false;
+  env.set_heat(76);
+  CHECK_EQ(env.manual_heat_setpoint.state, 76);
+  CHECK_EQ(env.hub.writes.size(), 2);
+  CHECK(!env.manual_heat_write_refused);
+}
 TEST(steering_yaml_manual_values_survive_park_and_readback) {
   Controller env;
   env.set_heat(71);
@@ -168,6 +203,45 @@ TEST(steering_yaml_invalid_thresholds_and_stale_sensor_write_nothing) {
   env.hub.now += 901000;
   env.tick(60);
   CHECK(env.hub.writes.empty());
+}
+TEST(steering_yaml_dropped_call_retries_after_real_poll) {
+  // BUILD 60 (block 4.1 — R8, four-agent review): a queued
+  // heat CALL the drain dropped must be re-issued, not waited
+  // on forever. Build 59 (Codex) closes it in the tick's
+  // pending-settle — this test proves the retry for a CALL
+  // (Codex's test covers the STOP direction only). It also
+  // pins block 3's write_settled gate: on the drop tick the
+  // wall still shows the parked pair while the law calls Heat,
+  // and without the gate the parked-row rule would kill the
+  // call on that byte instead of retrying it.
+  // (The cool set must come first: the heat set_action
+  // rejects x when x + 3 > the cool number, and cool is
+  // still 76 until it is set to 79.)
+  Controller env;
+  env.set_cool(79);
+  env.set_heat(75);
+  env.tick(72);
+  CHECK(env.hub.writes.back() == std::make_pair(71, 83));
+  env.hub.defer = true;
+  env.tick(70.3);
+  CHECK_EQ(env.hub.writes.size(), 2);
+  CHECK(env.hub.writes.back() == std::make_pair(75, 79));
+  CHECK(env.hub.armed);
+  CHECK_EQ(env.hub.wall.heat_f, 71);
+  env.tick(70.3);  // verification still armed: the hub owns the retry
+  CHECK_EQ(env.hub.writes.size(), 2);
+  env.hub.drop();  // the drain dropped the call frame, verification disarmed
+  env.tick(70.3);  // optimistic cache still shows the call pair: no new write yet
+  CHECK_EQ(env.hub.writes.size(), 2);
+  env.hub.poll(71, 83);  // the real poll: the wall still holds the parked pair — the call never landed
+  env.tick(70.3);  // the pending-settle invalidated `written`: the call is re-issued
+  CHECK_EQ(env.hub.writes.size(), 3);
+  CHECK(env.hub.writes.back() == std::make_pair(75, 79));
+  env.hub.defer = false;
+  env.hub.confirm();
+  env.tick(70.3);
+  CHECK_EQ(env.hub.writes.size(), 3);
+  CHECK_EQ(env.hub.wall.heat_f, 75);
 }
 TEST(steering_yaml_dropped_stop_retries_after_real_poll) {
   Controller env;

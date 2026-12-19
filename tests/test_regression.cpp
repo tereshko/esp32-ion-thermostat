@@ -701,7 +701,12 @@ TEST(regr_thresholds_full_grid_law_boundaries) {
       float heat_on = t - on, heat_off = t - off;
       float cool_on = t + on, cool_off = t + off;
       auto next_p = [t, heat_on, heat_off](int state, float sensor) {
-        return steer_next_state(state, sensor, t, heat_on, heat_off, -1, -1, 71, 75.0f, 79.0f);
+        // Stored pair is the CALL pair (75, 79), not the
+        // parked byte: this loop pins threshold hysteresis,
+        // and build 59's parked-row rule would read a
+        // parked heat byte as "the wall stopped the call"
+        // and force Idle from Heat.
+        return steer_next_state(state, sensor, t, heat_on, heat_off, -1, -1, 75, 79, 75.0f, 79.0f, -1, 0, -1, -1, true);
       };
       if (on > off) {
         CHECK_EQ(next_p(kSteerIdle, heat_on), kSteerHeat);
@@ -772,8 +777,10 @@ TEST(regr_steer_adoption_matrix) {
   // states: cool adopts iff compressor runs AND the sensor is
   // above the stop threshold; heat adopts iff compressor is
   // off AND the blower turns AND the sensor is below the stop
-  // threshold AND the stored heat byte sits above its park
-  // (t_i - 2 = 71). No other combination adopts.
+  // threshold AND the stored heat byte is the manual heat
+  // (75 — build 59: the reset pair and any hand edit below
+  // the manual heat no longer adopt). No other combination
+  // adopts.
   const float t = 73.0f;
   const int comps[] = {-1, 0, 1};
   const int blowers[] = {-1, 0, 1, 800};
@@ -787,18 +794,21 @@ TEST(regr_steer_adoption_matrix) {
           int expect = kSteerIdle;
           if (comp == 1 && s > t + 0.3f)
             expect = kSteerCool;
-          else if (comp == 0 && rpm > 0 && s < t - 0.3f && st > 71)
+          else if (comp == 0 && rpm > 0 && s < t - 0.3f && st >= 75)
             expect = kSteerHeat;
           CHECK_EQ(got, expect);
         }
       }
     }
   }
-  // Adoption from a call state: a running compressor flips a
-  // heat call to cool, but a blower tail never flips a cool
-  // call to heat (heat adoption is idle-only; the cool call
-  // stops to idle on the cold sensor instead).
-  CHECK_EQ(fixture_next(kSteerHeat, t + 0.5f, t, 1, -1, 71), kSteerCool);
+  // Adoption from a call state: a running compressor does NOT
+  // flip a heat call to cool — the compressor branch requires
+  // Idle (build 59), so the heat call stops to idle first and
+  // the cool call starts on the next tick. A blower tail
+  // never flips a cool call to heat (heat adoption is
+  // idle-only; the cool call stops to idle on the cold sensor
+  // instead).
+  CHECK_EQ(fixture_next(kSteerHeat, t + 0.5f, t, 1, -1, 71), kSteerIdle);
   CHECK_EQ(fixture_next(kSteerCool, t - 0.5f, t, 0, 800, 74), kSteerIdle);
 }
 
@@ -864,12 +874,16 @@ TEST(regr_steer_manual_rounding_sweep) {
 TEST(regr_steer_invalid_state_passes_through) {
   // steer_state lives in RAM and is only ever 0/1/2 by
   // construction; the law has no invalid-state guard, so an
-  // out-of-range state passes through unchanged (except
-  // compressor adoption, which can still claim a cool call).
+  // out-of-range state passes through unchanged. Build 59:
+  // the compressor branch requires Idle, so it can no longer
+  // claim a cool call from an invalid state either — the old
+  // expectation (state 7 -> Cool) pinned the direct-jump
+  // behavior the owner authorized fixing ("Тест исправить",
+  // 2026-12-19).
   const float t = 73.0f;
   CHECK_EQ(fixture_next(7, t, t, -1, -1, 71), 7);
   CHECK_EQ(fixture_next(-1, t, t, -1, -1, 71), -1);
-  CHECK_EQ(fixture_next(7, t + 0.5f, t, 1, -1, 71), kSteerCool);
+  CHECK_EQ(fixture_next(7, t + 0.5f, t, 1, -1, 71), 7);
   CHECK_EQ(fixture_next(7, t - 0.5f, t, 0, 800, 74), 7);
 }
 

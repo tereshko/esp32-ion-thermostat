@@ -349,6 +349,18 @@ globals:
     type: uint32_t
     restore_value: false
     initial_value: '0'
+  # --- Direct-write refusal flags (E1, build 60; RAM only) ---
+  # Set by the manual-number set_action when steering is off and
+  # the hub refuses the direct write; the YAML re-set below
+  # restores the kept value after 50 ms and clears the flag.
+  - id: manual_heat_write_refused
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  - id: manual_cool_write_refused
+    type: bool
+    restore_value: false
+    initial_value: 'false'
   - id: circ_credit_min
     type: int
     restore_value: false
@@ -798,9 +810,39 @@ number:
                       value: !lambda 'return id(manual_heat_setpoint).state;'
           else:
             - lambda: |-
-                if (!id(steering_switch).state)
-                  id(infinitesp_hub).write_activity_heat(4, (uint8_t) x);
-                id(manual_heat_setpoint).publish_state(x);
+                // Build 60 (E1, four-agent review): when steering
+                // is off the number IS the write — a refused write
+                // must not publish x as if it landed. On refusal,
+                // warn, publish the kept (wall) value instead, and
+                // flag the re-set below. Steering on: no write,
+                // publish x as now.
+                if (!id(steering_switch).state) {
+                  if (id(infinitesp_hub).write_activity_heat(4, (uint8_t) x)) {
+                    id(manual_heat_setpoint).publish_state(x);
+                    id(manual_heat_write_refused) = false;
+                  } else {
+                    ESP_LOGW("steering", "manual heat %.1f refused by a hub guard - keeping %.1f",
+                             x, id(manual_heat_setpoint).state);
+                    id(manual_heat_setpoint).publish_state(id(manual_heat_setpoint).state);
+                    id(manual_heat_write_refused) = true;
+                  }
+                } else {
+                  id(manual_heat_setpoint).publish_state(x);
+                  id(manual_heat_write_refused) = false;
+                }
+            # Mirror the reject branch: a refused direct write
+            # re-sets the number to the kept value after 50 ms.
+            # Only when the kept pair is itself valid, so the
+            # re-set cannot loop.
+            - if:
+                condition:
+                  lambda: 'return id(manual_heat_write_refused) && infinitesp_core::steer_manual_pair_valid(id(manual_heat_setpoint).state, id(manual_cool_setpoint).state);'
+                then:
+                  - delay: 50ms
+                  - number.set:
+                      id: manual_heat_setpoint
+                      value: !lambda 'return id(manual_heat_setpoint).state;'
+                  - lambda: 'id(manual_heat_write_refused) = false;'
 
   - platform: template
     name: "Manual Cool Setpoint"
@@ -833,9 +875,39 @@ number:
                       value: !lambda 'return id(manual_cool_setpoint).state;'
           else:
             - lambda: |-
-                if (!id(steering_switch).state)
-                  id(infinitesp_hub).write_activity_cool(4, (uint8_t) x);
-                id(manual_cool_setpoint).publish_state(x);
+                // Build 60 (E1, four-agent review): when steering
+                // is off the number IS the write — a refused write
+                // must not publish x as if it landed. On refusal,
+                // warn, publish the kept (wall) value instead, and
+                // flag the re-set below. Steering on: no write,
+                // publish x as now.
+                if (!id(steering_switch).state) {
+                  if (id(infinitesp_hub).write_activity_cool(4, (uint8_t) x)) {
+                    id(manual_cool_setpoint).publish_state(x);
+                    id(manual_cool_write_refused) = false;
+                  } else {
+                    ESP_LOGW("steering", "manual cool %.1f refused by a hub guard - keeping %.1f",
+                             x, id(manual_cool_setpoint).state);
+                    id(manual_cool_setpoint).publish_state(id(manual_cool_setpoint).state);
+                    id(manual_cool_write_refused) = true;
+                  }
+                } else {
+                  id(manual_cool_setpoint).publish_state(x);
+                  id(manual_cool_write_refused) = false;
+                }
+            # Mirror the reject branch: a refused direct write
+            # re-sets the number to the kept value after 50 ms.
+            # Only when the kept pair is itself valid, so the
+            # re-set cannot loop.
+            - if:
+                condition:
+                  lambda: 'return id(manual_cool_write_refused) && infinitesp_core::steer_manual_pair_valid(id(manual_heat_setpoint).state, id(manual_cool_setpoint).state);'
+                then:
+                  - delay: 50ms
+                  - number.set:
+                      id: manual_cool_setpoint
+                      value: !lambda 'return id(manual_cool_setpoint).state;'
+                  - lambda: 'id(manual_cool_write_refused) = false;'
 
 # ============================================================
 # STEERING / CIRCULATION SETTINGS. These numbers
@@ -1374,8 +1446,31 @@ interval:
           // thresholds or the pair table here.
           float mh = id(manual_heat_setpoint).state;
           float mc = id(manual_cool_setpoint).state;
+          // Build 59 (state-machine hunt): the state machine
+          // needs the wall mode (Heat/Cool entries are gated
+          // on it), the stored cool byte (a parked row while
+          // cooling reads the cool byte), and the row age
+          // (adoption fires only on a fresh row — a wall edit
+          // inside one 45 s poll interval is invisible in
+          // the cache). The mode is -1 while the 4605 row is
+          // not cached; the core fails open on an unknown
+          // mode so a missing mode row never freezes the law.
+          int wall_mode = id(infinitesp_hub).get_system_mode();
+          // Build 60: the parked-row rule also needs to know
+          // whether a steering write is outstanding. The tick
+          // calls the state machine BEFORE its pending-settle
+          // below, so the settled `written` local does not
+          // exist yet here — pass the pending flag instead: a
+          // write the drain dropped disarms its verification
+          // (so the row-freshness gate alone cannot tell it
+          // from a real hand stop), but steer_write_pending
+          // stays set until the settle runs, and the rule must
+          // not kill the call on that byte.
           int state = id(infinitesp_hub).steer_next_state(id(steer_state), t_s_f, target, heat_on, heat_off,
-                                                          comp, rpm, stored_heat, mh, mc);
+                                                          comp, rpm, stored_heat, stored_cool, mh, mc,
+                                                          wall_mode, row_age_ms, id(steer_written_heat),
+                                                          id(steer_written_cool),
+                                                          !id(steer_write_pending));
           // A manual pair the core cannot trust (restored
           // garbage, or a pair the guard let through before
           // build 57) freezes the law with its own reason
@@ -1438,8 +1533,32 @@ interval:
           id(steer_prev_cached_heat) = stored_heat;
           id(steer_prev_cached_cool) = stored_cool;
           id(steer_state) = state;
+          // (4) PAIR OWNERSHIP (build 57, extended build 59/60):
+          // write only on a state change, a manual-number
+          // change while calling, or when nothing was ever
+          // written; adopt a manual wall edit instead of
+          // overwriting it; a refused write is retried, not
+          // adopted. Build 59 (Codex): the tick waits while
+          // the hub owns a pending verification, and a
+          // dropped/disarmed write invalidates `written`
+          // above, so the decision retries instead of
+          // waiting. See infinitesp_core::steer_pair_decision.
+          //
+          // BUILD 60 (adopt gates): the decision also takes
+          // the parked pair and a write_in_flight flag. A row
+          // with a parked byte on either side is a stop, never
+          // an adoption; while the law's own write is still in
+          // flight, a moved row is not adopted either. The
+          // flag reads the (possibly invalidated) `written`
+          // local, not the globals.
+          auto parked_pr = hub->steer_pair(infinitesp_core::kSteerIdle, target, mh, mc);
+          bool write_in_flight =
+              written.first >= 0 && written.second >= 0 &&
+              hub->comfort_verify_pending() &&
+              hub->comfort_verify_armed_for(4, (uint8_t) written.first, (uint8_t) written.second);
           auto decision = infinitesp_core::steer_pair_decision(
-              state, prev_state, manual_changed, desired, written, served, prev_cached, mh, mc);
+              state, prev_state, manual_changed, desired, written, served, prev_cached, mh, mc, parked_pr,
+              write_in_flight);
           if (supersede)
             decision = {infinitesp_core::SteerPairAction::kWrite, desired.first, desired.second};
           if (decision.action == infinitesp_core::SteerPairAction::kNothing) {
@@ -1475,7 +1594,11 @@ interval:
             id(steer_written_heat) = acknowledged.first;
             id(steer_written_cool) = acknowledged.second;
             id(steer_last_logged_reason) = -1;
-            ESP_LOGI(TAG, "wall manual pair heat %d cool %d adopted - not overwritten",
+            // Build 59: an adoption rewrites the owner's
+            // manual numbers in flash — log it at WARN, not
+            // INFO, so a bad adoption is visible in the log
+            // ring instead of buried in routine lines.
+            ESP_LOGW(TAG, "wall manual pair heat %d cool %d adopted - not overwritten",
                      decision.heat_f, decision.cool_f);
             publish_status();
             return;
@@ -1770,9 +1893,21 @@ interval:
             int ble_age = infinitesp_core::ble_sample_age_seconds(
                 id(infinitesp_hub).monotonic_ms(), id(ble_last_seen_ms));
             auto reason = id(infinitesp_hub).steer_sensor_reason(t_s, ble_age, now_ts);
-            if (!infinitesp_core::deadman_may_write(steering_on, reason)) {
-              ESP_LOGW(TAG, "steering live (sensor %s) - baseline write skipped, steering owns the pair",
-                       infinitesp_core::steer_sensor_reason_name(reason));
+            // Build 60 (A2): the may_write gate starts a NEW rescue
+            // only — deadman_rescue_may_write() completes an
+            // outstanding rescue even if the sensor revived, and
+            // waits only while the law calls. Without this a sensor
+            // that revived before the confirmation abandoned the
+            // rescue: requested stayed true, but no tick ever
+            // re-issued the parked write.
+            if (!infinitesp_core::deadman_rescue_may_write(id(deadman_requested), steering_on, reason,
+                                                           id(steer_state))) {
+              if (id(deadman_requested))
+                ESP_LOGW(TAG, "steering calling (state %d) - outstanding baseline write waits, steering owns the pair",
+                         id(steer_state));
+              else
+                ESP_LOGW(TAG, "steering live (sensor %s) - baseline write skipped, steering owns the pair",
+                         infinitesp_core::steer_sensor_reason_name(reason));
               return;
             }
           }

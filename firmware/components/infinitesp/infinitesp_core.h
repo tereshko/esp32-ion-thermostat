@@ -33,7 +33,7 @@ namespace infinitesp_core {
 // text sensor and prints it in the boot log, so the build the
 // live node runs is visible in HA. Pinned by
 // tests/test_node_version.cpp.
-inline constexpr int kNodeFwVersion = 59;
+inline constexpr int kNodeFwVersion = 60;
 
 // ------------------------------------------------------------
 // Frame codec (ABCD bus).
@@ -1023,6 +1023,24 @@ inline bool deadman_may_write(bool steering_on, SteerSensorReason sensor_reason)
   return !(steering_on && sensor_reason == SteerSensorReason::kOk);
 }
 
+// Build 60 (A2, four-agent review): the may_write gate above
+// starts a NEW rescue only. A rescue already queued
+// (requested, not yet verified on the wall) must be COMPLETED
+// even if the sensor revived meanwhile — a dropped parked frame
+// must not strand the baseline. While the law calls, the law
+// owns the pair and the outstanding rescue waits; while the law
+// is idle, the rescue is re-issued until the wall holds the
+// parked pair. (The bug: the gate was re-checked every tick, so
+// a sensor that revived before the confirmation abandoned the
+// rescue — requested stayed true, but no tick ever re-issued
+// the write.)
+inline bool deadman_rescue_may_write(bool requested, bool steering_on, SteerSensorReason sensor_reason,
+                                     int steer_state) {
+  if (!requested)
+    return deadman_may_write(steering_on, sensor_reason);
+  return !steering_on || steer_state == kSteerIdle;
+}
+
 // The wall pair is a pure function of (state, target, manual
 // heat, manual cool) — build 57 (owner, 2026-12-18): the CALL
 // pair is exactly the owner's manual pair (H, C), as he set it
@@ -1119,6 +1137,13 @@ inline std::pair<int, int> steer_pair(int state, float target, float manual_heat
 // intent yet, or invalidated by a reset, dead-man or failed write.
 // prev_cached (-1,-1)
 // means "no row seen yet this boot".
+//   parked: the idle (parked) pair, for the adopt gate — a
+//     row at or below its heat byte (heat call) or at or
+//     above its cool byte (cool call) is a stop, never an
+//     adoption (build 59).
+//   write_in_flight: the hub's verification has not judged
+//     the law's last write yet — while true, a moved row is
+//     not adopted (build 59).
 enum class SteerPairAction : uint8_t { kNothing = 0, kWrite = 1, kAdopt = 2 };
 struct SteerPairDecision {
   SteerPairAction action;
@@ -1128,7 +1153,8 @@ struct SteerPairDecision {
 inline SteerPairDecision steer_pair_decision(int state, int prev_state, bool manual_changed,
                                              std::pair<int, int> desired, std::pair<int, int> written,
                                              std::pair<int, int> cached, std::pair<int, int> prev_cached,
-                                             float manual_heat, float manual_cool) {
+                                             float manual_heat, float manual_cool,
+                                             std::pair<int, int> parked, bool write_in_flight) {
   if (desired == cached)
     return {SteerPairAction::kNothing, -1, -1};
   // A state change always writes the new pair: this is what
@@ -1170,8 +1196,57 @@ inline SteerPairDecision steer_pair_decision(int state, int prev_state, bool man
     // wall holds a pair the manual numbers cannot represent
     // (deadband broken, out of range), in which case re-assert
     // the law's pair instead of blessing garbage.
-    if (steer_manual_pair_valid((float) cached.first, (float) cached.second))
+    //
+    // What "never overwrite it" means (build 59, Codex,
+    // merged as PR #67 — preserve wall edits): the adopt
+    // preserves the owner's edit, not just the numbers. The
+    // tick acknowledges the NEW computed pair as `written`
+    // (the parked pair while idle, the call pair while
+    // calling), so the next tick sees written == desired and
+    // the row unmoved and writes nothing — the edit stands
+    // until the next state transition. While calling, the row
+    // is preserved the same way: the call pair equals the
+    // adopted pair. Residual (documented in the PR): with
+    // the wall at the adopted heat byte above the corridor,
+    // the wall keeps calling for heat while the law is idle,
+    // and the nursery can overshoot heat_off — the owner's
+    // explicit edit wins; the law re-asserts its pair only
+    // on the next state transition.
+    //
+    // BUILD 59 (owner, 2026-12-19 — adopt gates): two moves
+    // are never adoptions. First, while the law's own write
+    // is still in flight (write_in_flight: the hub's
+    // verification has not judged it yet), the row that moved
+    // under it is not yet evidence of a manual edit — wait
+    // for the verdict instead of blessing a row our own
+    // write may still overwrite. Second, a VALID row with a
+    // parked byte on EITHER side — heat at or below the
+    // parked heat byte, or cool at or above the parked cool
+    // byte — is a STOP, not a call pair, in ANY state: the
+    // owner stopped the heat/cool by hand (or the dead-man
+    // parked it), and adopting it as the manual pair would
+    // rewrite the owner's numbers with a pair that cannot
+    // call and wedge the law in its calling state forever.
+    // In Idle the check is what stops a hand stop from
+    // becoming the manual pair (the emulated-bus cold
+    // nursery case: the wall parked at (71, 83) adopted as
+    // H=71/C=83 would have made every later call write the
+    // parked pair). A clean hand edit — both bytes on the
+    // calling side of the parked pair — still adopts.
+    // GARBAGE (an invalid pair) is re-asserted, not left:
+    // the parked check runs only inside the valid branch,
+    // so a deadband-broken row like (70, 71) still gets
+    // the law's pair written over it.
+    // The wall stays parked; the state machine moves the law
+    // to Idle on the next tick (steer_next_state, parked-row
+    // rule) when it was calling.
+    if (write_in_flight)
+      return {SteerPairAction::kNothing, -1, -1};
+    if (steer_manual_pair_valid((float) cached.first, (float) cached.second)) {
+      if (cached.first <= parked.first || cached.second >= parked.second)
+        return {SteerPairAction::kNothing, -1, -1};
       return {SteerPairAction::kAdopt, cached.first, cached.second};
+    }
     return {SteerPairAction::kWrite, desired.first, desired.second};
   }
   // The row has not moved since the last tick: a write is in
@@ -1187,27 +1262,124 @@ inline SteerPairDecision steer_pair_decision(int state, int prev_state, bool man
 // An invalid threshold triple freezes the state machine: the yaml
 // rejects bad sets and records kInvalidThresholds, and the core
 // never moves on a triple it cannot trust.
+//
+// BUILD 59 (owner, 2026-12-19 — state-machine hunt):
+//   parked-row rule: a wall row parked (by hand, or by the
+//     dead-man) while the law is calling means the call is
+//     over — the law goes Idle instead of re-asserting the
+//     call pair or adopting the parked row as the manual
+//     pair. Heat reads the heat byte (stored <= parked
+//     heat), Cool the cool byte (stored >= parked cool).
+//     The rule runs AFTER the hysteresis chain, so a
+//     Heat -> Idle move cannot fall through to a Cool entry
+//     on the same tick. It fires ONLY when the law wrote
+//     the call pair (written == manual pair), the row is
+//     fresh, AND no steering write is outstanding
+//     (write_settled): a call the law JUST started has not
+//     reached the wall yet, so the cached row still shows
+//     the old parked/reset byte — killing the call on
+//     that byte would flap Idle/Heat every tick until the
+//     next poll. A row polled before the write is older
+//     than one tick (30 s) by the next tick, so the 15 s
+//     freshness gate is what separates "the owner stopped
+//     it" from "the write has not landed in the cache yet"
+//     — and a write the drain DROPPED disarms its
+//     verification, so the freshness gate alone cannot
+//     tell it from a real stop: the tick's pending flag
+//     (steer_write_pending, still set until the tick's
+//     pending-settle runs) is what blocks the rule until
+//     the dropped write is invalidated and retried. The
+//     tick calls the state machine BEFORE that settle, so
+//     the flag — not the settled `written` — is the input
+//     here. A write that verified but whose flag the tick
+//     has not cleared yet only delays detection by one
+//     tick. written_heat_f / written_cool_f: -1 while the
+//     law has not written a pair (fresh boot, or a refused
+//     write) — the rule never fires then.
+//   adoption freshness: both adoption branches (blower,
+//     compressor) read the poll cache, which can lag the
+//     wall by up to one 45 s poll interval — a wall edit
+//     inside the interval is invisible. Adoption fires only
+//     on a row younger than kSteerAdoptMaxRowAgeMs (15 s);
+//     the sensor-driven hysteresis entries do not depend on
+//     the row and are not gated.
+//   adoption guard: the blower branch additionally requires
+//     the stored heat byte to be at least the manual heat —
+//     the wall must really hold the call pair. The reset
+//     pair (target) and any hand edit below the manual heat
+//     no longer adopt. Design decision (documented in the
+//     PR): this also stops adopting a call the wall's own
+//     schedule re-seeded below the manual heat — the wall
+//     in this house runs in Manual hold, so no schedule call
+//     exists to adopt; if the schedule is ever used, the
+//     guard needs a schedule-aware form.
+//   mode gates: the temperature entries are blind to the
+//     wall mode no longer — Heat entries (hysteresis and
+//     blower adoption) need Heat/Auto (or an unknown mode),
+//     Cool entries (hysteresis and compressor adoption)
+//     need Cool/Auto (or unknown). The stops are never
+//     gated: stopping must always work.
+//   compressor branch: requires Idle, like the blower
+//     branch — a direct Heat -> Cool jump used to skip the
+//     stop and the parked-pair write.
+//   mode: -1 unknown (fail open — a missing mode row must
+//     not freeze the law); row_age_ms: UINT32_MAX unknown
+//     (adoption blocked — an unaged row is not evidence).
+//   stored_heat_f / stored_cool_f: -1 while the row is not
+//     cached (the yaml returns early there, so the core
+//     only sees them from direct callers).
+constexpr uint32_t kSteerAdoptMaxRowAgeMs = 15000;
 inline int steer_next_state(int state, float sensor_f, float target, float heat_on, float heat_off,
-                            int compressor, int blower_rpm, int stored_heat_f, float manual_heat,
-                            float manual_cool) {
+                            int compressor, int blower_rpm, int stored_heat_f, int stored_cool_f,
+                            float manual_heat, float manual_cool, int mode, uint32_t row_age_ms,
+                            int written_heat_f, int written_cool_f, bool write_settled) {
   if (!steer_thresholds_valid(target, heat_on, heat_off))
     return state;
   const float cool_on = steer_cool_on_f(target, heat_on);
   const float cool_off = steer_cool_off_f(target, heat_off);
-  const int parked_heat = steer_pair(kSteerIdle, target, manual_heat, manual_cool).first;
-  if (compressor == 1 && state != kSteerCool && sensor_f > cool_off)
+  const auto parked = steer_pair(kSteerIdle, target, manual_heat, manual_cool);
+  const int parked_heat = parked.first;
+  const int parked_cool = parked.second;
+  const bool mode_allows_heat = (mode < 0 || mode == (int) kModeHeat || mode == (int) kModeAuto);
+  const bool mode_allows_cool = (mode < 0 || mode == (int) kModeCool || mode == (int) kModeAuto);
+  const bool row_fresh = row_age_ms <= kSteerAdoptMaxRowAgeMs;
+  if (compressor == 1 && state == kSteerIdle && sensor_f > cool_off && mode_allows_cool && row_fresh)
     state = kSteerCool;
-  else if (compressor == 0 && blower_rpm > 0 && state == kSteerIdle &&
-           sensor_f < heat_off && stored_heat_f > target - 2 && stored_heat_f > parked_heat)
+  else if (compressor == 0 && blower_rpm > 0 && state == kSteerIdle && sensor_f < heat_off &&
+           stored_heat_f > target - 2 && stored_heat_f > parked_heat &&
+           stored_heat_f >= (int) lroundf(manual_heat) && mode_allows_heat && row_fresh)
     state = kSteerHeat;
   if (state == kSteerHeat && sensor_f >= heat_off)
     state = kSteerIdle;
   else if (state == kSteerCool && sensor_f <= cool_off)
     state = kSteerIdle;
-  else if (state == kSteerIdle && sensor_f <= heat_on)
+  else if (state == kSteerIdle && sensor_f <= heat_on && mode_allows_heat)
     state = kSteerHeat;
-  else if (state == kSteerIdle && sensor_f >= cool_on)
+  else if (state == kSteerIdle && sensor_f >= cool_on && mode_allows_cool)
     state = kSteerCool;
+  // Parked row while calling: the call is over. The law goes
+  // Idle — the pair decision then writes the parked pair on
+  // the state-change tick, and the adopt gate (build 59,
+  // block 2) never blesses the parked row as the manual pair.
+  // This runs LAST, after the hysteresis chain, so a
+  // Heat -> Idle move here cannot fall through to a Cool
+  // entry on the same tick — a single tick never jumps
+  // between the two call states (the else-if chain above
+  // already guarantees that for the stops; this rule must
+  // not re-open the jump through the back door).
+  // Gated on the law having written the call pair (see the
+  // header note): a just-started call must not be killed by
+  // the stale parked byte the cache still holds — and a
+  // write still outstanding (dropped, or awaiting readback)
+  // must not be judged by that byte either.
+  const bool wrote_call_pair = written_heat_f == (int) lroundf(manual_heat) &&
+                               written_cool_f == (int) lroundf(manual_cool);
+  if (wrote_call_pair && row_fresh && write_settled) {
+    if (state == kSteerHeat && stored_heat_f >= 0 && stored_heat_f <= parked_heat)
+      state = kSteerIdle;
+    else if (state == kSteerCool && stored_cool_f >= 0 && stored_cool_f >= parked_cool)
+      state = kSteerIdle;
+  }
   return state;
 }
 

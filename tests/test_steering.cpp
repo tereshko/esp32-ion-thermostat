@@ -13,9 +13,13 @@
 
 using namespace infinitesp_core;
 
-// No equipment information: adoption can never fire.
+// No equipment information: adoption can never fire. The
+// stored pair is the CALL pair (75, 79): build 59's
+// parked-row rule reads a parked heat byte as "the wall
+// stopped the call", so a parked placeholder here would
+// force Idle from Heat in every threshold test below.
 static int next(int state, float sensor, float target) {
-  return fixture_next(state, sensor, target, -1, -1, 71);
+  return fixture_next(state, sensor, target, -1, -1, 75);
 }
 
 TEST(steer_start_stop_thresholds) {
@@ -55,9 +59,18 @@ TEST(steer_stop_thresholds) {
 TEST(steer_adoption_cool_from_compressor) {
   const float t = 73.0f;
   // Compressor running + sensor on the calling side of the stop
-  // threshold: adopt the cool call from any state.
+  // threshold: adopt the cool call from idle.
+  // BUILD 59 BUG NOTE (owner, 2026-12-19 — direct Heat ->
+  // Cool jump, four-agent review): the compressor branch used
+  // to adopt from ANY state, so a heat call jumped straight
+  // to Cool, skipping the stop and the parked-pair write.
+  // The branch now requires Idle, like the blower branch:
+  // from Heat the tick stops to Idle first (the sensor is
+  // above heat_off), and the cool call starts on the next
+  // tick. The old from-Heat case pinned the jump; the owner
+  // authorized changing it ("Тест исправить", 2026-12-19).
   CHECK_EQ(fixture_next(kSteerIdle, t + 0.5f, t, 1, -1, 71), kSteerCool);
-  CHECK_EQ(fixture_next(kSteerHeat, t + 0.5f, t, 1, -1, 71), kSteerCool);
+  CHECK_EQ(fixture_next(kSteerHeat, t + 0.5f, t, 1, -1, 71), kSteerIdle);
   CHECK_EQ(fixture_next(kSteerCool, t + 0.5f, t, 1, -1, 71), kSteerCool);
   // At the stop threshold itself there is nothing to adopt: the
   // call is ending (adoption requires strictly above it), and a
@@ -70,11 +83,25 @@ TEST(steer_adoption_cool_from_compressor) {
 
 TEST(steer_adoption_heat_from_blower) {
   const float t = 73.0f;
+  // BUILD 59 BUG NOTE (owner, 2026-12-19 — false adoption,
+  // four-agent review): the blower branch used to adopt a
+  // heat call whenever the stored byte was above target - 2
+  // (71) and above the parked heat byte — so the RESET pair
+  // (72) and any hand edit above 71 adopted, and a blower
+  // tail (or circulation) re-ignited the furnace with the
+  // sensor in the deadband. The guard now requires the
+  // stored byte to be at least the manual heat: the wall
+  // must really hold the call pair. The old cases (stored
+  // 74 and 72 -> Heat) pinned the buggy guard; the owner
+  // authorized changing them ("Тест исправить", 2026-12-19).
   // Blower turning, compressor off, sensor below the stop
-  // threshold, stored heat byte above target - 2 (71):
+  // threshold, stored heat byte the manual heat (75):
   // adopt the heat call.
-  CHECK_EQ(fixture_next(kSteerIdle, t - 0.5f, t, 0, 800, 74), kSteerHeat);
-  CHECK_EQ(fixture_next(kSteerIdle, t - 0.5f, t, 0, 800, 72), kSteerHeat);
+  CHECK_EQ(fixture_next(kSteerIdle, t - 0.5f, t, 0, 800, 75), kSteerHeat);
+  // The reset pair (72) and any hand edit below the manual
+  // heat no longer adopt.
+  CHECK_EQ(fixture_next(kSteerIdle, t - 0.5f, t, 0, 800, 74), kSteerIdle);
+  CHECK_EQ(fixture_next(kSteerIdle, t - 0.5f, t, 0, 800, 72), kSteerIdle);
   // Stored byte AT target - 2: below the adoption boundary,
   // so no adoption. A call the law itself just stopped parks
   // lower still (target - 4, the idle pair), so its blower
@@ -226,7 +253,7 @@ TEST(steer_thresholds_owner_example_72) {
   const float cool_on = t + (t - on);
   const float cool_off = t + (t - off);
   auto next_p = [](int state, float sensor, float target) {
-    return fixture_next(state, sensor, target, -1, -1, 71, 0.6f, 0.2f);
+    return fixture_next(state, sensor, target, -1, -1, 75, 0.6f, 0.2f);
   };
   CHECK_EQ(next_p(kSteerIdle, on, t), kSteerHeat);
   CHECK_EQ(next_p(kSteerIdle, on + 0.01f, t), kSteerIdle);
@@ -247,7 +274,7 @@ TEST(steer_thresholds_absolute_73) {
   const float cool_on = t + (t - on);
   const float cool_off = t + (t - off);
   auto next_p = [](int state, float sensor, float target) {
-    return fixture_next(state, sensor, target, -1, -1, 71, 1.0f, 0.5f);
+    return fixture_next(state, sensor, target, -1, -1, 75, 1.0f, 0.5f);
   };
   CHECK_EQ(next_p(kSteerIdle, on, t), kSteerHeat);
   CHECK_EQ(next_p(kSteerIdle, on + 0.01f, t), kSteerIdle);
@@ -283,15 +310,15 @@ TEST(steer_thresholds_invalid_freezes_state) {
   // reaches the law cannot start or stop a call.
   const float t = 72.0f;
   auto next_bad = [t](int state, float sensor) {
-    return steer_next_state(state, sensor, t, 71.8f, 71.4f, -1, -1, 71, 75.0f, 79.0f);
+    return steer_next_state(state, sensor, t, 71.8f, 71.4f, -1, -1, 71, 79, 75.0f, 79.0f, -1, 0, -1, -1, true);
   };
   CHECK_EQ(next_bad(kSteerIdle, 60.0f), kSteerIdle);
   CHECK_EQ(next_bad(kSteerIdle, 90.0f), kSteerIdle);
   CHECK_EQ(next_bad(kSteerHeat, 90.0f), kSteerHeat);
   CHECK_EQ(next_bad(kSteerCool, 60.0f), kSteerCool);
   // Same for a non-finite triple.
-  CHECK_EQ(steer_next_state(kSteerIdle, 60.0f, NAN, 71.4f, 71.8f, -1, -1, 71, 75.0f, 79.0f), kSteerIdle);
-  CHECK_EQ(steer_next_state(kSteerHeat, 90.0f, 72.0f, 71.4f, INFINITY, -1, -1, 71, 75.0f, 79.0f), kSteerHeat);
+  CHECK_EQ(steer_next_state(kSteerIdle, 60.0f, NAN, 71.4f, 71.8f, -1, -1, 71, 79, 75.0f, 79.0f, -1, 0, -1, -1, true), kSteerIdle);
+  CHECK_EQ(steer_next_state(kSteerHeat, 90.0f, 72.0f, 71.4f, INFINITY, -1, -1, 71, 79, 75.0f, 79.0f, -1, 0, -1, -1, true), kSteerHeat);
 }
 
 TEST(steer_off_reset_pair_always_respects_deadband) {

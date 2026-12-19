@@ -29,14 +29,18 @@
 
 using namespace infinitesp_core;
 
-// No equipment information: adoption can never fire.
+// No equipment information: adoption can never fire. The
+// stored pair is the CALL pair (75, 79): build 59's
+// parked-row rule reads a parked heat byte as "the wall
+// stopped the call", so a parked placeholder here would
+// force Idle from Heat in every threshold test below.
 static int next2(int state, float sensor, float target) {
-  return fixture_next(state, sensor, target, -1, -1, 71);
+  return fixture_next(state, sensor, target, -1, -1, 75);
 }
 
 // Same, with explicit thresholds.
 static int next2p(int state, float sensor, float target, float on_off, float off_off) {
-  return fixture_next(state, sensor, target, -1, -1, 71, on_off, off_off);
+  return fixture_next(state, sensor, target, -1, -1, 75, on_off, off_off);
 }
 
 TEST(steer2_start_stop_off_by_one) {
@@ -94,8 +98,8 @@ TEST(steer2_invalid_triple_freezes_state_everywhere) {
                           {t, 71.4f, 99.1f}};  // off above the band
   for (const auto &b : bad) {
     for (int s : {kSteerIdle, kSteerHeat, kSteerCool}) {
-      CHECK_EQ(steer_next_state(s, 60.0f, b[0], b[1], b[2], 1, 800, 74, 75.0f, 79.0f), s);
-      CHECK_EQ(steer_next_state(s, 90.0f, b[0], b[1], b[2], 1, 800, 74, 75.0f, 79.0f), s);
+      CHECK_EQ(steer_next_state(s, 60.0f, b[0], b[1], b[2], 1, 800, 74, 79, 75.0f, 79.0f, -1, 0, -1, -1, true), s);
+      CHECK_EQ(steer_next_state(s, 90.0f, b[0], b[1], b[2], 1, 800, 74, 79, 75.0f, 79.0f, -1, 0, -1, -1, true), s);
     }
   }
 }
@@ -327,14 +331,22 @@ TEST(steer2_adoption_parameterized_thresholds) {
   };
   CHECK_EQ(np(kSteerIdle, t + 0.2f, t, 1, -1, 71), kSteerIdle);  // at the stop line: no adopt
   CHECK_EQ(np(kSteerIdle, t + 0.2f + 0.01f, t, 1, -1, 71), kSteerCool);
-  CHECK_EQ(np(kSteerHeat, t + 0.2f + 0.01f, t, 1, -1, 71), kSteerCool);
+  // BUILD 59: the compressor branch requires Idle — from
+  // Heat the tick stops to Idle first, it does not jump
+  // straight to Cool (see steer_adoption_cool_from_compressor).
+  CHECK_EQ(np(kSteerHeat, t + 0.2f + 0.01f, t, 1, -1, 71), kSteerIdle);
   CHECK_EQ(np(kSteerIdle, t - 0.2f, t, 0, 800, 74), kSteerIdle);  // at the stop line: no adopt
-  CHECK_EQ(np(kSteerIdle, t - 0.2f - 0.01f, t, 0, 800, 74), kSteerHeat);
-  // The stored-byte adoption guard is max(target - 2,
-  // parked_heat): at target 72.5 the boundary is 70.5, but the
-  // parked heat is 71 (H-4, build 58), so 72 adopts and 71
-  // does not — the parked byte itself never re-adopts a stop.
-  CHECK_EQ(np(kSteerIdle, 72.0f, 72.5f, 0, 800, 72), kSteerHeat);
+  // BUILD 59: the blower guard now requires the stored byte
+  // to be at least the manual heat (75) — 74 no longer
+  // adopts (see steer_adoption_heat_from_blower).
+  CHECK_EQ(np(kSteerIdle, t - 0.2f - 0.01f, t, 0, 800, 74), kSteerIdle);
+  CHECK_EQ(np(kSteerIdle, t - 0.2f - 0.01f, t, 0, 800, 75), kSteerHeat);
+  // The stored-byte adoption guard is the manual heat: at
+  // target 72.5 the wall must hold 75 (the manual heat) to
+  // adopt — 72 and 71 do not, and the parked byte itself
+  // never re-adopts a stop.
+  CHECK_EQ(np(kSteerIdle, 72.0f, 72.5f, 0, 800, 75), kSteerHeat);
+  CHECK_EQ(np(kSteerIdle, 72.0f, 72.5f, 0, 800, 72), kSteerIdle);
   CHECK_EQ(np(kSteerIdle, 72.0f, 72.5f, 0, 800, 71), kSteerIdle);
 }
 

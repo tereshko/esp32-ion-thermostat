@@ -89,7 +89,7 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
 ## 4. Verify after flashing
 
 1. **Version:** `text_sensor.korridor_diy_thermostat_node_firmware_version`
-   reads `node-fw build 59`. If it reads an older build, the flash
+   reads `node-fw build 60`. If it reads an older build, the flash
    did not land — do not trust the new entities yet.
 2. **Thresholds move the law:** set Target 72, Heat On 71.4,
    Heat Off 71.8, steering on. Heat must start at 71.4 °F and stop

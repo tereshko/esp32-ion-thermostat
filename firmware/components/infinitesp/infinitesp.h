@@ -898,10 +898,13 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // for the thresholds, adoption rules, and pair table.
   // ============================================================
   int steer_next_state(int state, float sensor_f, float target, float heat_on, float heat_off,
-                       int compressor, int blower_rpm, int stored_heat_f, float manual_heat,
-                       float manual_cool) const {
+                       int compressor, int blower_rpm, int stored_heat_f, int stored_cool_f,
+                       float manual_heat, float manual_cool, int mode, uint32_t row_age_ms,
+                       int written_heat_f, int written_cool_f, bool write_settled) const {
     return infinitesp_core::steer_next_state(state, sensor_f, target, heat_on, heat_off, compressor,
-                                            blower_rpm, stored_heat_f, manual_heat, manual_cool);
+                                            blower_rpm, stored_heat_f, stored_cool_f, manual_heat,
+                                            manual_cool, mode, row_age_ms, written_heat_f,
+                                            written_cool_f, write_settled);
   }
   std::pair<int, int> steer_pair(int state, float target, float manual_heat, float manual_cool) const {
     return infinitesp_core::steer_pair(state, target, manual_heat, manual_cool);
@@ -1348,6 +1351,10 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // cannot "verify" — or repeat — a write that never went out.
   void mark_verify_sent_(uint16_t reg_key, const std::vector<uint8_t> &payload);
   void disarm_verify_for_dropped_(uint16_t reg_key, const std::vector<uint8_t> &payload);
+  // Build 60 (C1, four-agent review): move the deferred 400A
+  // verification into the armed slot once the armed verification
+  // settles or is superseded. No deferred write: no-op.
+  void activate_deferred_verify_();
 
   // Cache-freshness ceiling for a write: the RMW base row must come from a
   // poll reply no older than this. A write-through update refreshes the row
@@ -1422,6 +1429,23 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   bool comfort_verify_last_ok_{false};            // that verification matched
   uint32_t comfort_verify_armed_seq_{0};          // arming counter, bumped on every arm
   uint32_t comfort_verify_done_seq_{0};           // arming the last completed verification judged
+  // Build 60 (C1, four-agent review): ONE deferred verification
+  // slot. The armed slot holds one write; a second write queued
+  // while the first is pending used to silently re-arm the slot
+  // and cancel the first write's R2 repeat. The second write is
+  // now parked here until the armed verification settles, then
+  // activated (activate_deferred_verify_()). One slot only: a
+  // third write overwrites the deferred slot and ITS verification
+  // is lost — but the armed write's repeat is never cancelled by
+  // a later write. The SYSCTRL (4605) verification keeps the
+  // single-slot form (follow-up, not this fix).
+  std::vector<uint8_t> comfort_verify_deferred_row_;
+  uint8_t comfort_verify_deferred_activity_{0};
+  uint8_t comfort_verify_deferred_mask_{0};  // kVerifyMask* bits of the bytes the deferred write changed
+  bool comfort_verify_deferred_deadband_exempt_{false};
+  bool comfort_verify_deferred_{false};
+  bool comfort_verify_deferred_sent_{false};  // the deferred row was transmitted
+  // Build 59 (write-core bug A): a queued 400A write the TX
   uint32_t last_comfort_repeat_ms_{0};            // millis() of the last R2 repeat of this row (0 = never)
   static constexpr uint32_t VERIFY_REPEAT_MIN_INTERVAL_MS = 45000;  // at most one R2 repeat per row per 45 s
 

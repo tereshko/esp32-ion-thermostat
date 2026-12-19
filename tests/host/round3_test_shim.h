@@ -133,7 +133,7 @@ class Hub : public esphome::infinitesp::InfinitESPComponent {
     comfort(0);
     auto step = [&](float sensor, int expected_heat, int expected_cool) {
       state = steer_next_state(state, sensor, 72, 70.4f, 70.8f, 0, 0,
-                               get_activity_heat_f(4), 75.0f, 79.0f);
+                               get_activity_heat_f(4), get_activity_cool_f(4), 75.0f, 79.0f, -1, 0, -1, -1, true);
       auto pair = steer_pair(state, 72, 75.0f, 79.0f);
       const bool expected = pair.first == expected_heat && pair.second == expected_cool;
       last_comfort_write_ms_ = 0;  // Simulate the elapsed global cooldown.

@@ -84,6 +84,23 @@ Scenario (read-back repeat, end to end — R2):
       the component wiring — single send, mismatch-triggered
       repeat, no repeat after verification.
 
+Scenario (deferred verification, end to end — C1, build 60):
+  10b. The wall refuses 400A writes again; write A (76/79)
+      goes out once, then write B (77/80) is issued within
+      the same poll interval — past the 10 s rate limit,
+      before the next 400A reply judges A. B must park in
+      the deferred verification slot (log line
+      "verification deferred") and must NOT cancel A's R2
+      repeat: after the mismatch, a repeat frame for A must
+      appear, byte-identical to A's golden frame. The wall
+      then adopts: A's repeat lands and verifies, B's
+      deferred verification activates, B mismatches and
+      repeats, and the wall ends serving 77/80. The pure
+      slot decision is pinned by the deferred arming in
+      write_comfort_bytes_(); this stage covers the
+      component wiring — deferred arming, repeat survival,
+      activation on settle.
+
 Scenario (queued write, end to end — PR #50, issue 1):
   11. The driver floods the bus (400A replies every ~15 ms, so
       the bus never idles 50 ms and the retransmit drain cannot
@@ -811,6 +828,90 @@ def main():
             mode_frames = [w for w in wall.writes if w.reg == 0x4605]
         check(len(mode_frames) == 1,
               "4605 mode write was sent exactly once (no blind repeats)")
+
+        # 10b. C1 (build 60): a second write queued while the first
+        # is pending must not cancel the first write's R2 repeat.
+        # The wall refuses writes; write A (76/79) goes out once,
+        # then write B (77/80) is issued within the same poll
+        # interval — past the 10 s rate limit, before the next
+        # 400A reply judges A. B must park in the deferred slot
+        # (log line "verification deferred"), and A's repeat must
+        # still appear after the mismatch. Then the wall adopts:
+        # A's repeat lands and verifies, B's deferred verification
+        # activates, B mismatches and repeats, and the wall ends
+        # at 77/80.
+        with open(ADOPT_TRIGGER, "w") as f:
+            f.write("off\n")
+        time.sleep(1.0)  # let the wall pick the trigger up
+        expected_a = bytearray(COMFORT_ROW)
+        expected_a[28] = 76
+        expected_a[29] = 79
+        golden_a = build_frame(ADDR_TSTAT, 0x01, ADDR_SAM, 0x01, FUNC_WRITE,
+                               bytes([0x00, 0x40, 0x0A]) + bytes(expected_a))
+        with wall.lock:
+            c1_base = len([w for w in wall.writes if w.reg == 0x400A])
+        log_mark_c1 = len(log.snapshot())
+        with open(PAIR_TRIGGER, "w") as f:
+            f.write("76 79\n")
+        ok = wait_for(lambda: len([w for w in wall.writes if w.reg == 0x400A]) > c1_base,
+                      30, "C1 write A frame on the bus")
+        check(ok, "C1 write A emits a 400A write frame")
+        if not ok:
+            print(log.dump_tail())
+            return 1
+        # Past the 10 s rate limit, before the next 400A reply
+        # judges A (the dedicated poll runs every 45 s).
+        time.sleep(12)
+        with open(PAIR_TRIGGER, "w") as f:
+            f.write("77 80\n")
+        ok = wait_for(lambda: len([w for w in wall.writes if w.reg == 0x400A]) > c1_base + 1,
+                      30, "C1 write B frame on the bus")
+        check(ok, "C1 write B emits a 400A write frame")
+        if not ok:
+            print(log.dump_tail())
+            return 1
+
+        def c1_log_has(needle):
+            return any(needle in ln for ln in log.snapshot()[log_mark_c1:])
+        # B must have parked in the deferred slot — if A had
+        # already been judged, B would have armed directly and
+        # this line would be absent (honest failure, not a pass).
+        ok = wait_for(lambda: c1_log_has("verification deferred"), 20,
+                      "'verification deferred' log line for write B")
+        check(ok, "second write defers its verification while the first is pending")
+        ok = wait_for(lambda: c1_log_has("400A write VERIFY MISMATCH"), 120,
+                      "'400A write VERIFY MISMATCH' log line for write A")
+        check(ok, "refused write A logs VERIFY MISMATCH on the next 400A reply")
+
+        def c1_frames():
+            with wall.lock:
+                return [w for w in wall.writes if w.reg == 0x400A][c1_base:]
+        # A's repeat must appear after the mismatch — B did not
+        # cancel it. Count golden-A frames, not positions: if the
+        # mismatch landed before B was triggered, the frames run
+        # [A, repeat-A, B] instead of [A, B, repeat-A], and the
+        # repeat is the second golden-A frame either way. The wait
+        # is 120 s: a repeat requested within 45 s of the R2
+        # stage's repeat is throttled and retried on the next poll.
+        def c1_repeat_seen():
+            return sum(1 for w in c1_frames() if w.raw == golden_a) >= 2
+        ok = wait_for(c1_repeat_seen, 120,
+                      "400A repeat frame for write A after VERIFY MISMATCH")
+        check(ok, "component repeats write A after VERIFY MISMATCH (not cancelled by B)")
+        # Flip the wall back to adopting the moment A's repeat is
+        # seen: the repeat lands, A verifies, B's deferred
+        # verification activates and B repeats in turn.
+        with open(ADOPT_TRIGGER, "w") as f:
+            f.write("on\n")
+        ok = wait_for(lambda: sum(1 for ln in log.snapshot()[log_mark_c1:]
+                                  if "400A write verified: thermostat serves the queued row" in ln) >= 2,
+                      300, "both write A and write B verify")
+        check(ok, "write A verifies, then deferred write B verifies after its repeat")
+        with wall.lock:
+            adopted_c1 = bytes(wall.comfort_row)
+        check(adopted_c1[28] == 77 and adopted_c1[29] == 80,
+              "emulated wall ends serving heat 77 / cool 80 (write B landed)")
+        time.sleep(12)  # clear the comfort write rate limit for stage 11
 
         # 11. Issue 1 (PR #50): a reply must not verify a write
         # that is still queued, and a dropped write must not be
