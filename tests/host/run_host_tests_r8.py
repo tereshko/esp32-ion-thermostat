@@ -206,7 +206,9 @@ def wait_pair_rate_limit(wall):
         time.sleep(wait)
 
 
-def main():
+def main(scenario="all"):
+    if scenario not in ("all", "queue", "stale", "replay"):
+        raise ValueError(f"unknown R8 scenario: {scenario}")
     failures = []
 
     def check(ok, label):
@@ -215,7 +217,7 @@ def main():
             failures.append(label)
 
     os.makedirs(WORKDIR, exist_ok=True)
-    for p in (TRIGGER, PAIR_TRIGGER, base.FURNACE_TRIGGER):
+    for p in (TRIGGER, PAIR_TRIGGER, base.FURNACE_TRIGGER, base.ADOPT_TRIGGER, base.FLOOD_TRIGGER):
         if os.path.exists(p):
             os.unlink(p)
 
@@ -229,6 +231,11 @@ def main():
     base.ensure_built()
 
     wall = R8Wall(master)
+    # Seed only the wall, as left by the preceding verified phase. The
+    # component's real poll path must populate its own fresh cache.
+    if scenario in ("stale", "replay"):
+        wall.sysctrl_row[8] = 1
+        wall.comfort_row[28:30] = bytes((74, 77) if scenario == "stale" else (75, 78))
     wall.start()
 
     proc = subprocess.Popen([PROGRAM], stdout=subprocess.PIPE,
@@ -236,218 +243,229 @@ def main():
     log = base.LogCollector(proc.stdout)
     log.start()
     try:
-        # --- Phase A: send once, no blind retransmit (R2) ----
-        ok = wait_for(lambda: wall.sysctrl_reads >= 1, 90,
-                      "component SYSCTRL 4605 poll")
-        check(ok, "A: component polls 4605 and caches the golden row")
-        if not ok:
-            print(log.dump_tail())
-            return 1
-        time.sleep(1.0)
+        if scenario in ("stale", "replay"):
+            ready = wait_for(lambda: wall.sysctrl_reads >= 1 and wall.comfort_reads >= 1,
+                             90, "isolated R8 phase initial wall polls")
+            check(ready, "isolated R8 phase receives its initial wall rows")
+            if not ready:
+                print(log.dump_tail())
+                return 1
+            time.sleep(1.0)
+        if scenario in ("all", "queue"):
+            # --- Phase A: send once, no blind retransmit (R2) ----
+            ok = wait_for(lambda: wall.sysctrl_reads >= 1, 90,
+                          "component SYSCTRL 4605 poll")
+            check(ok, "A: component polls 4605 and caches the golden row")
+            if not ok:
+                print(log.dump_tail())
+                return 1
+            time.sleep(1.0)
 
-        mark_a = wall.mark()
-        expected_row = bytearray(SYSCTRL_ROW_INITIAL)
-        expected_row[8] = 1  # Heat
-        golden = base.build_frame(
-            ADDR_TSTAT, 0x01, ADDR_SAM, 0x01, FUNC_WRITE,
-            bytes([0x00, 0x46, 0x05]) + bytes(expected_row))
-        with open(TRIGGER, "w") as f:
-            f.write("Heat\n")
-        ok = wait_for(
-            lambda: len([1 for _t, w in wall.writes_since(mark_a)
-                         if w.reg == 0x4605]) >= 1, 40,
-            "one 4605 send")
-        check(ok, "A: mode write is sent exactly once with no ACK "
-                  "(R2: WRITE_ATTEMPTS=1 for row writes)")
-        sends_a = [(t, w) for t, w in wall.writes_since(mark_a)
-                   if w.reg == 0x4605]
-        check(len(sends_a) == 1,
-              f"A: exactly 1 4605 frame on the bus (saw {len(sends_a)})")
-        check(all(w.raw == golden for _t, w in sends_a),
-              "A: the send is byte-identical to golden")
-        time.sleep(12)  # past the old 4 s retransmit points, twice over
-        sends_a = [(t, w) for t, w in wall.writes_since(mark_a)
-                   if w.reg == 0x4605]
-        check(len(sends_a) == 1,
-              "A: still exactly 1 frame 12 s later "
-              "(no blind retransmit)")
-        check(log.count("TX WRITE 4605 (retries left 2") == 0 and
-              log.count("TX WRITE 4605 (retries left 1") == 0,
-              "A: log shows no retries-left 2/1 (single attempt)")
-        ok = wait_for(lambda: log.has(
-            "4605 mode write verified: thermostat serves mode 1"), 100,
-            "'4605 mode write verified' (mode 1)")
-        check(ok, "A: component verifies mode 1 on read-back")
+            mark_a = wall.mark()
+            expected_row = bytearray(SYSCTRL_ROW_INITIAL)
+            expected_row[8] = 1  # Heat
+            golden = base.build_frame(
+                ADDR_TSTAT, 0x01, ADDR_SAM, 0x01, FUNC_WRITE,
+                bytes([0x00, 0x46, 0x05]) + bytes(expected_row))
+            with open(TRIGGER, "w") as f:
+                f.write("Heat\n")
+            ok = wait_for(
+                lambda: len([1 for _t, w in wall.writes_since(mark_a)
+                             if w.reg == 0x4605]) >= 1, 40,
+                "one 4605 send")
+            check(ok, "A: mode write is sent exactly once with no ACK "
+                      "(R2: WRITE_ATTEMPTS=1 for row writes)")
+            sends_a = [(t, w) for t, w in wall.writes_since(mark_a)
+                       if w.reg == 0x4605]
+            check(len(sends_a) == 1,
+                  f"A: exactly 1 4605 frame on the bus (saw {len(sends_a)})")
+            check(all(w.raw == golden for _t, w in sends_a),
+                  "A: the send is byte-identical to golden")
+            time.sleep(12)  # past the old 4 s retransmit points, twice over
+            sends_a = [(t, w) for t, w in wall.writes_since(mark_a)
+                       if w.reg == 0x4605]
+            check(len(sends_a) == 1,
+                  "A: still exactly 1 frame 12 s later "
+                  "(no blind retransmit)")
+            check(log.count("TX WRITE 4605 (retries left 2") == 0 and
+                  log.count("TX WRITE 4605 (retries left 1") == 0,
+                  "A: log shows no retries-left 2/1 (single attempt)")
+            ok = wait_for(lambda: log.has(
+                "4605 mode write verified: thermostat serves mode 1"), 100,
+                "'4605 mode write verified' (mode 1)")
+            check(ok, "A: component verifies mode 1 on read-back")
 
-        # --- Phase B: ACK is a no-op for row writes (R2) ------
-        mark_b = wall.mark()
-        wall.ack_once_4605 = True
-        wall.acked_4605 = False
-        with open(TRIGGER, "w") as f:
-            f.write("Off\n")
-        ok = wait_for(
-            lambda: any(w.reg == 0x4605 and w.payload[3 + 8] == 3
-                        for _t, w in wall.writes_since(mark_b)), 30,
-            "4605 Off write frame on the bus")
-        check(ok, "B: mode change to Off emits a 4605 write frame")
-        time.sleep(12)  # past the 4 s retransmit point, twice over
-        sends_b = [(t, w) for t, w in wall.writes_since(mark_b)
-                   if w.reg == 0x4605 and w.payload[3 + 8] == 3]
-        check(len(sends_b) == 1,
-              f"B: ACK changes nothing: exactly 1 Off frame "
-              f"(saw {len(sends_b)})")
-        check(not log.has("WRITE ACK from 20: 4605 acknowledged, "
-                          "dropping retransmit"),
-              "B: no 'dropping retransmit' line (nothing to drop — R2)")
-        ok = wait_for(lambda: log.has(
-            "4605 mode write verified: thermostat serves mode 3"), 100,
-            "'4605 mode write verified' (mode 3)")
-        check(ok, "B: component verifies mode 3 on read-back")
+            # --- Phase B: ACK is a no-op for row writes (R2) ------
+            mark_b = wall.mark()
+            wall.ack_once_4605 = True
+            wall.acked_4605 = False
+            with open(TRIGGER, "w") as f:
+                f.write("Off\n")
+            ok = wait_for(
+                lambda: any(w.reg == 0x4605 and w.payload[3 + 8] == 3
+                            for _t, w in wall.writes_since(mark_b)), 30,
+                "4605 Off write frame on the bus")
+            check(ok, "B: mode change to Off emits a 4605 write frame")
+            time.sleep(12)  # past the 4 s retransmit point, twice over
+            sends_b = [(t, w) for t, w in wall.writes_since(mark_b)
+                       if w.reg == 0x4605 and w.payload[3 + 8] == 3]
+            check(len(sends_b) == 1,
+                  f"B: ACK changes nothing: exactly 1 Off frame "
+                  f"(saw {len(sends_b)})")
+            check(not log.has("WRITE ACK from 20: 4605 acknowledged, "
+                              "dropping retransmit"),
+                  "B: no 'dropping retransmit' line (nothing to drop — R2)")
+            ok = wait_for(lambda: log.has(
+                "4605 mode write verified: thermostat serves mode 3"), 100,
+                "'4605 mode write verified' (mode 3)")
+            check(ok, "B: component verifies mode 3 on read-back")
 
-        # --- Phase C: queue ordering, no head-of-line block --
-        ok = wait_for(lambda: wall.comfort_reads >= 1, 90,
-                      "component 400A comfort poll")
-        check(ok, "C: component polls 400A and caches the golden row")
-        if not ok:
-            print(log.dump_tail())
-            return 1
-        time.sleep(1.0)
-        mark_c = wall.mark()
-        # Verify lines are identical strings across phases, so a
-        # bare log.has() would match an earlier phase's line: snapshot
-        # the counts and require them to INCREASE for this phase.
-        mode1_before = log.count(
-            "4605 mode write verified: thermostat serves mode 1")
-        pair_before = log.count(
-            "400A write verified: thermostat serves the queued row")
-        wait_pair_rate_limit(wall)
-        # Both triggers within one shim window: the property under
-        # test is that BOTH writes go out promptly (neither waits
-        # for the other's read-back) and stay at one send each.
-        with open(TRIGGER, "w") as f:
-            f.write("Heat\n")
-        with open(PAIR_TRIGGER, "w") as f:
-            f.write("74 77\n")
-        ok = wait_for(
-            lambda: (len([1 for _t, w in wall.writes_since(mark_c)
-                          if w.reg == 0x4605 and w.payload[3 + 8] == 1]) >= 1
-                     and len([1 for _t, w in wall.writes_since(mark_c)
-                              if w.reg == 0x400A]) >= 1), 40,
-            "both writes sent at least once")
-        check(ok, "C: both queued writes go out (one send each, R2)")
-        new_c = wall.writes_since(mark_c)
-        first_4605 = [t for t, w in new_c
-                      if w.reg == 0x4605 and w.payload[3 + 8] == 1][:1]
-        first_400a = [t for t, w in new_c if w.reg == 0x400A][:1]
-        if first_4605 and first_400a:
-            check(abs(first_4605[0] - first_400a[0]) < 2.0,
-                  "C: the two first sends land within 2 s of each other")
-        else:
-            check(False, "C: both first sends present "
-                         "(missing sends to compare)")
-        time.sleep(12)  # past the old 4 s retransmit points, twice over
-        new_c = wall.writes_since(mark_c)
-        check(len([1 for _t, w in new_c
-                   if w.reg == 0x4605 and w.payload[3 + 8] == 1]) == 1 and
-              len([1 for _t, w in new_c if w.reg == 0x400A]) == 1,
-              "C: still exactly one send each 12 s later "
-              "(no blind retransmit, no head-of-line block)")
-        ok = wait_for(lambda: log.count(
-            "4605 mode write verified: thermostat serves mode 1")
-            > mode1_before, 100,
-            "'4605 mode write verified' (mode 1, phase C)")
-        check(ok, "C: component verifies mode 1 on read-back")
-        ok = wait_for(lambda: log.count(
-            "400A write verified: thermostat serves the queued row")
-            > pair_before, 100,
-            "'400A write verified' (phase C)")
-        check(ok, "C: component verifies the 74/77 pair on read-back")
+            # --- Phase C: queue ordering, no head-of-line block --
+            ok = wait_for(lambda: wall.comfort_reads >= 1, 90,
+                          "component 400A comfort poll")
+            check(ok, "C: component polls 400A and caches the golden row")
+            if not ok:
+                print(log.dump_tail())
+                return 1
+            time.sleep(1.0)
+            mark_c = wall.mark()
+            # Verify lines are identical strings across phases, so a
+            # bare log.has() would match an earlier phase's line: snapshot
+            # the counts and require them to INCREASE for this phase.
+            mode1_before = log.count(
+                "4605 mode write verified: thermostat serves mode 1")
+            pair_before = log.count(
+                "400A write verified: thermostat serves the queued row")
+            wait_pair_rate_limit(wall)
+            # Both triggers within one shim window: the property under
+            # test is that BOTH writes go out promptly (neither waits
+            # for the other's read-back) and stay at one send each.
+            with open(TRIGGER, "w") as f:
+                f.write("Heat\n")
+            with open(PAIR_TRIGGER, "w") as f:
+                f.write("74 77\n")
+            ok = wait_for(
+                lambda: (len([1 for _t, w in wall.writes_since(mark_c)
+                              if w.reg == 0x4605 and w.payload[3 + 8] == 1]) >= 1
+                         and len([1 for _t, w in wall.writes_since(mark_c)
+                                  if w.reg == 0x400A]) >= 1), 40,
+                "both writes sent at least once")
+            check(ok, "C: both queued writes go out (one send each, R2)")
+            new_c = wall.writes_since(mark_c)
+            first_4605 = [t for t, w in new_c
+                          if w.reg == 0x4605 and w.payload[3 + 8] == 1][:1]
+            first_400a = [t for t, w in new_c if w.reg == 0x400A][:1]
+            if first_4605 and first_400a:
+                check(abs(first_4605[0] - first_400a[0]) < 2.0,
+                      "C: the two first sends land within 2 s of each other")
+            else:
+                check(False, "C: both first sends present "
+                             "(missing sends to compare)")
+            time.sleep(12)  # past the old 4 s retransmit points, twice over
+            new_c = wall.writes_since(mark_c)
+            check(len([1 for _t, w in new_c
+                       if w.reg == 0x4605 and w.payload[3 + 8] == 1]) == 1 and
+                  len([1 for _t, w in new_c if w.reg == 0x400A]) == 1,
+                  "C: still exactly one send each 12 s later "
+                  "(no blind retransmit, no head-of-line block)")
+            ok = wait_for(lambda: log.count(
+                "4605 mode write verified: thermostat serves mode 1")
+                > mode1_before, 100,
+                "'4605 mode write verified' (mode 1, phase C)")
+            check(ok, "C: component verifies mode 1 on read-back")
+            ok = wait_for(lambda: log.count(
+                "400A write verified: thermostat serves the queued row")
+                > pair_before, 100,
+                "'400A write verified' (phase C)")
+            check(ok, "C: component verifies the 74/77 pair on read-back")
 
-        # --- Phase D: stale row cache refuses the write ------
-        # Component-side analogue of the steering law's 900 s
-        # BLE gate (see module docstring): the 90 s cache gate.
-        wall.suppress_400a = True
-        reads_before = wall.comfort_reads
-        # Cache age must pass 90 s. Slow polls keep missing (~3
-        # misses at the 31 s cadence — under the 5-miss drop
-        # limit), 4605 replies keep the bus healthy, so the
-        # refusal below isolates the cache-age gate.
-        time.sleep(100)
-        check(wall.comfort_reads > reads_before,
-              "D: slow polls kept asking for 400A while replies "
-              "were suppressed")
-        mark_d = wall.mark()
-        with open(PAIR_TRIGGER, "w") as f:
-            f.write("75 78\n")
-        time.sleep(8)
-        sends_d = [(t, w) for t, w in wall.writes_since(mark_d)
-                   if w.reg == 0x400A and w.payload[3 + 28] == 75]
-        check(not sends_d,
-              "D: no 400A frame while the row cache is stale (>90 s)")
-        check(log.has("400A write refused: comfort row cache older "
-                      "than 90 s"),
-              "D: refusal logged with the 90 s cache-age reason")
-        wall.suppress_400a = False
-        reads_resumed = wall.comfort_reads
-        ok = wait_for(lambda: wall.comfort_reads > reads_resumed, 60,
-                      "fresh 400A reply after suppression ends")
-        check(ok, "D: 400A replies resume and the cache goes fresh")
-        time.sleep(1.0)
-        mark_d2 = wall.mark()
-        pair_before_d = log.count(
-            "400A write verified: thermostat serves the queued row")
-        wait_pair_rate_limit(wall)
-        with open(PAIR_TRIGGER, "w") as f:
-            f.write("75 78\n")
-        ok = wait_for(
-            lambda: any(w.reg == 0x400A and w.payload[3 + 28] == 75
-                        for _t, w in wall.writes_since(mark_d2)), 30,
-            "400A 75/78 write frame after the cache refreshes")
-        check(ok, "D: the same pair goes out once the cache is fresh")
-        ok = wait_for(lambda: log.count(
-            "400A write verified: thermostat serves the queued row")
-            > pair_before_d, 100,
-            "'400A write verified' (phase D)")
-        check(ok, "D: component verifies the 75/78 pair on read-back")
+        if scenario in ("all", "stale"):
+            # --- Phase D: stale row cache refuses the write ------
+            # Component-side analogue of the steering law's 900 s
+            # BLE gate (see module docstring): the 90 s cache gate.
+            wall.suppress_400a = True
+            reads_before = wall.comfort_reads
+            # Cache age must pass 90 s. Slow polls keep missing (~3
+            # misses at the 31 s cadence — under the 5-miss drop
+            # limit), 4605 replies keep the bus healthy, so the
+            # refusal below isolates the cache-age gate.
+            time.sleep(100)
+            check(wall.comfort_reads > reads_before,
+                  "D: slow polls kept asking for 400A while replies "
+                  "were suppressed")
+            mark_d = wall.mark()
+            with open(PAIR_TRIGGER, "w") as f:
+                f.write("75 78\n")
+            time.sleep(8)
+            sends_d = [(t, w) for t, w in wall.writes_since(mark_d)
+                       if w.reg == 0x400A and w.payload[3 + 28] == 75]
+            check(not sends_d,
+                  "D: no 400A frame while the row cache is stale (>90 s)")
+            check(log.has("400A write refused: comfort row cache older "
+                          "than 90 s"),
+                  "D: refusal logged with the 90 s cache-age reason")
+            wall.suppress_400a = False
+            reads_resumed = wall.comfort_reads
+            ok = wait_for(lambda: wall.comfort_reads > reads_resumed, 60,
+                          "fresh 400A reply after suppression ends")
+            check(ok, "D: 400A replies resume and the cache goes fresh")
+            time.sleep(1.0)
+            mark_d2 = wall.mark()
+            pair_before_d = log.count(
+                "400A write verified: thermostat serves the queued row")
+            wait_pair_rate_limit(wall)
+            with open(PAIR_TRIGGER, "w") as f:
+                f.write("75 78\n")
+            ok = wait_for(
+                lambda: any(w.reg == 0x400A and w.payload[3 + 28] == 75
+                            for _t, w in wall.writes_since(mark_d2)), 30,
+                "400A 75/78 write frame after the cache refreshes")
+            check(ok, "D: the same pair goes out once the cache is fresh")
+            ok = wait_for(lambda: log.count(
+                "400A write verified: thermostat serves the queued row")
+                > pair_before_d, 100,
+                "'400A write verified' (phase D)")
+            check(ok, "D: component verifies the 75/78 pair on read-back")
 
-        # --- Phase E: long-run replay under load -------------
-        # The 10 s comfort-write rate limit is stamped at enqueue:
-        # phase D's write may be under 10 s old when its verify
-        # lands, so clear the limit BEFORE starting the replay —
-        # otherwise the 76/79 trigger is refused once and lost
-        # (first run of this driver failed exactly this way).
-        wait_pair_rate_limit(wall)
-        pair_before_e = log.count(
-            "400A write verified: thermostat serves the queued row")
-        replayer = Replayer(wall, REPLAY_SLICE)
-        replayer.start()
-        time.sleep(5)  # replay traffic flowing (~11 frames/s)
-        mark_e = wall.mark()
-        with open(PAIR_TRIGGER, "w") as f:
-            f.write("76 79\n")
-        ok = wait_for(
-            lambda: any(w.reg == 0x400A and w.payload[3 + 28] == 76
-                        for _t, w in wall.writes_since(mark_e)), 30,
-            "400A 76/79 write frame during the replay")
-        check(ok, "E: pair write goes out during the replay")
-        ok = wait_for(lambda: log.count(
-            "400A write verified: thermostat serves the queued row")
-            > pair_before_e, 100,
-            "'400A write verified' (phase E)")
-        check(ok, "E: component verifies the 76/79 pair during replay")
-        replayer.done.wait(timeout=90)
-        check(replayer.done.is_set(),
-              "E: the 60 s / 645-frame replay slice played to the end")
-        check(proc.poll() is None,
-              "E: component process still alive after the replay")
-        # Queue drained to silence: after the verify, retransmits
-        # finish within 8 s; a further 10 s must add no frames.
-        time.sleep(15)
-        quiet_mark = wall.mark()
-        time.sleep(10)
-        check(not wall.writes_since(quiet_mark),
-              "E: no further 4605/400A frames in the quiet window "
-              "(queue drained)")
+        if scenario in ("all", "replay"):
+            # --- Phase E: long-run replay under load -------------
+            # The 10 s comfort-write rate limit is stamped at enqueue:
+            # phase D's write may be under 10 s old when its verify
+            # lands, so clear the limit BEFORE starting the replay —
+            # otherwise the 76/79 trigger is refused once and lost
+            # (first run of this driver failed exactly this way).
+            wait_pair_rate_limit(wall)
+            pair_before_e = log.count(
+                "400A write verified: thermostat serves the queued row")
+            replayer = Replayer(wall, REPLAY_SLICE)
+            replayer.start()
+            time.sleep(5)  # replay traffic flowing (~11 frames/s)
+            mark_e = wall.mark()
+            with open(PAIR_TRIGGER, "w") as f:
+                f.write("76 79\n")
+            ok = wait_for(
+                lambda: any(w.reg == 0x400A and w.payload[3 + 28] == 76
+                            for _t, w in wall.writes_since(mark_e)), 30,
+                "400A 76/79 write frame during the replay")
+            check(ok, "E: pair write goes out during the replay")
+            ok = wait_for(lambda: log.count(
+                "400A write verified: thermostat serves the queued row")
+                > pair_before_e, 100,
+                "'400A write verified' (phase E)")
+            check(ok, "E: component verifies the 76/79 pair during replay")
+            replayer.done.wait(timeout=90)
+            check(replayer.done.is_set(),
+                  "E: the 60 s / 645-frame replay slice played to the end")
+            check(proc.poll() is None,
+                  "E: component process still alive after the replay")
+            # Queue drained to silence: after the verify, retransmits
+            # finish within 8 s; a further 10 s must add no frames.
+            time.sleep(15)
+            quiet_mark = wall.mark()
+            time.sleep(10)
+            check(not wall.writes_since(quiet_mark),
+                  "E: no further 4605/400A frames in the quiet window "
+                  "(queue drained)")
 
         # Final wall contract over the whole run.
         other = [w for _t, w in wall.write_times
@@ -471,4 +489,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1] if len(sys.argv) > 1 else "all"))
