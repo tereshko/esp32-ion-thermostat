@@ -132,6 +132,32 @@ esphome:
               id(nursery_heat_on_f).publish_state(ron);
               id(nursery_heat_off_f).publish_state(roff);
             }
+    # A restored manual pair that is invalid or NaN (a
+    # rejected set used to reach flash, see the manual
+    # numbers) is reset to the 75 / 79 defaults. Separate
+    # on_boot entry from the threshold repair above, on
+    # purpose: the thresholds host test extracts the entry
+    # that mentions the three threshold ids, and this one
+    # must not be it. Same direct-preference repair shape:
+    # a poisoned flash value can make every guarded set
+    # reject the next one, so a repair through the guards
+    # has no first step that is always accepted.
+    - priority: -111
+      then:
+        - lambda: |-
+            float mh = id(manual_heat_setpoint).state;
+            float mc = id(manual_cool_setpoint).state;
+            if (!infinitesp_core::steer_manual_pair_valid(mh, mc)) {
+              ESP_LOGW("steering", "restored manual pair heat %.2f / cool %.2f is not a valid pair - reset to 75 / 79",
+                       mh, mc);
+              float rh = 75.0f, rc = 79.0f;
+              auto h_pref = id(manual_heat_setpoint).make_entity_preference<float>();
+              auto c_pref = id(manual_cool_setpoint).make_entity_preference<float>();
+              if (!h_pref.save(&rh) || !c_pref.save(&rc))
+                ESP_LOGE("steering", "manual pair repair: preference save failed");
+              id(manual_heat_setpoint).publish_state(rh);
+              id(manual_cool_setpoint).publish_state(rc);
+            }
 
 esp32:
   board: esp32dev
@@ -200,7 +226,9 @@ globals:
   # than the 90 s write ceiling, so the law has no write base),
   # 7 write refused (the row cache was fresh but the hub
   # write-core refused the law's write), 9 invalid thresholds
-  # (the target / heat-on / heat-off triple fails the guard).
+  # (the target / heat-on / heat-off triple fails the guard),
+  # 10 invalid manual pair (the manual heat/cool pair fails
+  # the guard: cool must stay at least 3 F above heat).
   # RAM only; updated every
   # tick by the steering lambda so it never shows a stale
   # reason. Read by the steering-status text sensor below, which
@@ -261,6 +289,48 @@ globals:
     type: uint32_t
     restore_value: false
     initial_value: '0'
+  # --- Steering pair ownership (build 57, RAM only) ---
+  # The pair the law last WROTE itself (-1 = none yet this
+  # boot, or invalidated by a switch-off reset / dead-man
+  # write). It means "the law wrote this", never "the wall
+  # holds this": an adopted manual pair does NOT update it.
+  # The tick decision (infinitesp_core::steer_pair_decision)
+  # reads it to tell a refused write (retry) from a manual
+  # wall edit (adopt).
+  - id: steer_written_heat
+    type: int
+    restore_value: false
+    initial_value: '-1'
+  - id: steer_written_cool
+    type: int
+    restore_value: false
+    initial_value: '-1'
+  # The law state, manual numbers, and cached wall pair as of
+  # the previous tick that reached the pair logic (-1 / NaN /
+  # -1 = none seen yet). The tick compares against them to
+  # tell a law-side change (write) from a wall-side change
+  # (adopt): a state change, a manual-number change while
+  # calling, and a moved wall row each take a different path.
+  - id: steer_prev_state
+    type: int
+    restore_value: false
+    initial_value: '-1'
+  - id: steer_prev_manual_heat
+    type: float
+    restore_value: false
+    initial_value: 'NAN'
+  - id: steer_prev_manual_cool
+    type: float
+    restore_value: false
+    initial_value: 'NAN'
+  - id: steer_prev_cached_heat
+    type: int
+    restore_value: false
+    initial_value: '-1'
+  - id: steer_prev_cached_cool
+    type: int
+    restore_value: false
+    initial_value: '-1'
   # --- Dead-man state (RAM only) ---
   - id: ha_heartbeat_received_ms
     type: uint64_t
@@ -673,44 +743,98 @@ number:
           int stored = id(infinitesp_hub).get_activity_cool_f(3);
           if (stored >= 0) id(wake_cool_setpoint).publish_state((float) stored);
 
-  # Manual pair ranges are a superset of the HA helpers that feed
-  # them (home-assistant.yaml: heat 40-85 incl. vacation, cool 60-99):
-  # number.set_value outside the range aborts the HA script.
+  # Manual pair (owner, build 57, 2026-12-18): the CALL pair
+  # the nursery law writes — exactly these numbers, as he set
+  # them in HA. The law only decides WHEN to call/stop; the
+  # pair decides WHAT is written. Ranges are a superset of the
+  # HA helpers that feed them (home-assistant.yaml: heat 40-85
+  # incl. vacation, cool 60-99): number.set_value outside the
+  # range aborts the HA script. The pair must satisfy
+  # cool >= heat + 3: a set that would break it is REJECTED
+  # with a warning and the number keeps its previous value
+  # (the core never applies an invalid pair either, so a
+  # rejected set cannot freeze or invert the law). optimistic
+  # is FALSE on purpose, same as the threshold numbers: with
+  # true, ESPHome publishes the requested value after
+  # set_action returns and overwrites the reject publish.
+  # control() still saves the REQUESTED value to flash
+  # (restore_value) even when set_action rejected it, so a
+  # rejection re-sets the kept value one loop pass later to put
+  # the good value back in flash, and the on_boot repair below
+  # resets a restored pair that is invalid/NaN to 75 / 79.
+  # When steering is ON the set only publishes: the 30 s tick
+  # writes the new pair (if the law is calling) within one
+  # tick. When steering is OFF the number drives the wall
+  # directly, as in build 55.
   - platform: template
     name: "Manual Heat Setpoint"
     id: manual_heat_setpoint
     min_value: 40
     max_value: 85
-    step: 1
-    initial_value: 68
+    step: 0.5
+    initial_value: 75
     optimistic: false
     restore_value: true
     mode: box
     unit_of_measurement: "°F"
     set_action:
-      - lambda: |-
-          if (!std::isfinite(x)) return;
-          if (!id(steering_switch).state)
-            id(infinitesp_hub).write_activity_heat(4, (uint8_t) x);
-          id(manual_heat_setpoint).publish_state(x);
+      - if:
+          condition:
+            lambda: 'return !std::isfinite(x) || x + 3.0f > id(manual_cool_setpoint).state;'
+          then:
+            - lambda: |-
+                ESP_LOGW("steering", "manual heat %.1f rejected: must stay at least 3 F below cool %.1f",
+                         x, id(manual_cool_setpoint).state);
+                id(manual_heat_setpoint).publish_state(id(manual_heat_setpoint).state);
+            # Only when the kept pair is itself valid, so the re-set cannot loop.
+            - if:
+                condition:
+                  lambda: 'return infinitesp_core::steer_manual_pair_valid(id(manual_heat_setpoint).state, id(manual_cool_setpoint).state);'
+                then:
+                  - delay: 50ms
+                  - number.set:
+                      id: manual_heat_setpoint
+                      value: !lambda 'return id(manual_heat_setpoint).state;'
+          else:
+            - lambda: |-
+                if (!id(steering_switch).state)
+                  id(infinitesp_hub).write_activity_heat(4, (uint8_t) x);
+                id(manual_heat_setpoint).publish_state(x);
 
   - platform: template
     name: "Manual Cool Setpoint"
     id: manual_cool_setpoint
     min_value: 60
     max_value: 99
-    step: 1
-    initial_value: 76
+    step: 0.5
+    initial_value: 79
     optimistic: false
     restore_value: true
     mode: box
     unit_of_measurement: "°F"
     set_action:
-      - lambda: |-
-          if (!std::isfinite(x)) return;
-          if (!id(steering_switch).state)
-            id(infinitesp_hub).write_activity_cool(4, (uint8_t) x);
-          id(manual_cool_setpoint).publish_state(x);
+      - if:
+          condition:
+            lambda: 'return !std::isfinite(x) || x < id(manual_heat_setpoint).state + 3.0f;'
+          then:
+            - lambda: |-
+                ESP_LOGW("steering", "manual cool %.1f rejected: must stay at least 3 F above heat %.1f",
+                         x, id(manual_heat_setpoint).state);
+                id(manual_cool_setpoint).publish_state(id(manual_cool_setpoint).state);
+            # Only when the kept pair is itself valid, so the re-set cannot loop.
+            - if:
+                condition:
+                  lambda: 'return infinitesp_core::steer_manual_pair_valid(id(manual_heat_setpoint).state, id(manual_cool_setpoint).state);'
+                then:
+                  - delay: 50ms
+                  - number.set:
+                      id: manual_cool_setpoint
+                      value: !lambda 'return id(manual_cool_setpoint).state;'
+          else:
+            - lambda: |-
+                if (!id(steering_switch).state)
+                  id(infinitesp_hub).write_activity_cool(4, (uint8_t) x);
+                id(manual_cool_setpoint).publish_state(x);
 
 # ============================================================
 # STEERING / CIRCULATION SETTINGS. These numbers
@@ -718,13 +842,16 @@ number:
 # restore_value keeps it across reboots). They never touch the
 # bus themselves — the interval lambdas below read them.
 # ============================================================
-  # Nursery steering thresholds (owner, 2026-12-18, build 56):
-  # three ABSOLUTE temperatures, nothing else. The target is
-  # the room temperature to hold; heat starts at heat_on and
-  # stops at heat_off; cool mirrors around the target
-  # (cool_on = target + (target - heat_on), cool_off =
-  # target + (target - heat_off)). Owner's numbers: target 72,
-  # heat starts at 71.4, stops at 71.8. D (the 4 F parking
+  # Nursery steering thresholds (owner, 2026-12-18, build 56,
+  # kept in build 57): three ABSOLUTE temperatures, nothing
+  # else. The target is the room temperature to hold; heat
+  # starts at heat_on and stops at heat_off; cool mirrors
+  # around the target (cool_on = target + (target - heat_on),
+  # cool_off = target + (target - heat_off)). Owner's numbers:
+  # target 72, heat starts at 71.4, stops at 71.8. The CALL
+  # pair the law writes is NOT computed from these anymore:
+  # build 57 writes the owner's manual pair (H, C) — see the
+  # Manual Heat/Cool numbers above. D (the 4 F parking
   # distance of the unused pair byte) is a constant in the
   # core now, no longer a number.
   #
@@ -986,6 +1113,12 @@ switch:
             ok = id(infinitesp_hub).write_activity_heat(4, (uint8_t) rst.heat_f, true);
           else
             ok = id(infinitesp_hub).write_activity_cool(4, (uint8_t) rst.cool_f, true);
+          // The reset moved the wall pair: the law's
+          // "written" tracker is stale, so the next live tick
+          // re-asserts the law's pair instead of adopting the
+          // reset pair as a manual edit (build 57).
+          id(steer_written_heat) = -1;
+          id(steer_written_cool) = -1;
           if (ok) {
             ESP_LOGI("steering",
                      "nursery control off (mode %d): manual reset heat %s%d cool %s%d",
@@ -1104,11 +1237,18 @@ interval:
 # around the target: cool_on = target + (target - heat_on),
 # cool_off = target + (target - heat_off). Owner's numbers:
 # target 72, heat starts at 71.4, stops at 71.8; cool starts
-# at 72.6, stops at 72.2.
-# HEAT call: (target+1, target+4). COOL call: (target-4,
-# target-1). IDLE: (target-4, target+4). D = 4 is a constant
-# in the core now. No write on an invalid threshold triple,
-# invalid/stale BLE or stale row. A blower tail is
+# at 72.6, stops at 72.2. The thresholds decide WHEN to
+# call/stop; the CALL pair is the owner's manual pair (H, C)
+# from the Manual Heat/Cool numbers (build 57). IDLE:
+# (target-4, target+4). D = 4 is a constant in the core now.
+# The pair is written ONLY on a law state change, on a manual
+# number change while calling, or when nothing was ever
+# written (boot, reset, dead-man): a steady-state tick whose
+# wall row moved ADOPTS the manual edit into H/C instead of
+# overwriting it (build 57 — build 56 re-asserted every 30 s
+# and overwrote the owner's hand-raised 75 back to 73). No
+# write on an invalid threshold triple, an invalid manual
+# pair, invalid/stale BLE or stale row. A blower tail is
 # distinguished from existing heat by the stored heat byte.
 # The wall remains in charge of equipment; we only write Manual 400A.
 # ============================================================
@@ -1223,30 +1363,112 @@ interval:
           int comp = id(infinitesp_hub).get_compressor_state();  // -1 unknown, 0 off, 1 running
           int rpm = id(infinitesp_hub).get_blower_rpm();          // -1 unknown
           // (3) STATE and (4) PAIR live in the pure core
-          // (infinitesp_core.h: steer_next_state / steer_pair),
-          // reached through the hub wrappers; the law is pinned
-          // by the host unit tests (tests/, TESTING.md). Do not
-          // re-implement the thresholds or the pair table here.
+          // (infinitesp_core.h: steer_next_state / steer_pair /
+          // steer_pair_decision), reached through the hub
+          // wrappers; the law is pinned by the host unit tests
+          // (tests/, TESTING.md). Do not re-implement the
+          // thresholds or the pair table here.
+          float mh = id(manual_heat_setpoint).state;
+          float mc = id(manual_cool_setpoint).state;
           int state = id(infinitesp_hub).steer_next_state(id(steer_state), t_s_f, target, heat_on, heat_off,
-                                                          comp, rpm, stored_heat);
-          id(steer_state) = state;
-          std::pair<int, int> steer_pr = id(infinitesp_hub).steer_pair(state, target);
-          int ph = steer_pr.first;
-          int pc = steer_pr.second;
-          // Pair already where the law wants it: nothing to do,
-          // and the reason stays ok — this is the healthy steady
-          // state, not a silence, so it logs at DEBUG.
-          if (ph == stored_heat && pc == stored_cool) {
-            id(steer_last_logged_reason) = -1;
-            ESP_LOGD(TAG, "pair already heat %d cool %d - nothing to write", stored_heat, stored_cool);
+                                                          comp, rpm, stored_heat, mh, mc);
+          // A manual pair the core cannot trust (restored
+          // garbage, or a pair the guard let through before
+          // build 57) freezes the law with its own reason
+          // instead of writing a pair that breaks the deadband.
+          // The on_boot repair resets such a pair to 75 / 79;
+          // until then the law stays silent, same as a stale
+          // sensor reading.
+          if (!infinitesp_core::steer_manual_pair_valid(mh, mc)) {
+            id(steer_sensor_reason) = (int) infinitesp_core::SteerSensorReason::kInvalidManualPair;
+            if (warn_due(infinitesp_core::SteerSensorReason::kInvalidManualPair))
+              ESP_LOGW(TAG, "invalid manual pair heat %.1f cool %.1f - no steering", mh, mc);
             publish_status();
             return;
           }
-          if (id(infinitesp_hub).write_activity_pair(4, (uint8_t) ph, (uint8_t) pc)) {
+          // Trackers for the pair-ownership decision: the state
+          // and manual numbers as of the previous tick that
+          // reached this point, and the wall pair cached then.
+          // Updated on every tick that reaches here, so a
+          // change made while the law was silent is still seen
+          // as a change on the first live tick after it.
+          int prev_state = id(steer_prev_state);
+          bool manual_changed = (mh != id(steer_prev_manual_heat)) || (mc != id(steer_prev_manual_cool));
+          id(steer_prev_state) = state;
+          id(steer_prev_manual_heat) = mh;
+          id(steer_prev_manual_cool) = mc;
+          std::pair<int, int> prev_cached{id(steer_prev_cached_heat), id(steer_prev_cached_cool)};
+          id(steer_prev_cached_heat) = stored_heat;
+          id(steer_prev_cached_cool) = stored_cool;
+          id(steer_state) = state;
+          std::pair<int, int> steer_pr = id(infinitesp_hub).steer_pair(state, target, mh, mc);
+          int ph = steer_pr.first;
+          int pc = steer_pr.second;
+          // The pair builder refuses a non-finite target with
+          // (-1, -1); the threshold check above already rules
+          // that out, so this is belt and braces, not a path.
+          if (ph < 0 || pc < 0) {
+            id(steer_sensor_reason) = (int) infinitesp_core::SteerSensorReason::kInvalidManualPair;
+            if (warn_due(infinitesp_core::SteerSensorReason::kInvalidManualPair))
+              ESP_LOGW(TAG, "no pair for state %d target %.1f - no steering", state, target);
+            publish_status();
+            return;
+          }
+          // (4) PAIR OWNERSHIP (build 57): write only on a
+          // state change, a manual-number change while
+          // calling, or when nothing was ever written; adopt
+          // a manual wall edit instead of overwriting it; a
+          // refused write is retried, not adopted. See
+          // infinitesp_core::steer_pair_decision.
+          auto decision = infinitesp_core::steer_pair_decision(
+              state, prev_state, manual_changed, steer_pr,
+              std::pair<int, int>{id(steer_written_heat), id(steer_written_cool)},
+              std::pair<int, int>{stored_heat, stored_cool}, prev_cached, mh, mc);
+          if (decision.action == infinitesp_core::SteerPairAction::kNothing) {
+            // Steady state: the pair is where the law wants
+            // it, or the wall already holds the owner's pair.
+            // The "written" tracker is untouched on purpose:
+            // it means "the law wrote this", and nothing was
+            // written here.
+            id(steer_last_logged_reason) = -1;
+            ESP_LOGD(TAG, "pair heat %d cool %d - nothing to write", stored_heat, stored_cool);
+            publish_status();
+            return;
+          }
+          if (decision.action == infinitesp_core::SteerPairAction::kAdopt) {
+            // A manual edit at the wall: adopt it into the
+            // manual numbers (publish + persist to flash) so
+            // HA shows what the wall actually holds and the
+            // next tick treats it as the owner's pair — never
+            // overwrite it. The prev trackers already hold
+            // the pre-adopt numbers, so the next tick sees
+            // the adopted pair as the manual pair, not as a
+            // change to write.
+            float ah = (float) decision.heat_f;
+            float ac = (float) decision.cool_f;
+            auto h_pref = id(manual_heat_setpoint).make_entity_preference<float>();
+            auto c_pref = id(manual_cool_setpoint).make_entity_preference<float>();
+            if (!h_pref.save(&ah) || !c_pref.save(&ac))
+              ESP_LOGE(TAG, "manual pair adopt: preference save failed");
+            id(manual_heat_setpoint).publish_state(ah);
+            id(manual_cool_setpoint).publish_state(ac);
+            id(steer_prev_manual_heat) = ah;
+            id(steer_prev_manual_cool) = ac;
+            id(steer_last_logged_reason) = -1;
+            ESP_LOGI(TAG, "wall manual pair heat %d cool %d adopted - not overwritten",
+                     decision.heat_f, decision.cool_f);
+            publish_status();
+            return;
+          }
+          // kWrite.
+          if (id(infinitesp_hub).write_activity_pair(4, (uint8_t) decision.heat_f,
+                                                     (uint8_t) decision.cool_f)) {
+            id(steer_written_heat) = decision.heat_f;
+            id(steer_written_cool) = decision.cool_f;
             id(steer_last_logged_reason) = -1;
             ESP_LOGI(TAG,
                      "nursery law: T_s=%.1f F target=%.1f on=%.1f off=%.1f state=%d -> pair heat %d cool %d",
-                     t_s_f, target, heat_on, heat_off, state, ph, pc);
+                     t_s_f, target, heat_on, heat_off, state, decision.heat_f, decision.cool_f);
             publish_status();
           } else {
             // The row cache was fresh (checked above), so this
@@ -1479,7 +1701,7 @@ interval:
           }
           if (id(deadman_fired)) return;  // once per outage
           const auto parked = infinitesp_core::steer_pair(infinitesp_core::kSteerIdle,
-              id(room_target).state);
+              id(room_target).state, id(manual_heat_setpoint).state, id(manual_cool_setpoint).state);
           if (parked.first < 0 || parked.second < 0) {
             ESP_LOGW(TAG, "invalid nursery target %.1f - no dead-man write",
                      id(room_target).state);
@@ -1493,23 +1715,31 @@ interval:
           if (action == infinitesp_core::DeadmanBaselineAction::kSettled) {
             id(deadman_requested) = false;
             id(deadman_fired) = true;
+            // The baseline is verified on the wall: the law's
+            // "written" tracker is stale, so the next live tick
+            // re-asserts the law's pair instead of adopting the
+            // parked pair as a manual edit (build 57).
+            id(steer_written_heat) = -1;
+            id(steer_written_cool) = -1;
             ESP_LOGW(TAG, "heartbeat %d s old (limit %d s): parked pair %d/%d verified on the wall",
                      age, limit, parked.first, parked.second);
             return;
           }
           if (action != infinitesp_core::DeadmanBaselineAction::kWrite) return;
           // R3: steering owns the pair while it is live — the
-          // nursery law writes its own pair every 30 s through
-          // the same write_activity_pair(), so a baseline write
-          // here would be overwritten one tick later and could
-          // kill a call the law just started (a heat call at
-          // a heat call at target 72 writes 73 during a heat call and 68 at idle). The sensor check is the point, not just the
-          // switch: a stale/NaN/out-of-range reading leaves the
-          // law silent, and then the dead-man must still rescue
-          // a stranded pair. Standing down leaves deadman_fired
-          // clear on purpose — the once-per-outage shot is not
-          // spent, so a sensor that goes stale later still gets
-          // a rescue on the next tick.
+          // nursery law writes its pair on a state change (build
+          // 57: no longer every 30 s), so a baseline write here
+          // would be overwritten on the next law state change
+          // and could kill a call the law just started (a heat
+          // call at target 72 writes the manual pair during a
+          // heat call and 68/76 at idle). The sensor check is
+          // the point, not just the switch: a stale/NaN/
+          // out-of-range reading leaves the law silent, and
+          // then the dead-man must still rescue a stranded
+          // pair. Standing down leaves deadman_fired clear on
+          // purpose — the once-per-outage shot is not spent,
+          // so a sensor that goes stale later still gets a
+          // rescue on the next tick.
           bool steering_on = id(steering_switch).state;
           if (steering_on) {
             const int now_ts = (int) id(sntp_time).now().timestamp;
@@ -1528,6 +1758,11 @@ interval:
             if (hub->comfort_write_sequence() != sequence) {
               id(deadman_requested) = true;
               id(deadman_request_reply) = readback.generation();
+              // The baseline write was queued: invalidate the
+              // law's "written" tracker for the same reason as
+              // the settled path above.
+              id(steer_written_heat) = -1;
+              id(steer_written_cool) = -1;
               ESP_LOGW(TAG, "heartbeat %d s old (limit %d s): manual pair %d/%d -> parked %d/%d queued, awaiting read-back",
                        age, limit, readback.heat(4), readback.cool(4), parked.first, parked.second);
             }

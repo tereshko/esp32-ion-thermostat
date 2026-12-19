@@ -43,6 +43,14 @@ views:
             entity: number.korridor_diy_thermostat_nursery_heat_off_degf
             name: Выключаем тепло при
             icon: mdi:thermometer-minus
+          - type: custom:mushroom-number-card
+            entity: number.korridor_diy_thermostat_manual_heat_setpoint
+            name: Тепло вручную
+            icon: mdi:fire
+          - type: custom:mushroom-number-card
+            entity: number.korridor_diy_thermostat_manual_cool_setpoint
+            name: Холод вручную
+            icon: mdi:snowflake
           - type: custom:mushroom-entity-card
             entity: switch.korridor_diy_thermostat_nursery_temperature_control
             name: Держать по детской

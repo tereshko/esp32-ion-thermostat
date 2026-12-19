@@ -560,10 +560,10 @@ TEST(regr_deadman_steering_off_with_good_sensor_fires) {
 // pair-builder (the OLD law could emit exactly 83 = heat cap
 // 80 + 3) and the wall's activity re-seed. What the current
 // core CAN pin: with the target the house was on (72 F) the
-// law cannot emit an 83 anywhere, and in general a pair byte
-// never sits more than 4 F from its target before the band
-// clamps. (The D11 flag itself — automations ship OFF — lives
-// in thermostat.yaml substitutions, not in host code; the
+// law cannot emit an 83 anywhere — the idle pair is target
+// +- 4, and a call pair is the owner's manual pair (75, 79).
+// (The D11 flag itself — automations ship OFF — lives in
+// thermostat.yaml substitutions, not in host code; the
 // wall re-seed is wall behaviour, not node code. Both are
 // recorded untestable-on-host in the W6 report.)
 // ------------------------------------------------------------
@@ -572,27 +572,45 @@ TEST(regr_coldjump_law_cannot_emit_83_from_target_72) {
   const int states[] = {kSteerIdle, kSteerHeat, kSteerCool};
   for (int s : states) {
     std::pair<int, int> p = fixture_pair(s, 72.0f);
-    CHECK(p.first <= 74);  // heat call tops out at target + 1 + rounding
-    CHECK(p.second <= 80);  // idle/heat cool byte tops out at target + 4
+    if (s == kSteerIdle) {
+      // The idle pair is computed from the target: each byte
+      // sits within 4 F of it.
+      CHECK(p.first >= 68 && p.first <= 76);
+      CHECK(p.second >= 68 && p.second <= 76);
+    } else {
+      // Build 57: a call pair is the owner's manual pair
+      // (75, 79) — the law emits nothing computed from the
+      // target while calling.
+      CHECK_EQ(p.first, 75);
+      CHECK_EQ(p.second, 79);
+    }
     CHECK(p.first != 83 && p.second != 83);
   }
 }
 
 TEST(regr_steer_pair_bounded_by_target_full_sweep) {
   // Every integer target in the law's 40..99 band, every state:
-  // the pair stays inside the writable 50..99 band, respects
-  // the deadband, and never strays more than 4 F from the
-  // target except where the band clamps pin it to an edge.
+  // the pair stays inside the writable 50..99 band and
+  // respects the deadband. The idle pair never strays more
+  // than 4 F from the target except where the band clamps pin
+  // it to an edge; a call pair is the owner's manual pair
+  // (75, 79) at every target (build 57), so it is bounded by
+  // the manual-pair guard, not by the target.
   for (int t = 40; t <= 99; t++) {
     for (int s : {kSteerIdle, kSteerHeat, kSteerCool}) {
       std::pair<int, int> p = fixture_pair(s, (float) t);
       CHECK(comfort_pair_ok(p.first, p.second));
       CHECK(p.first >= 50 && p.first <= 99);
       CHECK(p.second >= 50 && p.second <= 99);
-      // Unclamped, each byte is within 4 of the target; the
-      // clamps only ever pull a byte toward the band.
-      CHECK(p.first <= t + 4 || p.first == 50 || p.first == 96);
-      CHECK(p.second >= t - 4 || p.second == 53 || p.second == 99);
+      if (s == kSteerIdle) {
+        // Unclamped, each byte is within 4 of the target; the
+        // clamps only ever pull a byte toward the band.
+        CHECK(p.first <= t + 4 || p.first == 50 || p.first == 96);
+        CHECK(p.second >= t - 4 || p.second == 53 || p.second == 99);
+      } else {
+        CHECK_EQ(p.first, 75);
+        CHECK_EQ(p.second, 79);
+      }
     }
   }
   // Fractional targets on the half-degree grid, same property.
@@ -602,6 +620,10 @@ TEST(regr_steer_pair_bounded_by_target_full_sweep) {
       std::pair<int, int> p = fixture_pair(s, t);
       CHECK(comfort_pair_ok(p.first, p.second));
       CHECK(p.first >= 50 && p.second <= 99);
+      if (s != kSteerIdle) {
+        CHECK_EQ(p.first, 75);
+        CHECK_EQ(p.second, 79);
+      }
     }
   }
 }
@@ -663,7 +685,7 @@ TEST(regr_thresholds_full_grid_law_boundaries) {
       float heat_on = t - on, heat_off = t - off;
       float cool_on = t + on, cool_off = t + off;
       auto next_p = [t, heat_on, heat_off](int state, float sensor) {
-        return steer_next_state(state, sensor, t, heat_on, heat_off, -1, -1, 71);
+        return steer_next_state(state, sensor, t, heat_on, heat_off, -1, -1, 71, 75.0f, 79.0f);
       };
       if (on > off) {
         CHECK_EQ(next_p(kSteerIdle, heat_on), kSteerHeat);

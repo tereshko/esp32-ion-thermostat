@@ -10,13 +10,15 @@
 // heat_off = target - off — the same numbers the owner sets
 // in HA, just expressed as distances for readability.
 inline int fixture_next(int state, float sensor, float reference, int comp, int rpm, int stored,
-                        float on = 0.7f, float off = 0.3f) {
+                        float on = 0.7f, float off = 0.3f, float manual_heat = 75.0f,
+                        float manual_cool = 79.0f) {
   return infinitesp_core::steer_next_state(state, sensor, reference, reference - on, reference - off,
-                                           comp, rpm, stored);
+                                           comp, rpm, stored, manual_heat, manual_cool);
 }
-inline std::pair<int,int> fixture_pair(int state, float reference) {
+inline std::pair<int,int> fixture_pair(int state, float reference, float manual_heat = 75.0f,
+                                       float manual_cool = 79.0f) {
   const float t = std::max(40.0f, std::min(96.0f, reference));
-  return infinitesp_core::steer_pair(state, t);
+  return infinitesp_core::steer_pair(state, t, manual_heat, manual_cool);
 }
 inline infinitesp_core::SteerOffReset fixture_reset(int mode, float reference) {
   return infinitesp_core::steer_off_reset(mode, reference);
