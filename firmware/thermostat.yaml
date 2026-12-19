@@ -1510,6 +1510,24 @@ interval:
               supersede = true;
             } else {
               id(steer_write_pending) = false;
+              // BUILD 61 (settle, owner 2026-12-19 — item 2 of the
+              // wall-blind review, NOT implemented literally): the
+              // verified pair is the move BASELINE, not a stale
+              // blessing — setting prev_cached to it is what lets
+              // the decision below see that the row moved at all.
+              // Distrusting the verification when the current row
+              // differs (invalidating `written` here) makes the
+              // tick re-write instead of adopting, and breaks the
+              // adopt flow for a genuine hand edit that landed
+              // between the verification and this tick (proven by
+              // steering_yaml_wall_edit_after_verified_write_is_adopted
+              // and steering_yaml_confirmed_park_then_wall_restores_previous_pair:
+              // both fail if `written` is invalidated here). The
+              // re-seed itself is handled by the decision: a row
+              // that moved to the manual pair is re-asserted
+              // (block 1) and a row that moved to a schedule
+              // profile is re-asserted (block 1b) — both need the
+              // move to be visible, which this branch provides.
               if (served == written || hub->comfort_pair_verified(4, written.first, written.second)) {
                 // The verified pair is the wall baseline, even if the owner
                 // edited it again before this tick (including back to the old pair).
