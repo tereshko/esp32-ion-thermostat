@@ -426,54 +426,25 @@ node build; `firmware/home-assistant.yaml` is its HA package.
   bus health).
 - Control: ten setpoint numbers (heat/cool × 5 activities) through the
   single guarded write-core of §6 — no climate component.
-- Sensor steering (D12, build 57) uses three absolute thresholds:
-  Nursery Target (default 72 °F, slider 60–80), Nursery Heat On
-  (71.4 °F) and Nursery Heat Off (71.8 °F). Cool mirrors from the
-  target: cool starts at target + (target − heat on) and stops at
-  target + (target − heat off). The stop drop D is a fixed 4 °F in
-  firmware now — no longer a number — and the on/off offsets are
-  gone. The CALL pair is the owner's manual pair (H, C) from the
-  Manual Heat/Cool numbers (defaults 75 / 79, guarded
-  cool >= heat + 3): the thresholds decide WHEN to call/stop, the
-  manual pair decides WHAT is written. The pair is written only
-  on a law state change, on a manual-number change while calling,
-  or when nothing was ever written — a steady-state tick whose
-  wall row moved adopts the manual edit into H/C instead of
-  overwriting it (build 57 fixed the build 56 overwrite). A
-  write the hub refused is retried on the next tick (build 58
-  fixed the stop-stick defect: one refused parked write left
-  the wall on the call pair forever). Build 59 uses served wall
-  readback for steering and waits for the hub's pending verification;
-  if the write is dropped or disarmed before settling, the law retries
-  under the normal write guards. An adopted wall edit is acknowledged
-  against the new computed pair, so steady idle ticks preserve it until
-  the next state transition. Every 30 s:
-  - Heat starts at sensor ≤ heat on and stops at sensor ≥ heat off.
-    The heat pair is the manual pair.
-  - Cool starts at sensor ≥ target + (target − heat on) and stops
-    at sensor ≤ target + (target − heat off). The cool pair is the
-    manual pair too.
-  - Idle is (H−4, C+4) = (71, 83) with the owner's H=75/C=79
-    (build 58: the parked pair is the owner's too, not
-    target−4/target+4). A running compressor may adopt
-    cool above the cool-off mirror; a running blower with
-    compressor off and stored heat above target−2 AND above the
-    parked heat (71) may adopt heat below heat off. The parked
-    byte itself cannot adopt a stopped call merely from the
-    blower tail.
-  The write-core preserves the 3 °F deadband and the 50–99 °F limit.
-  The rails change the other byte only when needed to retain the gap.
-  An invalid triple (heat on ≥ heat off, or heat off > target)
-  reports `invalid thresholds` and freezes the law — no write —
-  until the triple is valid again, and an invalid manual pair
-  reports `invalid manual pair` the same way. Stale (>900 s), missing or
-  out-of-range BLE (−10…50 °C) also prevents writes. Manual H/C
-  survive the wall's read-back, which is shown separately as Wall
-  Manual Heat/Cool Setpoint. Switching off restores the target
-  only in Heat (heat = target), the target only in Cool
-  (cool = target), and target / target+3 in Auto, Off, Fan Only
-  or an unknown/stale system mode. The dead-man parks at
-  (H−4, C+4) = (71, 83) with the owner's H=75/C=79 (build 58).
+- Sensor steering (D12, build 60) restores the build 47 target-based
+  law with build 52's wider parking pair. Nursery Target defaults to
+  72 °F, On Offset to 0.7 °F and Off Offset to 0.3 °F. Heat starts
+  at T−on and stops at T−off; cooling starts at T+on and stops
+  at T+off. At target 72 the wall pairs are:
+  - Heat (73, 76), starts at 71.3 and stops at 71.7.
+  - Cool (68, 71), starts at 72.7 and stops at 72.3.
+  - Idle (68, 76); dead-man requests the same target-based park.
+  The rounded target computes the wall bytes, raw target and offsets
+  compute hysteresis. Clamps preserve 50–99 °F and the 3 °F gap.
+  Blower adoption requires stored heat above rounded target−2 and
+  above the parked byte. A colder sensor starts heat independently.
+  Build 59's verified readback and recovery of disarmed writes remain;
+  an actual wall edit in steady state is adopted into manual H/C and
+  held until the next state or target change. Manual H/C are independent
+  of steering and drive the wall when steering is off. Invalid offsets
+  are rejected, invalid restored preferences repaired, and stale or
+  out-of-range BLE prevents steering. Switch-off resets the active
+  setpoint to target in Heat/Cool or target/target+3 otherwise.
   The wall remains the controller and must
   be in Touch-N-Go Manual.
 - Fan circulation with call credit: real heating/cooling fan minutes

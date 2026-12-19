@@ -79,8 +79,8 @@ stored bytes, not a live bus re-read on demand.
 | Entity (repo-predicted) | Range / default | What it is |
 |---|---|---|
 | `number.diy_thermostat_nursery_target_f` | 60–80 °F, default 72, step 0.5 | Nursery target; the heat/idle/cool wall pairs are built from it. |
-| `number.diy_thermostat_nursery_heat_on_f` | 50–90 °F, default 71.4, step 0.1 | Heat starts at or below this; must stay below heat off (PR #63). |
-| `number.diy_thermostat_nursery_heat_off_f` | 50–90 °F, default 71.8, step 0.1 | Heat stops at or above this; must stay at or below target (PR #63). A set that would break the triple (heat on >= heat off, or heat off > target) is rejected with a warning and the number keeps its old value. |
+| `number.diy_thermostat_nursery_on_offset_f` | 0.1–1.5 °F, default 0.7, step 0.1 | Heat starts at target minus this offset; cooling mirrors. Must be greater than off offset. |
+| `number.diy_thermostat_nursery_off_offset_f` | 0.1–1.0 °F, default 0.3, step 0.1 | Heat stops at target minus this offset; cooling mirrors. Invalid changes are rejected. |
 | `number.diy_thermostat_fan_minutes_per_hour` | 5–60, default 15 | Circulation budget, minutes per hour (call minutes credited). Hidden while automations are off. |
 | `number.diy_thermostat_ha_heartbeat` | 0–2,000,000,000, step 1 | HA writes the current epoch every 5 min. The node measures elapsed time from local receipt using its monotonic clock. Zero clears the heartbeat, and every reboot starts unarmed. Never hidden: the HA heartbeat automation must be able to write it even while automations are off. |
 | `number.diy_thermostat_deadman_hours` | 1–24 h, default 6 | Dead-man limit. Hidden while automations are off. |
@@ -188,11 +188,11 @@ max 2 columns) built on
 - **Управление (Control) grid**:
   - Mode select — `select.*_hvac_mode`.
   - \"Цель\" — Nursery Target, slider display.
-  - \"Включаем тепло при\" / \"Выключаем тепло при\" — the absolute
-    heat on/off thresholds.
+  - \"Отступ включения\" / \"Отступ выключения\" — the relative
+    on/off offsets from the target.
   - \"Держать по детской\" — the nursery control switch.
   - \"Тепло вручную\" / \"Холод вручную\" — manual heat/cool setpoint
-    numbers (build 57: the call pair the law writes), box display.
+    numbers (manual operation with steering off), box display.
 - **Печь (Furnace) grid** (PR #35): \"Горелка\" — Burner Active;
   \"Ступень нагрева\" — IDU heat stage (0/1/2, accepted demand, not
   flame proof); \"Вентилятор\" — blower RPM; \"Расход воздуха\" —
@@ -227,9 +227,9 @@ repo names would break the live dashboard.
 | `sensor.diy_thermostat_outdoor_temperature` | same (hub-spawned) | ✓ matches |
 | `sensor.diy_thermostat_heat_source` | same (hub-spawned text sensor) | ✓ matches |
 | `select.korridor_diy_thermostat_hvac_mode` | `select.diy_thermostat_hvac_mode` | ✗ prefix differs — live ID is `korridor_` |
-| `number.korridor_diy_thermostat_nursery_target_degf` | `number.diy_thermostat_nursery_target_f` | Expected new build 56 ID; verify after discovery. |
-| `number.korridor_diy_thermostat_nursery_heat_on_degf` | `number.diy_thermostat_nursery_heat_on_f` | Expected new build 56 ID; verify after discovery. |
-| `number.korridor_diy_thermostat_nursery_heat_off_degf` | `number.diy_thermostat_nursery_heat_off_f` | Expected new build 56 ID; verify after discovery. |
+| `number.korridor_diy_thermostat_nursery_target_degf` | `number.diy_thermostat_nursery_target_f` | Restored build 60 ID; verify after discovery. |
+| `number.diy_thermostat_nursery_on_offset_f` | 0.1–1.5 °F, default 0.7, step 0.1 | Heat starts at target minus this offset; cooling mirrors. Must be greater than off offset. |
+| `number.diy_thermostat_nursery_off_offset_f` | 0.1–1.0 °F, default 0.3, step 0.1 | Heat stops at target minus this offset; cooling mirrors. Invalid changes are rejected. |
 | `switch.korridor_diy_thermostat_nursery_temperature_control` | `switch.diy_thermostat_nursery_temperature_control` | ✗ prefix differs — live ID is `korridor_` |
 | `number.korridor_diy_thermostat_manual_heat_setpoint` | `number.diy_thermostat_manual_heat_setpoint` | ✗ prefix differs — live ID is `korridor_` |
 | `number.korridor_diy_thermostat_manual_cool_setpoint` | `number.diy_thermostat_manual_cool_setpoint` | ✗ prefix differs — live ID is `korridor_` |

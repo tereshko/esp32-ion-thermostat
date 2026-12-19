@@ -14,8 +14,8 @@ from run_host_tests import ESPHOME, LogCollector, wait_for
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 NAME = "infinitesp-threshold-test"
-THRESHOLD_IDS = {"room_target", "nursery_heat_on_f", "nursery_heat_off_f"}
-DEFAULTS = (72, 71.4, 71.8)
+THRESHOLD_IDS = {"room_target", "nursery_on_offset", "nursery_off_offset"}
+DEFAULTS = (72, 0.7, 0.3)
 
 HOST_CONFIG = """
 esphome:
@@ -25,7 +25,7 @@ esphome:
       then:
         - lambda: |-
             ESP_LOGI("ThresholdTest", "BEFORE %.3f %.3f %.3f",
-                     id(room_target).state, id(nursery_heat_on_f).state, id(nursery_heat_off_f).state);
+                     id(room_target).state, id(nursery_on_offset).state, id(nursery_off_offset).state);
     - priority: -120
       then:
         - lambda: |-
@@ -34,8 +34,8 @@ esphome:
               float target, on, off;
               if (std::sscanf(seed, "%f %f %f", &target, &on, &off) == 3) {
                 auto target_pref = id(room_target).make_entity_preference<float>();
-                auto on_pref = id(nursery_heat_on_f).make_entity_preference<float>();
-                auto off_pref = id(nursery_heat_off_f).make_entity_preference<float>();
+                auto on_pref = id(nursery_on_offset).make_entity_preference<float>();
+                auto off_pref = id(nursery_off_offset).make_entity_preference<float>();
                 if (!target_pref.save(&target) || !on_pref.save(&on) || !off_pref.save(&off))
                   ESP_LOGE("ThresholdTest", "seed save failed");
               }
@@ -46,8 +46,8 @@ esphome:
               float value;
               if (std::sscanf(command, "%c %f", &entity, &value) == 2) {
                 auto *number = entity == 't' ? id(room_target)
-                               : entity == 'n' ? id(nursery_heat_on_f)
-                                               : id(nursery_heat_off_f);
+                               : entity == 'n' ? id(nursery_on_offset)
+                                               : id(nursery_off_offset);
                 auto call = number->make_call();
                 call.set_value(value);
                 call.perform();
@@ -58,7 +58,7 @@ esphome:
             if (!esphome::global_preferences->sync())
               ESP_LOGE("ThresholdTest", "preferences sync failed");
             ESP_LOGI("ThresholdTest", "AFTER %.3f %.3f %.3f",
-                     id(room_target).state, id(nursery_heat_on_f).state, id(nursery_heat_off_f).state);
+                     id(room_target).state, id(nursery_on_offset).state, id(nursery_off_offset).state);
 host:
   mac_address: "00:11:22:33:44:57"
 logger:
@@ -123,12 +123,12 @@ def boot(program, prefdir, *, seed=None, command=None):
 
 def check_recovery(program, root):
     for label, seed, expected in (
-        ("equal", "72 71.8 71.8", ("72.000", "71.800", "71.800")),
-        ("inverted", "72 71.9 71.5", ("72.000", "71.900", "71.500")),
-        ("target below off", "71.0 71.4 71.8", ("71.000", "71.400", "71.800")),
-        ("NaN target", "nan 71.4 71.8", ("nan", "71.400", "71.800")),
-        ("NaN on", "72 nan 71.8", ("72.000", "nan", "71.800")),
-        ("NaN off", "72 71.4 nan", ("72.000", "71.400", "nan")),
+        ("equal", "72 0.3 0.3", ("72.000", "0.300", "0.300")),
+        ("inverted", "72 0.2 0.5", ("72.000", "0.200", "0.500")),
+        ("target below range", "59 0.7 0.3", ("59.000", "0.700", "0.300")),
+        ("NaN target", "nan 0.7 0.3", ("nan", "0.700", "0.300")),
+        ("NaN on", "72 nan 0.3", ("72.000", "nan", "0.300")),
+        ("NaN off", "72 0.7 nan", ("72.000", "0.700", "nan")),
         ("all NaN", "nan nan nan", ("nan", "nan", "nan")),
     ):
         prefs = root / label
@@ -136,26 +136,26 @@ def check_recovery(program, root):
         before, after, repaired = boot(program, prefs)
         if before != expected or after != DEFAULTS or not repaired:
             raise AssertionError(f"{label}: expected repair from {expected}, got {before}, {after}, {repaired}")
-        if boot(program, prefs) != (("72.000", "71.400", "71.800"), DEFAULTS, False):
+        if boot(program, prefs) != (("72.000", "0.700", "0.300"), DEFAULTS, False):
             raise AssertionError(f"{label}: repaired defaults did not survive a second boot")
         print(f"PASS {label}: corrected on boot and persisted")
 
 
 def check_controls(program, root):
-    boot(program, root, seed="72 71.4 71.8")
-    if boot(program, root) != (("72.000", "71.400", "71.800"), DEFAULTS, False):
+    boot(program, root, seed="72 0.7 0.3")
+    if boot(program, root) != (("72.000", "0.700", "0.300"), DEFAULTS, False):
         raise AssertionError("Valid restored thresholds were overwritten")
     print("PASS valid restored thresholds preserved")
 
     for label, command, expected in (
-        ("reject on == off", "n 71.8", (72, 71.4, 71.8)),
-        ("reject on above off", "n 72.5", (72, 71.4, 71.8)),
-        ("reject off == on", "f 71.4", (72, 71.4, 71.8)),
-        ("reject off above target", "f 72.5", (72, 71.4, 71.8)),
-        ("reject target below off", "t 71.0", (72, 71.4, 71.8)),
-        ("accept on", "n 71.0", (72, 71.0, 71.8)),
-        ("accept off", "f 72.0", (72, 71.4, 72.0)),
-        ("accept target", "t 73", (73, 71.4, 71.8)),
+        ("reject on == off", "n 0.3", (72, 0.7, 0.3)),
+        ("reject on below off", "n 0.2", (72, 0.7, 0.3)),
+        ("reject off == on", "f 0.7", (72, 0.7, 0.3)),
+        ("reject off above on", "f 0.8", (72, 0.7, 0.3)),
+        ("accept lower target", "t 71", (71, 0.7, 0.3)),
+        ("accept on", "n 1.0", (72, 1.0, 0.3)),
+        ("accept off", "f 0.5", (72, 0.7, 0.5)),
+        ("accept target", "t 73", (73, 0.7, 0.3)),
     ):
         prefs = root / label
         _, after, _ = boot(program, prefs, command=command)

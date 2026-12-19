@@ -19,7 +19,7 @@ struct Hub {
   bool accept = true;
   bool queue = true;
   bool armed = false;
-  int expected_heat = 71, expected_cool = 83;
+  int expected_heat = 68, expected_cool = 76;
   std::vector<std::pair<uint8_t, uint8_t>> requests;
 
   uint64_t monotonic_ms() const { return clock_ms; }
@@ -133,7 +133,7 @@ TEST(deadman_yaml_deadline_uses_receipt_time_after_wall_clock_steps_back) {
   CHECK(env.hub.requests.empty());
   env.hub.clock_ms++;
   env.tick();
-  const std::vector<std::pair<uint8_t, uint8_t>> baseline{{71, 83}};
+  const std::vector<std::pair<uint8_t, uint8_t>> baseline{{68, 76}};
   CHECK(env.hub.requests == baseline);
   CHECK(env.deadman_requested);
   CHECK(!env.deadman_fired);
@@ -151,12 +151,12 @@ TEST(deadman_yaml_refusal_then_confirmation_is_once_per_outage) {
   env.tick();
   CHECK_EQ(env.hub.requests.size(), 2);
   CHECK(env.deadman_requested);
-  env.hub.reply(71, 83, false);
+  env.hub.reply(68, 76, false);
   env.tick();
   CHECK_EQ(env.hub.requests.size(), 2);
   CHECK(!env.deadman_fired);
 
-  env.hub.reply(71, 83);
+  env.hub.reply(68, 76);
   env.tick();
   CHECK(env.deadman_fired && !env.deadman_requested);
   env.hub.armed = false;
@@ -187,7 +187,7 @@ TEST(deadman_yaml_no_op_does_not_create_a_pending_verification) {
   env.tick();
   CHECK_EQ(env.hub.requests.size(), 1);
   CHECK(!env.deadman_requested && !env.deadman_fired);
-  env.hub.reply(71, 83);
+  env.hub.reply(68, 76);
   env.tick();
   CHECK(!env.deadman_fired);
 }
@@ -196,7 +196,7 @@ TEST(deadman_yaml_new_heartbeat_rearms_after_a_settled_outage) {
   Controller env;
   env.expire_with_unsafe_pair();
   env.tick();
-  env.hub.reply(71, 83);
+  env.hub.reply(68, 76);
   env.tick();
   CHECK(env.deadman_fired);
 
@@ -231,12 +231,8 @@ TEST(deadman_yaml_disabled_or_safe_or_unknown_wall_leaves_setpoints_alone) {
   env.hub.clock_ms += HOUR_MS;
   env.tick();  // Empty wall cache
   CHECK(env.hub.requests.empty());
-  // Build 58: the wall pair the dead-man leaves alone is the
-  // parked pair (H-4, C+4) = (71, 83) from the manual numbers
-  // (75/79) — (68, 76) was the build 57 parked pair from the
-  // target and is no longer parked, so the dead-man would
-  // (correctly) rewrite it.
-  for (auto pair : {std::pair{uint8_t{71}, uint8_t{83}}}) {
+  // The parked target pair is already served; no new write is needed.
+  for (auto pair : {std::pair{uint8_t{68}, uint8_t{76}}}) {
     env.hub.reply(pair.first, pair.second);
     env.tick();
     CHECK(env.hub.requests.empty());
@@ -259,26 +255,23 @@ TEST(deadman_yaml_disabling_clears_pending_ownership) {
   env.automations_enabled = false;
   env.tick();
   CHECK(!env.deadman_requested && !env.deadman_fired);
-  env.hub.reply(71, 83);
+  env.hub.reply(68, 76);
   env.automations_enabled = true;
   env.tick();
   CHECK(!env.deadman_fired);
 }
-TEST(deadman_yaml_park_uses_manual_pair) {
-  // Was deadman_yaml_park_uses_target: the parked pair used
-  // to be (target-4, target+4). Build 58: it is (H-4, C+4) =
-  // (71, 83) from the manual numbers (75/79) — the target
-  // plays no part, so at target 70 the park is still (71, 83).
+TEST(deadman_yaml_park_uses_target) {
+  // A changed target shifts both parked bytes, independently of manual H/C.
   Controller env;
   env.room_target.state = 70;
-  env.hub.expected_heat = 71;
-  env.hub.expected_cool = 83;
+  env.hub.expected_heat = 66;
+  env.hub.expected_cool = 74;
   env.expire_with_unsafe_pair();
   env.tick();
-  const std::vector<std::pair<uint8_t, uint8_t>> baseline{{71, 83}};
+  const std::vector<std::pair<uint8_t, uint8_t>> baseline{{66, 74}};
   CHECK(env.hub.requests == baseline);
   CHECK(!env.deadman_fired);
-  env.hub.reply(71, 83);
+  env.hub.reply(66, 74);
   env.tick();
   CHECK(env.deadman_fired);
 }
