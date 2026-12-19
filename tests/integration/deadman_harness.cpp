@@ -19,7 +19,7 @@ struct Hub {
   bool accept = true;
   bool queue = true;
   bool armed = false;
-  int expected_heat = 68, expected_cool = 76;
+  int expected_heat = 68, expected_cool = 73;
   std::vector<std::pair<uint8_t, uint8_t>> requests;
 
   uint64_t monotonic_ms() const { return clock_ms; }
@@ -71,7 +71,8 @@ struct Controller {
   Hub *infinitesp_hub = &hub;
   Number ha_heartbeat{0}, deadman_hours{1}, room1_temp{21};
   Number room_target{72}, room_heat_on_f{71.4}, room_heat_off_f{71.6};
-  Number ion_heat_on_f{76}, ion_heat_off_f{68};
+  Number ion_heat_on_f{76}, ion_heat_off_f{68}, ion_idle_cool_f{73}, ion_call_cool_f{81};
+  bool steer_recovery_pending = false;
   // Build 57: the dead-man lambda reads the manual numbers for
   // the parked pair and invalidates the steering law's
   // written-pair tracker when it moves the wall pair. The
@@ -134,7 +135,7 @@ TEST(deadman_yaml_deadline_uses_receipt_time_after_wall_clock_steps_back) {
   CHECK(env.hub.requests.empty());
   env.hub.clock_ms++;
   env.tick();
-  const std::vector<std::pair<uint8_t, uint8_t>> baseline{{68, 76}};
+  const std::vector<std::pair<uint8_t, uint8_t>> baseline{{68, 73}};
   CHECK(env.hub.requests == baseline);
   CHECK(env.deadman_requested);
   CHECK(!env.deadman_fired);
@@ -152,12 +153,12 @@ TEST(deadman_yaml_refusal_then_confirmation_is_once_per_outage) {
   env.tick();
   CHECK_EQ(env.hub.requests.size(), 2);
   CHECK(env.deadman_requested);
-  env.hub.reply(68, 76, false);
+  env.hub.reply(68, 73, false);
   env.tick();
   CHECK_EQ(env.hub.requests.size(), 2);
   CHECK(!env.deadman_fired);
 
-  env.hub.reply(68, 76);
+  env.hub.reply(68, 73);
   env.tick();
   CHECK(env.deadman_fired && !env.deadman_requested);
   env.hub.armed = false;
@@ -188,7 +189,7 @@ TEST(deadman_yaml_no_op_does_not_create_a_pending_verification) {
   env.tick();
   CHECK_EQ(env.hub.requests.size(), 1);
   CHECK(!env.deadman_requested && !env.deadman_fired);
-  env.hub.reply(68, 76);
+  env.hub.reply(68, 73);
   env.tick();
   CHECK(!env.deadman_fired);
 }
@@ -197,7 +198,7 @@ TEST(deadman_yaml_new_heartbeat_rearms_after_a_settled_outage) {
   Controller env;
   env.expire_with_unsafe_pair();
   env.tick();
-  env.hub.reply(68, 76);
+  env.hub.reply(68, 73);
   env.tick();
   CHECK(env.deadman_fired);
 
@@ -233,7 +234,7 @@ TEST(deadman_yaml_disabled_or_safe_or_unknown_wall_leaves_setpoints_alone) {
   env.tick();  // Empty wall cache
   CHECK(env.hub.requests.empty());
   // The parked target pair is already served; no new write is needed.
-  for (auto pair : {std::pair{uint8_t{68}, uint8_t{76}}}) {
+  for (auto pair : {std::pair{uint8_t{68}, uint8_t{73}}}) {
     env.hub.reply(pair.first, pair.second);
     env.tick();
     CHECK(env.hub.requests.empty());
@@ -256,17 +257,18 @@ TEST(deadman_yaml_disabling_clears_pending_ownership) {
   env.automations_enabled = false;
   env.tick();
   CHECK(!env.deadman_requested && !env.deadman_fired);
-  env.hub.reply(68, 76);
+  env.hub.reply(68, 73);
   env.automations_enabled = true;
   env.tick();
   CHECK(!env.deadman_fired);
 }
-TEST(deadman_yaml_park_uses_configured_heat_off_and_target_cool) {
-  // The configured heat-off byte is independent of target; the cool side tracks target.
+TEST(deadman_yaml_park_uses_configured_heat_off_and_idle_cool) {
+  // The configured pair is independent of target.
   Controller env;
   env.room_target.state = 70;
   env.ion_heat_off_f.state = 65;
   env.hub.expected_heat = 65;
+  env.ion_idle_cool_f.state = 74;
   env.hub.expected_cool = 74;
   env.expire_with_unsafe_pair();
   env.tick();
@@ -276,6 +278,17 @@ TEST(deadman_yaml_park_uses_configured_heat_off_and_target_cool) {
   env.hub.reply(65, 74);
   env.tick();
   CHECK(env.deadman_fired);
+}
+
+TEST(deadman_yaml_pending_recovery_retains_ownership) {
+  Controller env;
+  env.expire_with_unsafe_pair();
+  env.steer_recovery_pending = true;
+  env.tick();
+  CHECK(env.hub.requests.empty());
+  env.steer_recovery_pending = false;
+  env.tick();
+  CHECK_EQ(env.hub.requests.size(), 1);
 }
 
 }  // namespace

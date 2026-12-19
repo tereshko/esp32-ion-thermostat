@@ -864,7 +864,7 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   bool write_activity_cool(uint8_t activity, uint8_t fahrenheit, bool deadband_exempt = false);
   bool write_activity_pair(uint8_t activity, uint8_t heat_f, uint8_t cool_f);
   bool write_activity_fan(uint8_t activity, uint8_t fan_mode);
-  bool write_steering_setpoints(int heat_f, int cool_f, bool deadband_exempt = false);
+  bool write_steering_setpoints(int heat_f, int cool_f, bool deadband_exempt = false, bool force = false);
   void cancel_steering_writes();
   bool steering_write_armed(int heat_f, int cool_f) const;
   // R2 read-back gates for the YAML adapters (thermostat.yaml).
@@ -1376,7 +1376,7 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // stamp + arm the post-write verification (next real 400A reply
   // is compared against the queued row in handle_reply_()).
   bool write_comfort_bytes_(uint8_t activity, int heat_f, int cool_f, int fan_mode,
-                            bool deadband_exempt = false, bool steering_owned = false);
+                            bool deadband_exempt = false, bool steering_owned = false, bool force = false);
   static constexpr uint32_t COMFORT_WRITE_MIN_INTERVAL_MS = 10000;   // global, all 400A writes
   static constexpr uint32_t BUS_HEALTH_MAX_REPLY_AGE_MS = 60000;     // thermostat must have answered a poll this recently
   static constexpr uint32_t EQUIP_STATE_MAX_AGE_MS = 120000;         // staleness ceiling for the passive equipment getters

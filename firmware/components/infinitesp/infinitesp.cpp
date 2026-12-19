@@ -3180,7 +3180,7 @@ void InfinitESPComponent::defer_manual_row_write_(uint16_t reg, const std::vecto
 //      the dead-man on the verification, not on the queue).
 // ============================================================
 bool InfinitESPComponent::write_comfort_bytes_(uint8_t activity, int heat_f, int cool_f, int fan_mode,
-                                                bool deadband_exempt, bool steering_owned) {
+                                                bool deadband_exempt, bool steering_owned, bool force) {
   static const char *const ACTIVITY_NAMES[COMFORT_ACTIVITY_COUNT] = {"home", "away", "sleep", "wake", "manual"};
   if (!sam_enabled()) {
     ESP_LOGW("InfinitESP", "400A write refused: SAM emulation disabled");
@@ -3245,7 +3245,12 @@ bool InfinitESPComponent::write_comfort_bytes_(uint8_t activity, int heat_f, int
   // with new_row — after the store the two are identical and the
   // mask would come out empty.
   uint8_t verify_mask = infinitesp_core::comfort_verify_mask(*row, new_row, activity);
-  if (!changed) {
+  if (force) {
+    if (heat_f >= 0) verify_mask |= infinitesp_core::kVerifyMaskHeat;
+    if (cool_f >= 0) verify_mask |= infinitesp_core::kVerifyMaskCool;
+    pair_changed = true;
+  }
+  if (!changed && !force) {
     ESP_LOGI("InfinitESP", "400A %s entry already holds the requested bytes — no write", ACTIVITY_NAMES[activity]);
     return true;
   }
@@ -3455,8 +3460,8 @@ bool InfinitESPComponent::write_activity_fan(uint8_t activity, uint8_t fan_mode)
 // The nursery law owns only its own writes, including read-back repeats.
 // Revoking ownership drops unsent frames and disarms already-sent retries.
 // Restore the real row if a removed frame populated the optimistic cache.
-bool InfinitESPComponent::write_steering_setpoints(int heat_f, int cool_f, bool deadband_exempt) {
-  return write_comfort_bytes_(4, heat_f, cool_f, -1, deadband_exempt, true);
+bool InfinitESPComponent::write_steering_setpoints(int heat_f, int cool_f, bool deadband_exempt, bool force) {
+  return write_comfort_bytes_(4, heat_f, cool_f, -1, deadband_exempt, true, force);
 }
 
 bool InfinitESPComponent::steering_write_armed(int heat_f, int cool_f) const {

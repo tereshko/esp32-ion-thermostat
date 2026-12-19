@@ -1559,6 +1559,8 @@ interval:
               // Supersede it even if the current wall pair equals the new intent.
               hub->cancel_steering_writes();
               id(steer_write_pending) = false;
+              id(steer_written_heat) = -1;
+              id(steer_written_cool) = -1;
               supersede = true;
             } else {
               id(steer_write_pending) = false;
@@ -1623,7 +1625,7 @@ interval:
           }
           // kWrite.
           const uint32_t sequence = hub->comfort_write_sequence();
-          if (hub->write_steering_setpoints(decision.heat_f, decision.cool_f) &&
+          if (hub->write_steering_setpoints(decision.heat_f, decision.cool_f, false, supersede) &&
               hub->comfort_write_sequence() != sequence) {
             id(steer_write_pending) = true;
             id(steer_written_heat) = decision.heat_f;

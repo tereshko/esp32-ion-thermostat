@@ -42,10 +42,13 @@ class SteeringYamlTest(unittest.TestCase):
             number, = [n for n in cfg["number"] if n.get("id") == name]
             self.assertEqual(number["restore_value"], "true")
             actions[name] = extract_set_action(number)
-        for label, marker in (("steering", 'const char *TAG = "steering";'),
+        for label, marker in (("steering", "auto publish_status"),
+                              ("recovery", "if (!id(steer_recovery_pending)) return;"),
                               ("sync", "for (int a = 0; a < 5; a++)")):
             actions[label], = [a["lambda"] for i in cfg["interval"] for a in i["then"]
                                if marker in a.get("lambda", "")]
+        steering_switch, = [switch for switch in cfg["switch"] if switch.get("id") == "steering_switch"]
+        actions["switch_off"] = steering_switch["turn_off_action"][0]["lambda"]
         with tempfile.TemporaryDirectory() as directory:
             build = Path(directory)
             for label, body in actions.items():

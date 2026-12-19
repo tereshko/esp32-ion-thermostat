@@ -148,6 +148,21 @@ class Hub : public esphome::infinitesp::InfinitESPComponent {
     cancel_steering_writes();
     expect("steering cancel preserves unrelated fan intent", comfort_verify_pending_ && pending_retransmits_.size() == 1);
   }
+  void test_forced_steering_reassert() {
+    comfort(0);
+    // A cancelled in-flight stop may land after the currently served row.
+    // Force a same-pair command and verify both bytes instead of a no-op.
+    expect("force reasserts already served pair", write_steering_setpoints(70, 76, false, true) &&
+           pending_retransmits_.size() == 1 && steering_write_armed(70, 76));
+    expect("forced verification covers both bytes", (comfort_verify_mask_ &
+           (infinitesp_core::kVerifyMaskHeat | infinitesp_core::kVerifyMaskCool)) ==
+           (infinitesp_core::kVerifyMaskHeat | infinitesp_core::kVerifyMaskCool));
+    quiet();
+    loop();
+    read(0x400A, comfort_verify_tx_seq_ + 1);
+    comfort(0);
+    expect("forced pair verified by actual reply", comfort_pair_verified(4, 70, 76));
+  }
   void test_steering_copied_pair() {
     comfort(0);
     expect("queued heat starts optimistic row", write_steering_setpoints(76, 81));
@@ -214,6 +229,9 @@ inline void run(esphome::uart::UARTComponent *uart) {
   Hub copied;
   copied.prepare(uart);
   copied.test_steering_copied_pair();
+  Hub forced;
+  forced.prepare(uart);
+  forced.test_forced_steering_reassert();
   ESP_LOGI("Round3Test", "round 3 complete");
 }
 }  // namespace round3_test
