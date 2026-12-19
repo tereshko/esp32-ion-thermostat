@@ -885,6 +885,19 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   bool comfort_pair_verified(uint8_t activity, uint8_t heat_f, uint8_t cool_f) const;
   bool comfort_fan_verified(uint8_t activity, uint8_t fan_mode) const;
   bool comfort_verify_armed_for(uint8_t activity, uint8_t heat_f, uint8_t cool_f) const;
+  // Build 59 (write-core bug A): the drop signal for the
+  // steering tick. comfort_verify_drop_seq() is bumped every
+  // time an armed 400A write is disarmed without confirmation
+  // (TX-drain drop, or a refused R2 repeat after a VERIFY
+  // MISMATCH); comfort_verify_dropped_pair() reports the pair
+  // that write held, and only when the write actually changed
+  // a setpoint byte — a dropped fan-only write must not
+  // invalidate the law's pair tracker. The tick consumes the
+  // sequence (keeps the last one it saw) and invalidates its
+  // "written" tracker only when the dropped pair IS the pair
+  // it believes it wrote.
+  uint32_t comfort_verify_drop_seq() const { return comfort_verify_dropped_seq_; }
+  bool comfort_verify_dropped_pair(uint8_t activity, int *heat, int *cool) const;
   // Read-back getters for any activity (row bytes from the poll
   // cache; -1 while the row is not cached yet).
   int get_activity_heat_f(uint8_t activity) const;
@@ -1346,8 +1359,12 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // disarm_verify_for_dropped_() clears a pending verification whose
   // queued frame the TX-time verdict dropped, so the next poll reply
   // cannot "verify" — or repeat — a write that never went out.
+  // note_comfort_verify_dropped_() records a disarmed 400A write
+  // (drain drop, or a refused R2 repeat after a mismatch) for the
+  // steering tick's drop signal (build 59, write-core bug A).
   void mark_verify_sent_(uint16_t reg_key, const std::vector<uint8_t> &payload);
   void disarm_verify_for_dropped_(uint16_t reg_key, const std::vector<uint8_t> &payload);
+  void note_comfort_verify_dropped_();
 
   // Cache-freshness ceiling for a write: the RMW base row must come from a
   // poll reply no older than this. A write-through update refreshes the row
@@ -1422,6 +1439,20 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   bool comfort_verify_last_ok_{false};            // that verification matched
   uint32_t comfort_verify_armed_seq_{0};          // arming counter, bumped on every arm
   uint32_t comfort_verify_done_seq_{0};           // arming the last completed verification judged
+  // Build 59 (write-core bug A): a queued 400A write the TX
+  // drain dropped (or whose R2 repeat was refused) disarms
+  // its verification — but the caller that queued it still
+  // believes it wrote the pair (write_activity_pair returns
+  // true at enqueue). The drop is recorded here — the pair
+  // the armed row held, the mask of the bytes it changed,
+  // and a sequence the tick consumes — so the steering tick
+  // can invalidate its "written" tracker and retry instead
+  // of waiting forever on a write that never went out.
+  uint32_t comfort_verify_dropped_seq_{0};  // bumped on every recorded drop (0 = none yet)
+  uint8_t comfort_dropped_activity_{0};
+  uint8_t comfort_dropped_mask_{0};  // kVerifyMask* bits of the bytes the dropped write changed
+  int comfort_dropped_heat_{-1};
+  int comfort_dropped_cool_{-1};
   uint32_t last_comfort_repeat_ms_{0};            // millis() of the last R2 repeat of this row (0 = never)
   static constexpr uint32_t VERIFY_REPEAT_MIN_INTERVAL_MS = 45000;  // at most one R2 repeat per row per 45 s
 

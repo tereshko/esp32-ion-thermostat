@@ -331,6 +331,18 @@ globals:
     type: int
     restore_value: false
     initial_value: '-1'
+  # Build 59 (write-core bug A): the last hub drop sequence
+  # the steering tick consumed. The hub bumps its sequence
+  # whenever an armed 400A write is disarmed without
+  # confirmation (TX-drain drop, or a refused R2 repeat); the
+  # tick compares it against this value, and only on a change
+  # checks whether the dropped pair is the pair it believes
+  # it wrote — then invalidates steer_written_* so the
+  # decision retries instead of waiting forever.
+  - id: steer_drop_seen_seq
+    type: int
+    restore_value: false
+    initial_value: '0'
   # --- Dead-man state (RAM only) ---
   - id: ha_heartbeat_received_ms
     type: uint64_t
@@ -1422,10 +1434,46 @@ interval:
           // a manual wall edit instead of overwriting it; a
           // refused write is retried, not adopted. See
           // infinitesp_core::steer_pair_decision.
+          //
+          // BUILD 59 (write-core bug A): a queued write the
+          // TX drain dropped (or whose R2 repeat was
+          // refused) reads as "written" to this tick —
+          // write_activity_pair returns true at enqueue —
+          // so the decision would wait on it forever. The
+          // hub records the drop; consume it here and
+          // invalidate the tracker when the dropped pair is
+          // the pair the law believes it wrote, so the
+          // decision below retries instead of waiting.
+          // A dropped fan-only write never reaches this
+          // branch: the hub's signal only fires for drops
+          // that changed a setpoint byte.
+          uint32_t drop_seq = id(infinitesp_hub).comfort_verify_drop_seq();
+          if ((int) drop_seq != id(steer_drop_seen_seq)) {
+            id(steer_drop_seen_seq) = (int) drop_seq;
+            int dh = -1, dc = -1;
+            if (id(infinitesp_hub).comfort_verify_dropped_pair(4, &dh, &dc) &&
+                dh == id(steer_written_heat) && dc == id(steer_written_cool)) {
+              ESP_LOGW(TAG, "law pair %d/%d dropped before TX - invalidated, will retry", dh, dc);
+              id(steer_written_heat) = -1;
+              id(steer_written_cool) = -1;
+            }
+          }
+          // The parked pair, for the adopt gate: a row at or
+          // below its heat byte (heat call) is a stop, never
+          // an adoption. write_in_flight: the hub's
+          // verification has not judged the law's last write
+          // yet — while true, a moved row is not adopted.
+          auto parked_pr = id(infinitesp_hub).steer_pair(infinitesp_core::kSteerIdle, target, mh, mc);
+          bool write_in_flight =
+              id(steer_written_heat) >= 0 && id(steer_written_cool) >= 0 &&
+              id(infinitesp_hub).comfort_verify_pending() &&
+              id(infinitesp_hub).comfort_verify_armed_for(
+                  4, (uint8_t) id(steer_written_heat), (uint8_t) id(steer_written_cool));
           auto decision = infinitesp_core::steer_pair_decision(
               state, prev_state, manual_changed, steer_pr,
               std::pair<int, int>{id(steer_written_heat), id(steer_written_cool)},
-              std::pair<int, int>{stored_heat, stored_cool}, prev_cached, mh, mc);
+              std::pair<int, int>{stored_heat, stored_cool}, prev_cached, mh, mc, parked_pr,
+              write_in_flight);
           if (decision.action == infinitesp_core::SteerPairAction::kNothing) {
             // Steady state: the pair is where the law wants
             // it, or the wall already holds the owner's pair.
@@ -1442,10 +1490,25 @@ interval:
             // manual numbers (publish + persist to flash) so
             // HA shows what the wall actually holds and the
             // next tick treats it as the owner's pair — never
-            // overwrite it. The prev trackers already hold
-            // the pre-adopt numbers, so the next tick sees
+            // overwrite the NUMBERS. The prev trackers already
+            // hold the pre-adopt numbers, so the next tick sees
             // the adopted pair as the manual pair, not as a
             // change to write.
+            //
+            // Build 59 (adopt-then-park): "never overwrite
+            // it" is about the numbers, not the wall ROW.
+            // While the law is idle the row is the law's
+            // output, and the next tick writes the parked
+            // pair built from the NEW numbers over the
+            // just-adopted row — that write is correct: the
+            // adopted heat byte sits above the corridor, so
+            // leaving it on the wall would keep the furnace
+            // calling while the law is idle. While calling,
+            // the row is preserved: the call pair equals the
+            // adopted pair, so the next tick writes nothing.
+            // The adopt deliberately does NOT touch
+            // steer_written_*: the retry rule is what parks
+            // the wall with the new numbers.
             float ah = (float) decision.heat_f;
             float ac = (float) decision.cool_f;
             auto h_pref = id(manual_heat_setpoint).make_entity_preference<float>();
@@ -1457,7 +1520,11 @@ interval:
             id(steer_prev_manual_heat) = ah;
             id(steer_prev_manual_cool) = ac;
             id(steer_last_logged_reason) = -1;
-            ESP_LOGI(TAG, "wall manual pair heat %d cool %d adopted - not overwritten",
+            // Build 59: an adoption rewrites the owner's
+            // manual numbers in flash — log it at WARN, not
+            // INFO, so a bad adoption is visible in the log
+            // ring instead of buried in routine lines.
+            ESP_LOGW(TAG, "wall manual pair heat %d cool %d adopted - not overwritten",
                      decision.heat_f, decision.cool_f);
             publish_status();
             return;

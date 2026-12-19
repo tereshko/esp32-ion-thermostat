@@ -1655,6 +1655,12 @@ void InfinitESPComponent::handle_reply_(bool own_poll_matched, uint32_t poll_tx_
                    comfort_verify_activity_, infinitesp_core::row_validation_reason(repeat_valid));
           comfort_verify_pending_ = false;
           comfort_verify_sent_ = false;
+          // Build 59 (write-core bug A): a refused repeat
+          // strands the write exactly like a TX drop — the
+          // wall never got the bytes, so record it for the
+          // steering tick's drop signal (retry), not just
+          // disarm it.
+          note_comfort_verify_dropped_();
         } else if (queue_verify_repeat_(comfort_reg_for_zone(1), repeat_row, last_comfort_repeat_ms_)) {
           store_register_(ADDR_THERMOSTAT, comfort_reg_for_zone(1), repeat_row, false);
           last_comfort_write_ms_ = millis();
@@ -3480,6 +3486,11 @@ void InfinitESPComponent::disarm_verify_for_dropped_(uint16_t reg_key,
   if (reg_key == comfort_reg_for_zone(1) && comfort_verify_pending_ && row == comfort_verify_row_) {
     comfort_verify_pending_ = false;
     comfort_verify_sent_ = false;
+    // Build 59 (write-core bug A): record the drop so the
+    // steering tick can invalidate its "written" tracker and
+    // retry — a queued write the drain dropped must not read
+    // as "written" to its caller forever.
+    note_comfort_verify_dropped_();
     ESP_LOGW("InfinitESP", "400A verification disarmed: the queued write was dropped before TX");
   }
   if (reg_key == REG_TSTAT_SYSCTRL && sysctrl_verify_pending_ && row == sysctrl_verify_row_) {
@@ -3539,6 +3550,33 @@ bool InfinitESPComponent::comfort_verify_armed_for(uint8_t activity, uint8_t hea
     return false;
   return infinitesp_core::comfort_heat_f(comfort_verify_row_, activity) == (int) heat_f &&
          infinitesp_core::comfort_cool_f(comfort_verify_row_, activity) == (int) cool_f;
+}
+
+// Build 59 (write-core bug A): the drop signal for the
+// steering tick. Only a drop that actually changed a
+// setpoint byte counts — a dropped fan-only write leaves
+// the pair untouched, so it must not invalidate the law's
+// "written" tracker. The pair is read off the armed row,
+// not off the dropped frame: the drain may drop a
+// superseded frame whose bytes are not the armed row, and
+// only the armed write's loss matters to its caller.
+bool InfinitESPComponent::comfort_verify_dropped_pair(uint8_t activity, int *heat, int *cool) const {
+  if (comfort_verify_dropped_seq_ == 0 || comfort_dropped_activity_ != activity ||
+      !(comfort_dropped_mask_ & (infinitesp_core::kVerifyMaskHeat | infinitesp_core::kVerifyMaskCool)))
+    return false;
+  if (heat != nullptr)
+    *heat = comfort_dropped_heat_;
+  if (cool != nullptr)
+    *cool = comfort_dropped_cool_;
+  return true;
+}
+
+void InfinitESPComponent::note_comfort_verify_dropped_() {
+  comfort_verify_dropped_seq_++;
+  comfort_dropped_activity_ = comfort_verify_activity_;
+  comfort_dropped_mask_ = comfort_verify_mask_;
+  comfort_dropped_heat_ = infinitesp_core::comfort_heat_f(comfort_verify_row_, comfort_verify_activity_);
+  comfort_dropped_cool_ = infinitesp_core::comfort_cool_f(comfort_verify_row_, comfort_verify_activity_);
 }
 
 int InfinitESPComponent::get_activity_heat_f(uint8_t activity) const {
