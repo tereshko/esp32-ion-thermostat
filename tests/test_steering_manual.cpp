@@ -1,12 +1,4 @@
-// Nursery steering law (D12) — absolute thresholds, build 57.
-// The owner sets three absolute temperatures: target 72, heat
-// starts at 71.4, stops at 71.8; cool mirrors to 72.6 / 72.2.
-// D = 4 is a constant: the idle (parked) pair is (H-4, C+4)
-// — the owner's manual pair moved 4 F, not the target (build
-// 58; build 57 parked at target-4/target+4). The CALL pair is
-// the owner's manual pair (H, C) from the Manual Heat/Cool
-// numbers — build 57, owner order 2026-12-18: the law decides
-// WHEN to call/stop, the manual pair decides WHAT is written.
+// Classic steering law with verified wall-edit ownership (build 60).
 #include <cmath>
 
 #include "framework.h"
@@ -15,58 +7,48 @@
 using namespace infinitesp_core;
 
 TEST(manual_thresholds_owner_examples) {
-  // Owner's numbers, target 72: heat on 71.4 / off 71.8,
-  // manual pair 75 / 79. A full cycle: idle -> heat -> idle
-  // -> cool -> idle, with the pair the law writes at each
-  // step. The call pair is the manual pair at every step;
-  // idle is the parked pair (H-4, C+4) = (71, 83).
+  // One complete heat and cool cycle with an alternate offset pair.
   const float t = 72.0f, on = 71.4f, off = 71.8f;
   int s = kSteerIdle;
-  s = steer_next_state(s, 72.0f, t, on, off, 0, 0, 68, 75.0f, 79.0f);
+  s = steer_next_state(s, 72.0f, t, on, off, 0, 0, 68);
   CHECK_EQ(s, kSteerIdle);
-  CHECK(steer_pair(s, t, 75.0f, 79.0f) == std::make_pair(71, 83));
-  s = steer_next_state(s, 71.4f, t, on, off, 0, 0, 68, 75.0f, 79.0f);
+  CHECK(steer_pair(s, t) == std::make_pair(68, 76));
+  s = steer_next_state(s, 71.4f, t, on, off, 0, 0, 68);
   CHECK_EQ(s, kSteerHeat);
-  CHECK(steer_pair(s, t, 75.0f, 79.0f) == std::make_pair(75, 79));
-  s = steer_next_state(s, 71.8f, t, on, off, 0, 0, 68, 75.0f, 79.0f);
+  CHECK(steer_pair(s, t) == std::make_pair(73, 76));
+  s = steer_next_state(s, 71.8f, t, on, off, 0, 0, 68);
   CHECK_EQ(s, kSteerIdle);
-  CHECK(steer_pair(s, t, 75.0f, 79.0f) == std::make_pair(71, 83));
-  s = steer_next_state(s, 72.6f, t, on, off, 0, 0, 68, 75.0f, 79.0f);
+  CHECK(steer_pair(s, t) == std::make_pair(68, 76));
+  s = steer_next_state(s, 72.6f, t, on, off, 0, 0, 68);
   CHECK_EQ(s, kSteerCool);
-  CHECK(steer_pair(s, t, 75.0f, 79.0f) == std::make_pair(75, 79));
-  s = steer_next_state(s, 72.2f, t, on, off, 0, 0, 68, 75.0f, 79.0f);
+  CHECK(steer_pair(s, t) == std::make_pair(68, 71));
+  s = steer_next_state(s, 72.2f, t, on, off, 0, 0, 68);
   CHECK_EQ(s, kSteerIdle);
-  CHECK(steer_pair(s, t, 75.0f, 79.0f) == std::make_pair(71, 83));
+  CHECK(steer_pair(s, t) == std::make_pair(68, 76));
 }
 
 TEST(manual_thresholds_adoption_and_unconditional_new_call) {
   const float t = 72.0f, on = 71.4f, off = 71.8f;
-  // Blower tail adopts a heat call when the stored byte is
-  // above target - 2 (70) AND above the parked heat byte —
-  // build 58: the parked pair is (H-4, C+4) = (71, 83), so
-  // the parked byte itself (71) does NOT adopt. A blower tail
-  // after a stop (stored = 71) cannot re-adopt the stop it
-  // just left; the stored byte has to beat 71. The sensor sits
-  // between the start and stop thresholds, so only adoption
-  // can start the call here.
-  CHECK_EQ(steer_next_state(kSteerIdle, 71.5f, t, on, off, 0, 800, 72, 75.0f, 79.0f), kSteerHeat);
-  CHECK_EQ(steer_next_state(kSteerIdle, 71.5f, t, on, off, 0, 800, 71, 75.0f, 79.0f), kSteerIdle);
-  CHECK_EQ(steer_next_state(kSteerIdle, 71.5f, t, on, off, 0, 800, 70, 75.0f, 79.0f), kSteerIdle);
+  // At target 72 the classic adoption boundary is stored heat > 70.
+  // The sensor lies inside the hysteresis band; the parked byte cannot adopt.
+  CHECK_EQ(steer_next_state(kSteerIdle, 71.5f, t, on, off, 0, 800, 72), kSteerHeat);
+  CHECK_EQ(steer_next_state(kSteerIdle, 71.5f, t, on, off, 0, 800, 71), kSteerHeat);
+  CHECK_EQ(steer_next_state(kSteerIdle, 71.5f, t, on, off, 0, 800, 70), kSteerIdle);
   // A colder sensor starts a call on its own, no adoption needed.
-  CHECK_EQ(steer_next_state(kSteerIdle, 71.0f, t, on, off, 0, 800, 70, 75.0f, 79.0f), kSteerHeat);
+  CHECK_EQ(steer_next_state(kSteerIdle, 71.0f, t, on, off, 0, 800, 70), kSteerHeat);
   // Compressor adopts a cool call between the stop and start
   // thresholds (72.2..72.6); without the compressor there is
   // no call there.
-  CHECK_EQ(steer_next_state(kSteerIdle, 72.4f, t, on, off, 1, -1, 68, 75.0f, 79.0f), kSteerCool);
-  CHECK_EQ(steer_next_state(kSteerIdle, 72.4f, t, on, off, 0, -1, 68, 75.0f, 79.0f), kSteerIdle);
+  CHECK_EQ(steer_next_state(kSteerIdle, 72.4f, t, on, off, 1, -1, 68), kSteerCool);
+  CHECK_EQ(steer_next_state(kSteerIdle, 72.4f, t, on, off, 0, -1, 68), kSteerIdle);
 }
 
 TEST(manual_thresholds_cool_mirror_is_independent) {
   const float t = 72.0f, on = 71.4f, off = 71.8f;
-  CHECK_EQ(steer_next_state(kSteerIdle, 72.0f, t, on, off, -1, -1, 68, 75.0f, 79.0f), kSteerIdle);
-  CHECK_EQ(steer_next_state(kSteerIdle, 72.7f, t, on, off, -1, -1, 68, 75.0f, 79.0f), kSteerCool);
-  CHECK_EQ(steer_next_state(kSteerCool, 72.1f, t, on, off, -1, -1, 68, 75.0f, 79.0f), kSteerIdle);
-  CHECK(steer_pair(kSteerCool, t, 75.0f, 79.0f) == std::make_pair(75, 79));
+  CHECK_EQ(steer_next_state(kSteerIdle, 72.0f, t, on, off, -1, -1, 68), kSteerIdle);
+  CHECK_EQ(steer_next_state(kSteerIdle, 72.7f, t, on, off, -1, -1, 68), kSteerCool);
+  CHECK_EQ(steer_next_state(kSteerCool, 72.1f, t, on, off, -1, -1, 68), kSteerIdle);
+  CHECK(steer_pair(kSteerCool, t) == std::make_pair(68, 71));
 }
 
 TEST(manual_thresholds_reject_invalid_triple) {
@@ -78,35 +60,31 @@ TEST(manual_thresholds_reject_invalid_triple) {
   CHECK(!steer_thresholds_valid(72, 71.4f, INFINITY));
   // An invalid triple freezes the state machine: no transition
   // in either direction, whatever the sensor reads.
-  CHECK_EQ(steer_next_state(kSteerIdle, 60, 72, 71.8f, 71.4f, 0, 0, 68, 75.0f, 79.0f), kSteerIdle);
-  CHECK_EQ(steer_next_state(kSteerHeat, 90, 72, 71.8f, 71.4f, 0, 0, 68, 75.0f, 79.0f), kSteerHeat);
-  CHECK_EQ(steer_next_state(kSteerCool, 60, 72, 71.8f, 71.4f, 0, 0, 68, 75.0f, 79.0f), kSteerCool);
+  CHECK_EQ(steer_next_state(kSteerIdle, 60, 72, 71.8f, 71.4f, 0, 0, 68), kSteerIdle);
+  CHECK_EQ(steer_next_state(kSteerHeat, 90, 72, 71.8f, 71.4f, 0, 0, 68), kSteerHeat);
+  CHECK_EQ(steer_next_state(kSteerCool, 60, 72, 71.8f, 71.4f, 0, 0, 68), kSteerCool);
   CHECK(steer_status_text(SteerSensorReason::kInvalidThresholds, 10) == "invalid thresholds");
 }
 
 TEST(manual_thresholds_drop_is_four_and_parking_invariant) {
-  // D is a constant 4: the idle pair is (H-4, C+4) — the
-  // parked pair is built from the manual numbers (build 58),
-  // not from the target. The target computes no pair at all
-  // anymore; it only sets the thresholds.
+  // Parking is target±4 and must never cause blower-tail adoption.
   CHECK_EQ(kSteerStopDrop, 4.0f);
-  CHECK(steer_pair(kSteerIdle, 72, 75.0f, 79.0f) == std::make_pair(71, 83));
-  CHECK(steer_pair(kSteerHeat, 72, 75.0f, 79.0f) == std::make_pair(75, 79));
-  CHECK(steer_pair(kSteerCool, 72, 75.0f, 79.0f) == std::make_pair(75, 79));
+  CHECK(steer_pair(kSteerIdle, 72) == std::make_pair(68, 76));
+  CHECK(steer_pair(kSteerHeat, 72) == std::make_pair(73, 76));
+  CHECK(steer_pair(kSteerCool, 72) == std::make_pair(68, 71));
   for (int t = 54; t <= 85; t++) {
     for (int s : {kSteerIdle, kSteerHeat, kSteerCool}) {
-      auto pair = steer_pair(s, (float) t, 75.0f, 79.0f);
+      auto pair = steer_pair(s, (float) t);
       CHECK(comfort_pair_ok(pair.first, pair.second));
     }
     // A heat call below its start threshold never starts from
     // the parked pair alone: the sensor sits between the start
-    // and stop thresholds, and the parked (idle) heat byte is
-    // H-4 = 71 — the stored byte EQUALS the parked heat, so
+    // and stop thresholds, and the stored byte EQUALS the parked heat, so
     // the strict "stored > parked_heat" adoption guard fails
     // and adoption cannot fire either.
-    auto parked = steer_pair(kSteerIdle, (float) t, 75.0f, 79.0f);
+    auto parked = steer_pair(kSteerIdle, (float) t);
     CHECK_EQ(steer_next_state(kSteerIdle, (float) t - 0.5f, (float) t, (float) t - 0.6f,
-                              (float) t - 0.2f, 0, 800, parked.first, 75.0f, 79.0f),
+                              (float) t - 0.2f, 0, 800, parked.first),
              kSteerIdle);
   }
 }
@@ -134,28 +112,16 @@ TEST(manual_thresholds_reset_uses_target) {
   CHECK_EQ(nan.cool_f, 75);
 }
 
-TEST(manual_thresholds_clamp_preserves_the_other_limit) {
-  // Idle clamps (build 58): the idle pair is (H-4, C+4),
-  // clamped into the 50..99 wall range — the clamps now work
-  // on the manual numbers, the target plays no part.
-  CHECK(steer_pair(kSteerIdle, 72, 85.0f, 99.0f) == std::make_pair(81, 99));
-  CHECK(steer_pair(kSteerIdle, 72, 40.0f, 60.0f) == std::make_pair(50, 64));
-  // A call pair is the manual pair, never clamped by the
-  // target: it is the owner's pair, and the guard on the
-  // numbers (not the pair builder) is what keeps it valid.
-  CHECK(steer_pair(kSteerHeat, 98, 75.0f, 79.0f) == std::make_pair(75, 79));
-  CHECK(steer_pair(kSteerCool, 51, 75.0f, 79.0f) == std::make_pair(75, 79));
-  // Half-degree manual numbers round to the nearest whole
-  // degree the wall row holds.
-  CHECK(steer_pair(kSteerHeat, 72, 75.5f, 79.5f) == std::make_pair(76, 80));
-  // An invalid manual pair refuses EVERY state with (-1, -1),
-  // idle included (build 58: the parked pair is built from
-  // the manual numbers, so with no valid manual pair there is
-  // nothing to park with). In practice the yaml on_boot repair
-  // and the number guards keep H/C valid.
-  CHECK(steer_pair(kSteerHeat, 72, 75.0f, 77.0f) == std::make_pair(-1, -1));
-  CHECK(steer_pair(kSteerCool, 72, 75.0f, 77.0f) == std::make_pair(-1, -1));
-  CHECK(steer_pair(kSteerIdle, 72, 75.0f, 77.0f) == std::make_pair(-1, -1));
+TEST(classic_thresholds_clamp_and_invalid_target) {
+  CHECK(steer_pair(kSteerIdle, 99) == std::make_pair(96, 99));
+  CHECK(steer_pair(kSteerIdle, 40) == std::make_pair(50, 53));
+  CHECK(steer_pair(kSteerHeat, 98) == std::make_pair(96, 99));
+  CHECK(steer_pair(kSteerCool, 51) == std::make_pair(50, 53));
+  CHECK(steer_pair(kSteerHeat, 72.5f) == std::make_pair(74, 77));
+  for (int state : {kSteerHeat, kSteerCool, kSteerIdle}) {
+    CHECK(steer_pair(state, NAN) == std::make_pair(-1, -1));
+    CHECK(steer_pair(state, 100) == std::make_pair(-1, -1));
+  }
 }
 
 TEST(manual_pair_valid_guard) {
@@ -182,32 +148,23 @@ TEST(manual_pair_valid_guard) {
   CHECK(!steer_manual_pair_valid(75.0f, INFINITY));
 }
 
-TEST(manual_pair_call_is_owner_pair) {
-  // Build 57, owner order: the call pair is exactly the manual
-  // pair he set — heat and cool alike — at any target.
-  CHECK(steer_pair(kSteerHeat, 72, 75.0f, 79.0f) == std::make_pair(75, 79));
-  CHECK(steer_pair(kSteerCool, 72, 75.0f, 79.0f) == std::make_pair(75, 79));
-  CHECK(steer_pair(kSteerHeat, 68, 75.0f, 79.0f) == std::make_pair(75, 79));
-  CHECK(steer_pair(kSteerCool, 80, 75.0f, 79.0f) == std::make_pair(75, 79));
-  // Any valid pair he sets becomes the call pair.
-  CHECK(steer_pair(kSteerHeat, 72, 70.0f, 80.0f) == std::make_pair(70, 80));
-  CHECK(steer_pair(kSteerCool, 72, 70.0f, 80.0f) == std::make_pair(70, 80));
-  CHECK(steer_pair(kSteerHeat, 72, 40.0f, 60.0f) == std::make_pair(40, 60));
-  CHECK(steer_pair(kSteerHeat, 72, 85.0f, 99.0f) == std::make_pair(85, 99));
-  // The 2026-12-18 night case: target 72, corridor 73, the
-  // computed build 56 call pair (73, 76) equalled the corridor
-  // and never called. The manual pair (75, 79) sits above it.
-  CHECK(steer_pair(kSteerHeat, 72, 75.0f, 79.0f).first > 73);
-  // A non-finite target refuses a call, whatever the pair.
-  CHECK(steer_pair(kSteerHeat, NAN, 75.0f, 79.0f) == std::make_pair(-1, -1));
-  CHECK(steer_pair(kSteerIdle, NAN, 75.0f, 79.0f) == std::make_pair(-1, -1));
+TEST(classic_pair_table_changes_with_target_and_state) {
+  CHECK(steer_pair(kSteerHeat, 72) == std::make_pair(73, 76));
+  CHECK(steer_pair(kSteerCool, 72) == std::make_pair(68, 71));
+  CHECK(steer_pair(kSteerHeat, 68) == std::make_pair(69, 72));
+  CHECK(steer_pair(kSteerCool, 80) == std::make_pair(76, 79));
+  CHECK(steer_pair(kSteerIdle, 72) == std::make_pair(68, 76));
+  CHECK(steer_pair(kSteerIdle, 68) == std::make_pair(64, 72));
+  CHECK(steer_pair(kSteerHeat, 73) == std::make_pair(74, 77));
+  CHECK(steer_pair(kSteerCool, 73) == std::make_pair(69, 72));
+  CHECK(steer_pair(kSteerHeat, NAN) == std::make_pair(-1, -1));
+  CHECK(steer_pair(kSteerIdle, NAN) == std::make_pair(-1, -1));
 }
 
 TEST(manual_pair_decision_steady_state_writes_nothing) {
   // The pair the law wants is already on the wall: nothing to
   // do, whatever the trackers say.
-  auto d = steer_pair_decision(kSteerHeat, kSteerHeat, false, {75, 79}, {75, 79}, {75, 79}, {75, 79},
-                               75.0f, 79.0f);
+  auto d = steer_pair_decision(kSteerHeat, kSteerHeat, {75, 79}, {75, 79}, {75, 79}, {75, 79});
   CHECK_EQ((int) d.action, (int) SteerPairAction::kNothing);
   // The wall already holds the parked pair while the law is
   // idle: steady state, not a divergence — nothing to do.
@@ -219,16 +176,14 @@ TEST(manual_pair_decision_steady_state_writes_nothing) {
   // pair and the "wall holds the owner's pair" rule returned
   // kNothing forever. The refused-write case has its own test
   // below, and the dropped-frame case another one.)
-  d = steer_pair_decision(kSteerIdle, kSteerIdle, false, {71, 83}, {71, 83}, {71, 83}, {71, 83},
-                          75.0f, 79.0f);
+  d = steer_pair_decision(kSteerIdle, kSteerIdle, {71, 83}, {71, 83}, {71, 83}, {71, 83});
   CHECK_EQ((int) d.action, (int) SteerPairAction::kNothing);
 }
 
 TEST(manual_pair_decision_state_change_writes) {
   // Idle -> heat: the law's pair changes, so it is written,
   // even though the wall row has not moved.
-  auto d = steer_pair_decision(kSteerHeat, kSteerIdle, false, {75, 79}, {71, 83}, {71, 83}, {71, 83},
-                               75.0f, 79.0f);
+  auto d = steer_pair_decision(kSteerHeat, kSteerIdle, {75, 79}, {71, 83}, {71, 83}, {71, 83});
   CHECK_EQ((int) d.action, (int) SteerPairAction::kWrite);
   CHECK_EQ(d.heat_f, 75);
   CHECK_EQ(d.cool_f, 79);
@@ -237,55 +192,42 @@ TEST(manual_pair_decision_state_change_writes) {
   // the wall would keep the furnace running on the corridor
   // sensor — the stop has to land (D12). The state change
   // outranks the "wall holds the owner's pair" rule.
-  d = steer_pair_decision(kSteerIdle, kSteerHeat, false, {71, 83}, {75, 79}, {75, 79}, {75, 79},
-                          75.0f, 79.0f);
+  d = steer_pair_decision(kSteerIdle, kSteerHeat, {71, 83}, {75, 79}, {75, 79}, {75, 79});
   CHECK_EQ((int) d.action, (int) SteerPairAction::kWrite);
   CHECK_EQ(d.heat_f, 71);
   CHECK_EQ(d.cool_f, 83);
   // Heat -> idle when the wall already holds the parked pair
   // (the owner set it by hand mid-call): nothing to write.
-  d = steer_pair_decision(kSteerIdle, kSteerHeat, false, {71, 83}, {75, 79}, {71, 83}, {75, 79},
-                          75.0f, 79.0f);
+  d = steer_pair_decision(kSteerIdle, kSteerHeat, {71, 83}, {75, 79}, {71, 83}, {75, 79});
   CHECK_EQ((int) d.action, (int) SteerPairAction::kNothing);
   // First tick after boot: nothing was ever written, so the
   // law's pair is written even with no state change.
-  d = steer_pair_decision(kSteerIdle, -1, false, {71, 83}, {-1, -1}, {73, 76}, {-1, -1},
-                          75.0f, 79.0f);
+  d = steer_pair_decision(kSteerIdle, -1, {71, 83}, {-1, -1}, {73, 76}, {-1, -1});
   CHECK_EQ((int) d.action, (int) SteerPairAction::kWrite);
   CHECK_EQ(d.heat_f, 71);
   CHECK_EQ(d.cool_f, 83);
 }
 
-TEST(manual_pair_decision_manual_change_while_calling_writes) {
-  // The owner raises the manual pair in HA while the law is
-  // calling: the new pair is written at once.
-  auto d = steer_pair_decision(kSteerHeat, kSteerHeat, true, {77, 79}, {75, 79}, {75, 79}, {75, 79},
-                               77.0f, 79.0f);
+TEST(classic_pair_decision_target_change_while_calling_writes) {
+  // A changed computed pair in the same calling state is written.
+  auto d = steer_pair_decision(kSteerHeat, kSteerHeat, {77, 79}, {75, 79}, {75, 79}, {75, 79});
   CHECK_EQ((int) d.action, (int) SteerPairAction::kWrite);
   CHECK_EQ(d.heat_f, 77);
   CHECK_EQ(d.cool_f, 79);
 }
 
-TEST(manual_pair_decision_manual_change_while_idle_keeps_wall) {
-  // The owner changes the manual numbers in HA while the law
-  // is idle: the wall keeps the valid pair it holds, the new
-  // numbers are remembered for the next call. No write — and
-  // no adopt: adopting the OLD pair on the wall would clobber
-  // the numbers he just set.
-  auto d = steer_pair_decision(kSteerIdle, kSteerIdle, true, {71, 83}, {71, 83}, {75, 79}, {75, 79},
-                               77.0f, 79.0f);
+TEST(classic_pair_decision_acknowledged_wall_edit_until_transition) {
+  // An acknowledged wall edit remains steady until the law changes.
+  auto d = steer_pair_decision(kSteerIdle, kSteerIdle, {71, 83}, {71, 83}, {75, 79}, {75, 79});
   CHECK_EQ((int) d.action, (int) SteerPairAction::kNothing);
   // The tick after: the change is no longer new, the wall row
   // has not moved, the law already wrote the idle pair — the
   // wall still keeps the owner's pair. This is the tick that
   // used to re-assert the idle pair over the wall.
-  d = steer_pair_decision(kSteerIdle, kSteerIdle, false, {71, 83}, {71, 83}, {75, 79}, {75, 79},
-                          77.0f, 79.0f);
+  d = steer_pair_decision(kSteerIdle, kSteerIdle, {71, 83}, {71, 83}, {75, 79}, {75, 79});
   CHECK_EQ((int) d.action, (int) SteerPairAction::kNothing);
-  // And when the sensor finally calls heat, the NEW pair goes
-  // out — not the old one the wall still holds.
-  d = steer_pair_decision(kSteerHeat, kSteerIdle, false, {77, 79}, {71, 83}, {75, 79}, {75, 79},
-                          77.0f, 79.0f);
+  // The next call uses the new computed pair.
+  d = steer_pair_decision(kSteerHeat, kSteerIdle, {77, 79}, {71, 83}, {75, 79}, {75, 79});
   CHECK_EQ((int) d.action, (int) SteerPairAction::kWrite);
   CHECK_EQ(d.heat_f, 77);
   CHECK_EQ(d.cool_f, 79);
@@ -300,22 +242,19 @@ TEST(manual_pair_decision_wall_edit_is_adopted_not_overwritten) {
   // manual numbers and never overwrites it. (The edited pair
   // must itself be valid: 77/79 would break the 3 F gap, so
   // the owner raised it to 77/80 here.)
-  auto d = steer_pair_decision(kSteerHeat, kSteerHeat, false, {75, 79}, {75, 79}, {77, 80}, {75, 79},
-                               75.0f, 79.0f);
+  auto d = steer_pair_decision(kSteerHeat, kSteerHeat, {75, 79}, {75, 79}, {77, 80}, {75, 79});
   CHECK_EQ((int) d.action, (int) SteerPairAction::kAdopt);
   CHECK_EQ(d.heat_f, 77);
   CHECK_EQ(d.cool_f, 80);
   // Same while idle: the law wrote the parked pair, the owner
   // edited the wall to his pair — adopted, not overwritten.
-  d = steer_pair_decision(kSteerIdle, kSteerIdle, false, {71, 83}, {71, 83}, {75, 79}, {71, 83},
-                          73.0f, 76.0f);
+  d = steer_pair_decision(kSteerIdle, kSteerIdle, {71, 83}, {71, 83}, {75, 79}, {71, 83});
   CHECK_EQ((int) d.action, (int) SteerPairAction::kAdopt);
   CHECK_EQ(d.heat_f, 75);
   CHECK_EQ(d.cool_f, 79);
   // The tick after adoption: the manual numbers now equal the
   // wall pair, so the law sees steady state.
-  d = steer_pair_decision(kSteerIdle, kSteerIdle, false, {71, 83}, {71, 83}, {75, 79}, {75, 79},
-                          75.0f, 79.0f);
+  d = steer_pair_decision(kSteerIdle, kSteerIdle, {71, 83}, {71, 83}, {75, 79}, {75, 79});
   CHECK_EQ((int) d.action, (int) SteerPairAction::kNothing);
 }
 
@@ -323,8 +262,7 @@ TEST(manual_pair_decision_garbage_wall_pair_is_reasserted) {
   // The wall row moved, but to a pair the manual numbers
   // cannot represent (deadband broken): adopting it would
   // bless garbage, so the law re-asserts its own pair.
-  auto d = steer_pair_decision(kSteerIdle, kSteerIdle, false, {71, 83}, {71, 83}, {70, 71}, {71, 83},
-                               75.0f, 79.0f);
+  auto d = steer_pair_decision(kSteerIdle, kSteerIdle, {71, 83}, {71, 83}, {70, 71}, {71, 83});
   CHECK_EQ((int) d.action, (int) SteerPairAction::kWrite);
   CHECK_EQ(d.heat_f, 71);
   CHECK_EQ(d.cool_f, 83);
@@ -335,8 +273,7 @@ TEST(manual_pair_decision_refused_write_is_retried_not_adopted) {
   // pair): the next tick retries the write. It must NOT adopt
   // the old pair on the wall — that would bless a pair the law
   // never managed to write.
-  auto d = steer_pair_decision(kSteerHeat, kSteerHeat, false, {75, 79}, {68, 76}, {68, 76}, {68, 76},
-                               75.0f, 79.0f);
+  auto d = steer_pair_decision(kSteerHeat, kSteerHeat, {75, 79}, {68, 76}, {68, 76}, {68, 76});
   CHECK_EQ((int) d.action, (int) SteerPairAction::kWrite);
   CHECK_EQ(d.heat_f, 75);
   CHECK_EQ(d.cool_f, 79);
@@ -363,16 +300,14 @@ TEST(manual_pair_decision_refused_stop_is_retried) {
   // Idle/Idle, desired = parked pair (71, 83), written =
   // call pair (75, 79) — the parked write was refused —
   // cached = call pair = manual: retry the parked pair.
-  auto d = steer_pair_decision(kSteerIdle, kSteerIdle, false, {71, 83}, {75, 79}, {75, 79}, {75, 79},
-                               75.0f, 79.0f);
+  auto d = steer_pair_decision(kSteerIdle, kSteerIdle, {71, 83}, {75, 79}, {75, 79}, {75, 79});
   CHECK_EQ((int) d.action, (int) SteerPairAction::kWrite);
   CHECK_EQ(d.heat_f, 71);
   CHECK_EQ(d.cool_f, 83);
   // Same with the previous tick's row also the call pair (the
   // row never moved — the refusal left the wall exactly where
   // it was).
-  d = steer_pair_decision(kSteerIdle, kSteerIdle, false, {71, 83}, {75, 79}, {75, 79}, {71, 83},
-                          75.0f, 79.0f);
+  d = steer_pair_decision(kSteerIdle, kSteerIdle, {71, 83}, {75, 79}, {75, 79}, {71, 83});
   CHECK_EQ((int) d.action, (int) SteerPairAction::kWrite);
   CHECK_EQ(d.heat_f, 71);
   CHECK_EQ(d.cool_f, 83);
@@ -391,8 +326,7 @@ TEST(manual_pair_decision_dropped_frame_waits) {
   // tick — see infinitesp.cpp. The distinguishing feature
   // against the refused case above is written: accepted here,
   // still the old pair there.
-  auto d = steer_pair_decision(kSteerIdle, kSteerIdle, false, {71, 83}, {71, 83}, {75, 79}, {75, 79},
-                               75.0f, 79.0f);
+  auto d = steer_pair_decision(kSteerIdle, kSteerIdle, {71, 83}, {71, 83}, {75, 79}, {75, 79});
   CHECK_EQ((int) d.action, (int) SteerPairAction::kNothing);
 }
 
@@ -400,7 +334,51 @@ TEST(manual_pair_decision_write_in_flight_is_not_repeated) {
   // The law wrote its pair on the previous tick and the poll
   // cache has not caught up yet (the row has not moved since
   // the last tick): wait, do not write the same pair twice.
-  auto d = steer_pair_decision(kSteerHeat, kSteerHeat, false, {75, 79}, {75, 79}, {68, 76}, {68, 76},
-                               75.0f, 79.0f);
+  auto d = steer_pair_decision(kSteerHeat, kSteerHeat, {75, 79}, {75, 79}, {68, 76}, {68, 76});
   CHECK_EQ((int) d.action, (int) SteerPairAction::kNothing);
+}
+
+TEST(classic_relative_offsets_valid_and_default_cycle) {
+  CHECK(steer_offsets_valid(72, 0.7f, 0.3f));
+  CHECK(!steer_offsets_valid(72, 0.3f, 0.7f));
+  CHECK(!steer_offsets_valid(72, 0.3f, 0.3f));
+  CHECK(!steer_offsets_valid(72, 1.6f, 0.3f));
+  CHECK(!steer_offsets_valid(72, 0.7f, 0.0f));
+  CHECK(!steer_offsets_valid(72, NAN, 0.3f));
+  CHECK(!steer_offsets_valid(NAN, 0.7f, 0.3f));
+  const float target = 72.0f, on = target - 0.7f, off = target - 0.3f;
+  int state = steer_next_state(kSteerIdle, 71.3f, target, on, off, 0, 0, 68);
+  CHECK_EQ(state, kSteerHeat);
+  CHECK(steer_pair(state, target) == std::make_pair(73, 76));
+  state = steer_next_state(state, 71.7f, target, on, off, 0, 0, 73);
+  CHECK_EQ(state, kSteerIdle);
+  CHECK(steer_pair(state, target) == std::make_pair(68, 76));
+  state = steer_next_state(state, 72.7f, target, on, off, 0, 0, 68);
+  CHECK_EQ(state, kSteerCool);
+  CHECK(steer_pair(state, target) == std::make_pair(68, 71));
+  state = steer_next_state(state, 72.3f, target, on, off, 0, 0, 68);
+  CHECK_EQ(state, kSteerIdle);
+}
+
+TEST(classic_pair_exact_sweep_and_invalid_target_guard) {
+  // Whole and half-degree targets within the legal band. Compare against
+  // the independently specified build 47 call table and build 52 idle table.
+  for (int half = 80; half <= 198; ++half) {
+    const float target = half / 2.0f;
+    const int rounded = (half + 1) / 2;
+    const int heat[3] = {rounded - 4, rounded + 1, rounded - 4};
+    const int cool[3] = {rounded + 4, rounded + 4, rounded - 1};
+    for (int state : {kSteerIdle, kSteerHeat, kSteerCool}) {
+      const auto pair = steer_pair(state, target);
+      const int expected_h = heat[state] < 50 ? 50 : cool[state] > 99 ? 96 : heat[state];
+      const int expected_c = heat[state] < 50 ? 53 : cool[state] > 99 ? 99 : cool[state];
+      CHECK_EQ(pair.first, expected_h);
+      CHECK_EQ(pair.second, expected_c);
+      CHECK(comfort_pair_ok(pair.first, pair.second));
+      CHECK(pair.first >= 50);
+      CHECK(pair.second <= 99);
+    }
+  }
+  CHECK(steer_pair(kSteerHeat, -INFINITY) == std::make_pair(-1, -1));
+  CHECK(steer_pair(kSteerIdle, 39.9f) == std::make_pair(-1, -1));
 }

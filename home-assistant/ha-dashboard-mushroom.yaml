@@ -36,12 +36,12 @@ views:
             icon: mdi:thermometer
             display_mode: slider
           - type: custom:mushroom-number-card
-            entity: number.korridor_diy_thermostat_nursery_heat_on_degf
-            name: Включаем тепло при
+            entity: number.korridor_diy_thermostat_nursery_on_offset_degf
+            name: Отступ включения
             icon: mdi:thermometer-plus
           - type: custom:mushroom-number-card
-            entity: number.korridor_diy_thermostat_nursery_heat_off_degf
-            name: Выключаем тепло при
+            entity: number.korridor_diy_thermostat_nursery_off_offset_degf
+            name: Отступ выключения
             icon: mdi:thermometer-minus
           - type: custom:mushroom-number-card
             entity: number.korridor_diy_thermostat_manual_heat_setpoint

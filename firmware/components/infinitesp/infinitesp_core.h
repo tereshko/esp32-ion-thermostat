@@ -33,7 +33,7 @@ namespace infinitesp_core {
 // text sensor and prints it in the boot log, so the build the
 // live node runs is visible in HA. Pinned by
 // tests/test_node_version.cpp.
-inline constexpr int kNodeFwVersion = 59;
+inline constexpr int kNodeFwVersion = 60;
 
 // ------------------------------------------------------------
 // Frame codec (ABCD bus).
@@ -857,7 +857,7 @@ constexpr int kSteerHeat = 1;
 constexpr int kSteerCool = 2;
 // D, the parking distance of the unused pair byte (build 56:
 // a constant 4, no longer an HA number).
-constexpr float kSteerStopDrop = 4.0f;
+constexpr int kSteerStopDrop = 4;
 // Fallback target for the switch-off reset when the target is
 // NaN/inf (build 54 behaviour, restored in build 56).
 constexpr float kSteerFallbackTargetF = 72.0f;
@@ -869,6 +869,13 @@ inline bool steer_thresholds_valid(float target, float heat_on, float heat_off) 
   return std::isfinite(target) && std::isfinite(heat_on) && std::isfinite(heat_off) &&
          target >= 40 && target <= 99 && heat_on >= 40 && heat_on <= 99 &&
          heat_off >= 40 && heat_off <= 99 && heat_on < heat_off && heat_off <= target;
+}
+
+// Build 47's relative distances, with explicit validation for HA restore.
+inline bool steer_offsets_valid(float target, float on, float off) {
+  return std::isfinite(on) && std::isfinite(off) && on >= 0.1f && on <= 1.5f &&
+         off >= 0.1f && off <= 1.0f && on > off &&
+         steer_thresholds_valid(target, target - on, target - off);
 }
 
 // Mirrored cool thresholds (see the header above).
@@ -1023,162 +1030,53 @@ inline bool deadman_may_write(bool steering_on, SteerSensorReason sensor_reason)
   return !(steering_on && sensor_reason == SteerSensorReason::kOk);
 }
 
-// The wall pair is a pure function of (state, target, manual
-// heat, manual cool) — build 57 (owner, 2026-12-18): the CALL
-// pair is exactly the owner's manual pair (H, C), as he set it
-// in HA; the law only decides WHEN to call/stop, the pair
-// decides WHAT is written. Build 58 (owner, 2026-12-19): the
-// IDLE (parked) pair is the owner's too — (manual_heat - 4,
-// manual_cool + 4), D = 4. The owner sets the parked pair in
-// HA with the manual numbers; the target no longer computes
-// any pair, it only sets the thresholds. (Build 57 parked at
-// (target-4, target+4) — carried over from build 56, where
-// there were no manual numbers at all. That was wrong: with
-// H=75/C=79 the parked pair must be (71, 83), not (68, 76).)
-//   heat call: (manual_heat, manual_cool)
-//   idle:      (manual_heat-4, manual_cool+4)
-//   cool call: (manual_heat, manual_cool)
-// The manual numbers are rounded once (lroundf, halves away
-// from zero). A non-finite target refuses (-1, -1): the pair
-// builder never emits a guess, so the dead-man's "parked first
-// < 0" check and the law's row-cache check both treat it as
-// "no pair". An invalid manual pair (see
-// steer_manual_pair_valid) refuses ALL states the same way
-// (-1, -1), idle included — the law can no longer park
-// without valid manual numbers. In practice the yaml on_boot
-// repair and the number guards keep H/C valid, so this is a
-// guard, not a path. The clamps pin the parked pair inside
-// the writable 50..99 band and repair the deadband only if
-// the clamp actually narrowed it. The manual pair is NOT
-// clamped: its range (H 40..85, C 60..99) is the owner's,
-// enforced by the yaml guard and by steer_manual_pair_valid —
-// the pair builder never rewrites the owner's numbers.
+// Manual inputs remain guarded for manual operation and wall edits.
 inline bool steer_manual_pair_valid(float heat_f, float cool_f) {
   return std::isfinite(heat_f) && std::isfinite(cool_f) && heat_f >= 40.0f && heat_f <= 85.0f &&
          cool_f >= 60.0f && cool_f <= 99.0f && cool_f >= heat_f + 3.0f;
 }
 
-inline std::pair<int, int> steer_pair(int state, float target, float manual_heat, float manual_cool) {
-  if (!std::isfinite(target))
+// Build 60: build 47's target-based call pairs with build 52's
+// wider idle parking pair. At target 72: 73/76, 68/71, 68/76.
+inline std::pair<int, int> steer_pair(int state, float target) {
+  if (!std::isfinite(target) || target < 40.0f || target > 99.0f)
     return {-1, -1};
-  if (!steer_manual_pair_valid(manual_heat, manual_cool))
-    return {-1, -1};
-  if (state == kSteerHeat || state == kSteerCool)
-    return {(int) lroundf(manual_heat), (int) lroundf(manual_cool)};
-  int ph = (int) lroundf(manual_heat) - 4;
-  int pc = (int) lroundf(manual_cool) + 4;
-  // Clamp the lower heat rail first, then the upper cool rail.
-  // Repair a deadband only if the clamp actually narrowed it.
+  const int t = (int) lroundf(target);
+  int ph = state == kSteerHeat ? t + 1 : t - kSteerStopDrop;
+  int pc = state == kSteerCool ? t - 1 : t + kSteerStopDrop;
   if (ph < 50) {
     ph = 50;
-    pc = std::max(pc, ph + 3);
+    pc = ph + 3;
   }
   if (pc > 99) {
     pc = 99;
-    ph = std::min(ph, pc - 3);
+    ph = pc - 3;
   }
   return {ph, pc};
 }
 
-// Build 57 (owner, 2026-12-18) — who owns the wall pair on a
-// tick. The 30 s law tick recomputes the pair it wants and
-// compares it with the pair the wall actually serves (the poll
-// cache). Build 56 re-asserted its computed pair on ANY
-// divergence, so a manual edit at the wall (the owner raised
-// HEAT TO to 75) was overwritten back to 73 one tick later.
-// The rule now: the pair is written on a law state change, on
-// a manual-number change while the law is calling, or when no
-// pair was ever written (first tick after boot, or invalidated
-// by a switch-off reset / dead-man write). A divergence with
-// no law-side change means the wall row moved under us — a
-// manual edit — and the node ADOPTS it into the manual
-// numbers instead of overwriting it. The adoption test is the
-// row itself: the cached pair must differ from the pair
-// cached on the previous tick (prev_cached), so a pair the law
-// already saw — an adopted pair, or a write still in flight —
-// is never "adopted" twice and never re-asserted. A
-// divergence where the desired pair was never successfully
-// written (an earlier write was refused) is retried, not
-// adopted: adopting there would bless a pair the law never
-// managed to write — and the retry check MUST come before the
-// wall-holds-the-manual-pair rule below (build 58 stop-stick
-// defect: a refused parked write left the wall on the call
-// pair, the rule returned kNothing forever, and the stop never
-// landed). The wall already holding the owner's pair is steady
-// state, not a divergence: nothing to do, whatever the law
-// state — EXCEPT on a state change, and EXCEPT when the
-// desired pair was never written: entering idle must write
-// the parked pair even when the wall holds the manual pair,
-// or the wall keeps calling heat on its corridor sensor and
-// the stop never lands (D12). So the state change AND the
-// retry are checked BEFORE the wall-holds-the-manual-pair
-// rule.
-// Build 59: the adapter also acknowledges an adopted pair as the
-// current law intent, and invalidates an unsuccessful disarmed write
-// before calling this decision. written (-1,-1) means no acknowledged
-// intent yet, or invalidated by a reset, dead-man or failed write.
-// prev_cached (-1,-1)
-// means "no row seen yet this boot".
+// Build 59's write-confirmation ownership is retained: retry a
+// refused/disarmed intent, acknowledge matching served rows, and adopt
+// an actual wall edit during steady state until the next law transition
+// or target change. Manual H/C no longer determine the computed pair.
 enum class SteerPairAction : uint8_t { kNothing = 0, kWrite = 1, kAdopt = 2 };
 struct SteerPairDecision {
   SteerPairAction action;
   int heat_f;  // kWrite: pair to write; kAdopt: pair to adopt into the manual numbers; kNothing: -1
   int cool_f;
 };
-inline SteerPairDecision steer_pair_decision(int state, int prev_state, bool manual_changed,
+inline SteerPairDecision steer_pair_decision(int state, int prev_state,
                                              std::pair<int, int> desired, std::pair<int, int> written,
-                                             std::pair<int, int> cached, std::pair<int, int> prev_cached,
-                                             float manual_heat, float manual_cool) {
+                                             std::pair<int, int> cached, std::pair<int, int> prev_cached) {
   if (desired == cached)
     return {SteerPairAction::kNothing, -1, -1};
-  // A state change always writes the new pair: this is what
-  // stops the wall's call on entering idle, and starts the
-  // call on entering heat/cool — even when the wall holds the
-  // owner's manual pair.
-  if (state != prev_state)
+  if (state != prev_state || written != desired)
     return {SteerPairAction::kWrite, desired.first, desired.second};
-  // BUILD 58 BUG NOTE (owner, 2026-12-19 — stop-stick defect):
-  // a single refused write of the parked pair — most often the
-  // 10 s hub rate limit — left written holding the call pair
-  // while the wall held it too (cached == manual), and the
-  // "wall holds the owner's pair" rule below returned kNothing
-  // forever: the stop was never retried, the wall stayed on
-  // the call pair, and the status went back to ok. The retry
-  // check MUST come before that rule: a desired pair that was
-  // never successfully written is retried, not treated as
-  // steady state. This also covers "nothing was ever written"
-  // (boot, or invalidated by a reset/dead-man write), which
-  // used to be a separate rule below.
-  if (written != desired)
-    return {SteerPairAction::kWrite, desired.first, desired.second};
-  // The wall already holds the owner's pair (a manual edit the
-  // law adopted, or the owner driving the wall by hand): the
-  // law writes only on its next state change.
-  const int mh = (int) lroundf(manual_heat), mc = (int) lroundf(manual_cool);
-  if (cached.first == mh && cached.second == mc)
-    return {SteerPairAction::kNothing, -1, -1};
-  // New manual numbers while the law is idle: remembered for
-  // the next call, the wall keeps the valid pair it holds.
-  if (manual_changed && state == kSteerIdle &&
-      steer_manual_pair_valid((float) cached.first, (float) cached.second))
-    return {SteerPairAction::kNothing, -1, -1};
-  if (manual_changed && state != kSteerIdle)
-    return {SteerPairAction::kWrite, desired.first, desired.second};
-  if (written == desired && cached != prev_cached) {
-    // Steady state, the law already wrote this pair, but the
-    // wall row moved: a manual edit. Adopt it — unless the
-    // wall holds a pair the manual numbers cannot represent
-    // (deadband broken, out of range), in which case re-assert
-    // the law's pair instead of blessing garbage.
+  if (cached != prev_cached) {
     if (steer_manual_pair_valid((float) cached.first, (float) cached.second))
       return {SteerPairAction::kAdopt, cached.first, cached.second};
     return {SteerPairAction::kWrite, desired.first, desired.second};
   }
-  // The row has not moved since the last tick: a write is in
-  // flight, or the poll cache lags it. Wait — do not write
-  // the same pair twice. Reached only with written == desired:
-  // the retry above took every written != desired case, and
-  // the adopt rule above took every row-moved case.
   return {SteerPairAction::kNothing, -1, -1};
 }
 
@@ -1188,17 +1086,16 @@ inline SteerPairDecision steer_pair_decision(int state, int prev_state, bool man
 // rejects bad sets and records kInvalidThresholds, and the core
 // never moves on a triple it cannot trust.
 inline int steer_next_state(int state, float sensor_f, float target, float heat_on, float heat_off,
-                            int compressor, int blower_rpm, int stored_heat_f, float manual_heat,
-                            float manual_cool) {
+                            int compressor, int blower_rpm, int stored_heat_f) {
   if (!steer_thresholds_valid(target, heat_on, heat_off))
     return state;
   const float cool_on = steer_cool_on_f(target, heat_on);
   const float cool_off = steer_cool_off_f(target, heat_off);
-  const int parked_heat = steer_pair(kSteerIdle, target, manual_heat, manual_cool).first;
+  const int parked_heat = steer_pair(kSteerIdle, target).first;
   if (compressor == 1 && state != kSteerCool && sensor_f > cool_off)
     state = kSteerCool;
   else if (compressor == 0 && blower_rpm > 0 && state == kSteerIdle &&
-           sensor_f < heat_off && stored_heat_f > target - 2 && stored_heat_f > parked_heat)
+           sensor_f < heat_off && stored_heat_f > (int) lroundf(target) - 2 && stored_heat_f > parked_heat)
     state = kSteerHeat;
   if (state == kSteerHeat && sensor_f >= heat_off)
     state = kSteerIdle;

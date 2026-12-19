@@ -898,13 +898,12 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // for the thresholds, adoption rules, and pair table.
   // ============================================================
   int steer_next_state(int state, float sensor_f, float target, float heat_on, float heat_off,
-                       int compressor, int blower_rpm, int stored_heat_f, float manual_heat,
-                       float manual_cool) const {
+                       int compressor, int blower_rpm, int stored_heat_f) const {
     return infinitesp_core::steer_next_state(state, sensor_f, target, heat_on, heat_off, compressor,
-                                            blower_rpm, stored_heat_f, manual_heat, manual_cool);
+                                            blower_rpm, stored_heat_f);
   }
-  std::pair<int, int> steer_pair(int state, float target, float manual_heat, float manual_cool) const {
-    return infinitesp_core::steer_pair(state, target, manual_heat, manual_cool);
+  std::pair<int, int> steer_pair(int state, float target) const {
+    return infinitesp_core::steer_pair(state, target);
   }
   infinitesp_core::SteerOffReset steer_off_reset(int mode, float target) const {
     return infinitesp_core::steer_off_reset(mode, target);

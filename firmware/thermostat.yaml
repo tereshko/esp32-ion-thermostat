@@ -19,7 +19,7 @@
 #      set_action stores the value in a global, never the bus.
 #   3. "Dead-man Return" switch + "Dead-man Hours" setting:
 #      if the heartbeat is older than the limit AND the stored
-#      manual pair differs from (H-D, C+D), the node writes that parked pair
+#      manual pair differs from (target-4, target+4), the node writes that parked pair
 #      through the same guarded write-core - once per outage.
 #      Protects against a setpoint stranded by a dead HA /
 #      crashed automation. Default OFF, like every control
@@ -93,48 +93,37 @@ esphome:
         - lambda: |-
             ESP_LOGI("steering", "steering = %s (restore)",
                      id(steering_switch).state ? "ON" : "OFF");
-    # A restored threshold triple that is invalid or NaN (a
-    # rejected set used to reach flash, see the threshold
-    # numbers) is reset to the 72 / 71.4 / 71.8 defaults. The
-    # repair writes the entity preferences directly instead of
-    # going through number.set: a poisoned flash value can make
-    # every guarded set reject the next one (a rejected
-    # heat_off=50 saved to flash while heat_on stood at 60
-    # blocks heat_on=50), so a repair through the guards has no
-    # first step that is always accepted. publish_state updates
-    # the displayed values; the preference save puts the good
-    # triple back in flash.
+    # Recover invalid restored threshold inputs directly through preferences,
+    # since an inverted pair can cause both guarded setters to reject a repair.
     - priority: -110
       then:
         - lambda: |-
             float t = id(room_target).state;
-            float on = id(nursery_heat_on_f).state;
-            float off = id(nursery_heat_off_f).state;
-            // Inline triple check (mirrors
-            // infinitesp_core::steer_thresholds_valid): finite,
-            // inside the core band [40, 99], heat_on < heat_off
-            // <= target. Written out here because this lambda is
-            // exercised by the extracted host test, which has no
-            // infinitesp component and so no core namespace.
+            float on = id(nursery_on_offset).state;
+            float off = id(nursery_off_offset).state;
+            // Also exercised by the standalone ESPHome host threshold test.
             bool triple_ok = std::isfinite(t) && std::isfinite(on) && std::isfinite(off) &&
-                             t >= 40.0f && t <= 99.0f && on >= 40.0f && on <= 99.0f &&
-                             off >= 40.0f && off <= 99.0f && on < off && off <= t;
+                             t >= 60.0f && t <= 80.0f && on >= 0.1f && on <= 1.5f &&
+                             off >= 0.1f && off <= 1.0f && on > off;
             if (!triple_ok) {
-              ESP_LOGW("steering", "restored thresholds target %.2f / on %.2f / off %.2f are not a valid triple - reset to 72 / 71.4 / 71.8",
+              ESP_LOGW("steering", "restored thresholds target %.2f / on %.2f / off %.2f are invalid - reset to 72 / 0.7 / 0.3",
                        t, on, off);
-              float rt = 72.0f, ron = 71.4f, roff = 71.8f;
+              float rt = 72.0f, ron = 0.7f, roff = 0.3f;
               auto t_pref = id(room_target).make_entity_preference<float>();
-              auto on_pref = id(nursery_heat_on_f).make_entity_preference<float>();
-              auto off_pref = id(nursery_heat_off_f).make_entity_preference<float>();
-              if (!t_pref.save(&rt) || !on_pref.save(&ron) || !off_pref.save(&roff))
+              auto on_pref = id(nursery_on_offset).make_entity_preference<float>();
+              auto off_pref = id(nursery_off_offset).make_entity_preference<float>();
+              bool saved_t = t_pref.save(&rt);
+              bool saved_on = on_pref.save(&ron);
+              bool saved_off = off_pref.save(&roff);
+              if (!saved_t || !saved_on || !saved_off)
                 ESP_LOGE("steering", "threshold repair: preference save failed");
               id(room_target).publish_state(rt);
-              id(nursery_heat_on_f).publish_state(ron);
-              id(nursery_heat_off_f).publish_state(roff);
+              id(nursery_on_offset).publish_state(ron);
+              id(nursery_off_offset).publish_state(roff);
             }
     # A restored manual pair that is invalid or NaN (a
     # rejected set used to reach flash, see the manual
-    # numbers) is reset to the 75 / 79 defaults. Separate
+    # numbers) is reset to the 68 / 76 defaults. Separate
     # on_boot entry from the threshold repair above, on
     # purpose: the thresholds host test extracts the entry
     # that mentions the three threshold ids, and this one
@@ -148,9 +137,9 @@ esphome:
             float mh = id(manual_heat_setpoint).state;
             float mc = id(manual_cool_setpoint).state;
             if (!infinitesp_core::steer_manual_pair_valid(mh, mc)) {
-              ESP_LOGW("steering", "restored manual pair heat %.2f / cool %.2f is not a valid pair - reset to 75 / 79",
+              ESP_LOGW("steering", "restored manual pair heat %.2f / cool %.2f is not a valid pair - reset to 68 / 76",
                        mh, mc);
-              float rh = 75.0f, rc = 79.0f;
+              float rh = 68.0f, rc = 76.0f;
               auto h_pref = id(manual_heat_setpoint).make_entity_preference<float>();
               auto c_pref = id(manual_cool_setpoint).make_entity_preference<float>();
               if (!h_pref.save(&rh) || !c_pref.save(&rc))
@@ -306,24 +295,12 @@ globals:
     type: bool
     restore_value: false
     initial_value: 'false'
-  # The law state, manual numbers, and served wall pair as of
-  # the previous tick that reached the pair logic (-1 / NaN /
-  # -1 = none seen yet). The tick compares against them to
-  # tell a law-side change (write) from a wall-side change
-  # (adopt): a state change, a manual-number change while
-  # calling, and a moved wall row each take a different path.
+  # The previous law state and served wall pair distinguish a state
+  # transition from an external wall edit.
   - id: steer_prev_state
     type: int
     restore_value: false
     initial_value: '-1'
-  - id: steer_prev_manual_heat
-    type: float
-    restore_value: false
-    initial_value: 'NAN'
-  - id: steer_prev_manual_cool
-    type: float
-    restore_value: false
-    initial_value: 'NAN'
   - id: steer_prev_cached_heat
     type: int
     restore_value: false
@@ -762,18 +739,17 @@ number:
   # (restore_value) even when set_action rejected it, so a
   # rejection re-sets the kept value one loop pass later to put
   # the good value back in flash, and the on_boot repair below
-  # resets a restored pair that is invalid/NaN to 75 / 79.
-  # When steering is ON the set only publishes: the 30 s tick
-  # writes the new pair (if the law is calling) within one
-  # tick. When steering is OFF the number drives the wall
-  # directly, as in build 55.
+  # resets a restored pair that is invalid/NaN to 68 / 76.
+  # Manual values are retained independently of the target-based law.
+  # While steering is enabled, edits in these HA numbers are remembered.
+  # With steering off they drive the manual wall entry directly.
   - platform: template
     name: "Manual Heat Setpoint"
     id: manual_heat_setpoint
     min_value: 40
     max_value: 85
     step: 0.5
-    initial_value: 75
+    initial_value: 68
     optimistic: false
     restore_value: true
     mode: box
@@ -808,7 +784,7 @@ number:
     min_value: 60
     max_value: 99
     step: 0.5
-    initial_value: 79
+    initial_value: 76
     optimistic: false
     restore_value: true
     mode: box
@@ -843,32 +819,8 @@ number:
 # restore_value keeps it across reboots). They never touch the
 # bus themselves — the interval lambdas below read them.
 # ============================================================
-  # Nursery steering thresholds (owner, 2026-12-18, build 56,
-  # kept in build 57): three ABSOLUTE temperatures, nothing
-  # else. The target is the room temperature to hold; heat
-  # starts at heat_on and stops at heat_off; cool mirrors
-  # around the target (cool_on = target + (target - heat_on),
-  # cool_off = target + (target - heat_off)). Owner's numbers:
-  # target 72, heat starts at 71.4, stops at 71.8. The CALL
-  # pair the law writes is NOT computed from these anymore:
-  # build 57 writes the owner's manual pair (H, C) — see the
-  # Manual Heat/Cool numbers above. D (the 4 F parking
-  # distance of the unused pair byte) is a constant in the
-  # core now, no longer a number.
-  #
-  # The triple must satisfy heat_on < heat_off <= target. A
-  # set that would break it is REJECTED with a warning and the
-  # number keeps its previous value (the core never applies an
-  # invalid triple either, so a rejected set cannot freeze or
-  # invert the law). optimistic is FALSE on purpose: with true,
-  # ESPHome publishes the requested value after set_action
-  # returns and overwrites the reject publish below, so an
-  # inverted triple was shown. control() still saves the
-  # REQUESTED value to flash (restore_value) even when
-  # set_action rejected it, so a rejection re-sets the kept
-  # value one loop pass later to put the good value back in
-  # flash, and the on_boot check below resets a restored triple
-  # that is invalid/NaN to 72 / 71.4 / 71.8.
+  # Build 60 restores build 47 relative hysteresis. Reject inverted
+  # offsets and repair invalid saved preferences, as in build 59.
   - platform: template
     name: "Nursery Target °F"
     id: room_target
@@ -883,16 +835,14 @@ number:
     set_action:
       - if:
           condition:
-            lambda: 'return !std::isfinite(x) || x < id(nursery_heat_off_f).state;'
+            lambda: 'return !std::isfinite(x) || x < 60.0f || x > 80.0f;'
           then:
             - lambda: |-
-                ESP_LOGW("steering", "target %.1f rejected: must stay at or above heat off %.1f",
-                         x, id(nursery_heat_off_f).state);
+                ESP_LOGW("steering", "room_target %.2f rejected: invalid range or hysteresis", x);
                 id(room_target).publish_state(id(room_target).state);
-            # Only when the kept triple is itself valid, so the re-set cannot loop.
             - if:
                 condition:
-                  lambda: 'return std::isfinite(id(room_target).state) && std::isfinite(id(nursery_heat_on_f).state) && std::isfinite(id(nursery_heat_off_f).state) && id(room_target).state >= 40.0f && id(room_target).state <= 99.0f && id(nursery_heat_on_f).state >= 40.0f && id(nursery_heat_on_f).state <= 99.0f && id(nursery_heat_off_f).state >= 40.0f && id(nursery_heat_off_f).state <= 99.0f && id(nursery_heat_on_f).state < id(nursery_heat_off_f).state && id(nursery_heat_off_f).state <= id(room_target).state;'
+                  lambda: 'return std::isfinite(id(room_target).state) && std::isfinite(id(nursery_on_offset).state) && std::isfinite(id(nursery_off_offset).state) && id(room_target).state >= 60.0f && id(room_target).state <= 80.0f && id(nursery_on_offset).state >= 0.1f && id(nursery_on_offset).state <= 1.5f && id(nursery_off_offset).state >= 0.1f && id(nursery_off_offset).state <= 1.0f && id(nursery_on_offset).state > id(nursery_off_offset).state;'
                 then:
                   - delay: 50ms
                   - number.set:
@@ -902,12 +852,12 @@ number:
             - lambda: id(room_target).publish_state(x);
 
   - platform: template
-    name: "Nursery Heat On °F"
-    id: nursery_heat_on_f
-    min_value: 50
-    max_value: 90
+    name: "Nursery On Offset °F"
+    id: nursery_on_offset
+    min_value: 0.1
+    max_value: 1.5
     step: 0.1
-    initial_value: 71.4
+    initial_value: 0.7
     optimistic: false
     restore_value: true
     mode: box
@@ -915,30 +865,29 @@ number:
     set_action:
       - if:
           condition:
-            lambda: 'return !std::isfinite(x) || x >= id(nursery_heat_off_f).state;'
+            lambda: 'return !std::isfinite(x) || x < 0.1f || x > 1.5f || x <= id(nursery_off_offset).state;'
           then:
             - lambda: |-
-                ESP_LOGW("steering", "heat on %.1f rejected: must stay below heat off %.1f",
-                         x, id(nursery_heat_off_f).state);
-                id(nursery_heat_on_f).publish_state(id(nursery_heat_on_f).state);
+                ESP_LOGW("steering", "nursery_on_offset %.2f rejected: invalid range or hysteresis", x);
+                id(nursery_on_offset).publish_state(id(nursery_on_offset).state);
             - if:
                 condition:
-                  lambda: 'return std::isfinite(id(room_target).state) && std::isfinite(id(nursery_heat_on_f).state) && std::isfinite(id(nursery_heat_off_f).state) && id(room_target).state >= 40.0f && id(room_target).state <= 99.0f && id(nursery_heat_on_f).state >= 40.0f && id(nursery_heat_on_f).state <= 99.0f && id(nursery_heat_off_f).state >= 40.0f && id(nursery_heat_off_f).state <= 99.0f && id(nursery_heat_on_f).state < id(nursery_heat_off_f).state && id(nursery_heat_off_f).state <= id(room_target).state;'
+                  lambda: 'return std::isfinite(id(room_target).state) && std::isfinite(id(nursery_on_offset).state) && std::isfinite(id(nursery_off_offset).state) && id(room_target).state >= 60.0f && id(room_target).state <= 80.0f && id(nursery_on_offset).state >= 0.1f && id(nursery_on_offset).state <= 1.5f && id(nursery_off_offset).state >= 0.1f && id(nursery_off_offset).state <= 1.0f && id(nursery_on_offset).state > id(nursery_off_offset).state;'
                 then:
                   - delay: 50ms
                   - number.set:
-                      id: nursery_heat_on_f
-                      value: !lambda 'return id(nursery_heat_on_f).state;'
+                      id: nursery_on_offset
+                      value: !lambda 'return id(nursery_on_offset).state;'
           else:
-            - lambda: id(nursery_heat_on_f).publish_state(x);
+            - lambda: id(nursery_on_offset).publish_state(x);
 
   - platform: template
-    name: "Nursery Heat Off °F"
-    id: nursery_heat_off_f
-    min_value: 50
-    max_value: 90
+    name: "Nursery Off Offset °F"
+    id: nursery_off_offset
+    min_value: 0.1
+    max_value: 1.0
     step: 0.1
-    initial_value: 71.8
+    initial_value: 0.3
     optimistic: false
     restore_value: true
     mode: box
@@ -946,22 +895,21 @@ number:
     set_action:
       - if:
           condition:
-            lambda: 'return !std::isfinite(x) || x <= id(nursery_heat_on_f).state || x > id(room_target).state;'
+            lambda: 'return !std::isfinite(x) || x < 0.1f || x > 1.0f || x >= id(nursery_on_offset).state;'
           then:
             - lambda: |-
-                ESP_LOGW("steering", "heat off %.1f rejected: must stay above heat on %.1f and at or below target %.1f",
-                         x, id(nursery_heat_on_f).state, id(room_target).state);
-                id(nursery_heat_off_f).publish_state(id(nursery_heat_off_f).state);
+                ESP_LOGW("steering", "nursery_off_offset %.2f rejected: invalid range or hysteresis", x);
+                id(nursery_off_offset).publish_state(id(nursery_off_offset).state);
             - if:
                 condition:
-                  lambda: 'return std::isfinite(id(room_target).state) && std::isfinite(id(nursery_heat_on_f).state) && std::isfinite(id(nursery_heat_off_f).state) && id(room_target).state >= 40.0f && id(room_target).state <= 99.0f && id(nursery_heat_on_f).state >= 40.0f && id(nursery_heat_on_f).state <= 99.0f && id(nursery_heat_off_f).state >= 40.0f && id(nursery_heat_off_f).state <= 99.0f && id(nursery_heat_on_f).state < id(nursery_heat_off_f).state && id(nursery_heat_off_f).state <= id(room_target).state;'
+                  lambda: 'return std::isfinite(id(room_target).state) && std::isfinite(id(nursery_on_offset).state) && std::isfinite(id(nursery_off_offset).state) && id(room_target).state >= 60.0f && id(room_target).state <= 80.0f && id(nursery_on_offset).state >= 0.1f && id(nursery_on_offset).state <= 1.5f && id(nursery_off_offset).state >= 0.1f && id(nursery_off_offset).state <= 1.0f && id(nursery_on_offset).state > id(nursery_off_offset).state;'
                 then:
                   - delay: 50ms
                   - number.set:
-                      id: nursery_heat_off_f
-                      value: !lambda 'return id(nursery_heat_off_f).state;'
+                      id: nursery_off_offset
+                      value: !lambda 'return id(nursery_off_offset).state;'
           else:
-            - lambda: id(nursery_heat_off_f).publish_state(x);
+            - lambda: id(nursery_off_offset).publish_state(x);
 
   - platform: template
     name: "Fan Minutes Per Hour"
@@ -1232,27 +1180,11 @@ interval:
           }
 
 # ============================================================
-# NURSERY TEMPERATURE CONTROL (30 s tick). Three absolute
-# numbers: the target (Nursery Target), heat start (Nursery
-# Heat On) and heat stop (Nursery Heat Off). Cool mirrors
-# around the target: cool_on = target + (target - heat_on),
-# cool_off = target + (target - heat_off). Owner's numbers:
-# target 72, heat starts at 71.4, stops at 71.8; cool starts
-# at 72.6, stops at 72.2. The thresholds decide WHEN to
-# call/stop; the CALL pair is the owner's manual pair (H, C)
-# from the Manual Heat/Cool numbers (build 57). IDLE:
-# (manual_heat-4, manual_cool+4) — the parked pair is the
-# owner's too (build 58), not target-4/target+4. D = 4 is a
-# constant in the core now.
-# The pair is written ONLY on a law state change, on a manual
-# number change while calling, or when nothing was ever
-# written (boot, reset, dead-man): a steady-state tick whose
-# wall row moved ADOPTS the manual edit into H/C instead of
-# overwriting it (build 57 — build 56 re-asserted every 30 s
-# and overwrote the owner's hand-raised 75 back to 73). No
-# write on an invalid threshold triple, an invalid manual
-# pair, invalid/stale BLE or stale row. A blower tail is
-# distinguished from existing heat by the stored heat byte.
+# NURSERY TEMPERATURE CONTROL (30 s tick). Build 47's target and
+# relative hysteresis: heat starts at T-on and stops at T-off;
+# cooling mirrors around T. Call pairs are (T+1,T+4)/(T-4,T-1),
+# idle is (T-4,T+4) (build 52). Build 59's readback/retry and
+# manual wall-edit ownership survive; manual H/C are independent.
 # The wall remains in charge of equipment; we only write Manual 400A.
 # ============================================================
   - interval: 30s
@@ -1318,12 +1250,12 @@ interval:
           }
           float t_s_f = t_s * 9.0f / 5.0f + 32.0f;  // sensor state is C; everything else here is F
           float target = id(room_target).state;
-          float heat_on = id(nursery_heat_on_f).state;
-          float heat_off = id(nursery_heat_off_f).state;
-          if (!infinitesp_core::steer_thresholds_valid(target, heat_on, heat_off)) {
+          float on = id(nursery_on_offset).state;
+          float off = id(nursery_off_offset).state;
+          if (!infinitesp_core::steer_offsets_valid(target, on, off)) {
             id(steer_sensor_reason) = (int) infinitesp_core::SteerSensorReason::kInvalidThresholds;
             if (warn_due(infinitesp_core::SteerSensorReason::kInvalidThresholds))
-              ESP_LOGW(TAG, "invalid thresholds target=%.1f on=%.1f off=%.1f - no steering", target, heat_on, heat_off);
+              ESP_LOGW(TAG, "invalid thresholds target=%.1f on=%.1f off=%.1f - no steering", target, on, off);
             publish_status();
             return;
           }
@@ -1372,27 +1304,11 @@ interval:
           // wrappers; the law is pinned by the host unit tests
           // (tests/, TESTING.md). Do not re-implement the
           // thresholds or the pair table here.
-          float mh = id(manual_heat_setpoint).state;
-          float mc = id(manual_cool_setpoint).state;
-          int state = id(infinitesp_hub).steer_next_state(id(steer_state), t_s_f, target, heat_on, heat_off,
-                                                          comp, rpm, stored_heat, mh, mc);
-          // A manual pair the core cannot trust (restored
-          // garbage, or a pair the guard let through before
-          // build 57) freezes the law with its own reason
-          // instead of writing a pair that breaks the deadband.
-          // The on_boot repair resets such a pair to 75 / 79;
-          // until then the law stays silent, same as a stale
-          // sensor reading.
-          if (!infinitesp_core::steer_manual_pair_valid(mh, mc)) {
-            id(steer_sensor_reason) = (int) infinitesp_core::SteerSensorReason::kInvalidManualPair;
-            if (warn_due(infinitesp_core::SteerSensorReason::kInvalidManualPair))
-              ESP_LOGW(TAG, "invalid manual pair heat %.1f cool %.1f - no steering", mh, mc);
-            publish_status();
-            return;
-          }
-          const auto desired = hub->steer_pair(state, target, mh, mc);
+          int state = hub->steer_next_state(id(steer_state), t_s_f, target, target - on, target - off,
+                                            comp, rpm, stored_heat);
+          const auto desired = hub->steer_pair(state, target);
           if (desired.first < 0 || desired.second < 0) {
-            id(steer_sensor_reason) = (int) infinitesp_core::SteerSensorReason::kInvalidManualPair;
+            id(steer_sensor_reason) = (int) infinitesp_core::SteerSensorReason::kInvalidThresholds;
             publish_status();
             return;
           }
@@ -1430,16 +1346,13 @@ interval:
             }
           }
           int prev_state = id(steer_prev_state);
-          bool manual_changed = (mh != id(steer_prev_manual_heat)) || (mc != id(steer_prev_manual_cool));
           std::pair<int, int> prev_cached{id(steer_prev_cached_heat), id(steer_prev_cached_cool)};
           id(steer_prev_state) = state;
-          id(steer_prev_manual_heat) = mh;
-          id(steer_prev_manual_cool) = mc;
           id(steer_prev_cached_heat) = stored_heat;
           id(steer_prev_cached_cool) = stored_cool;
           id(steer_state) = state;
           auto decision = infinitesp_core::steer_pair_decision(
-              state, prev_state, manual_changed, desired, written, served, prev_cached, mh, mc);
+              state, prev_state, desired, written, served, prev_cached);
           if (supersede)
             decision = {infinitesp_core::SteerPairAction::kWrite, desired.first, desired.second};
           if (decision.action == infinitesp_core::SteerPairAction::kNothing) {
@@ -1456,24 +1369,21 @@ interval:
           if (decision.action == infinitesp_core::SteerPairAction::kAdopt) {
             // A manual edit at the wall: adopt it into the
             // manual numbers (publish + persist to flash) so
-            // HA shows what the wall actually holds and the
-            // next tick treats it as the owner's pair — never
-            // overwrite it. The prev trackers already hold
-            // the pre-adopt numbers. Update them and acknowledge
-            // the new computed pair so the next tick preserves the edit.
+            // HA shows what the owner set at the wall. Acknowledge the
+            // current computed law intent, so steady ticks preserve the edit
+            // until a state transition or target change.
             float ah = (float) decision.heat_f;
             float ac = (float) decision.cool_f;
             auto h_pref = id(manual_heat_setpoint).make_entity_preference<float>();
             auto c_pref = id(manual_cool_setpoint).make_entity_preference<float>();
-            if (!h_pref.save(&ah) || !c_pref.save(&ac))
+            bool saved_heat = h_pref.save(&ah);
+            bool saved_cool = c_pref.save(&ac);
+            if (!saved_heat || !saved_cool)
               ESP_LOGW(TAG, "manual pair adopt: preference save failed");
             id(manual_heat_setpoint).publish_state(ah);
             id(manual_cool_setpoint).publish_state(ac);
-            id(steer_prev_manual_heat) = ah;
-            id(steer_prev_manual_cool) = ac;
-            const auto acknowledged = hub->steer_pair(state, target, ah, ac);
-            id(steer_written_heat) = acknowledged.first;
-            id(steer_written_cool) = acknowledged.second;
+            id(steer_written_heat) = desired.first;
+            id(steer_written_cool) = desired.second;
             id(steer_last_logged_reason) = -1;
             ESP_LOGI(TAG, "wall manual pair heat %d cool %d adopted - not overwritten",
                      decision.heat_f, decision.cool_f);
@@ -1490,7 +1400,7 @@ interval:
             id(steer_last_logged_reason) = -1;
             ESP_LOGI(TAG,
                      "nursery law: T_s=%.1f F target=%.1f on=%.1f off=%.1f state=%d -> pair heat %d cool %d",
-                     t_s_f, target, heat_on, heat_off, state, decision.heat_f, decision.cool_f);
+                     t_s_f, target, on, off, state, decision.heat_f, decision.cool_f);
             publish_status();
           } else {
             // The row cache was fresh (checked above), so this
@@ -1696,7 +1606,7 @@ interval:
 
 # ============================================================
 # DEAD-MAN RETURN (60 s tick). After a stale HA heartbeat,
-# request the H-D / C+D parking pair when it differs from the
+# request the target-4 / target+4 parking pair when it differs from the
 # wall. The write must be confirmed by a matching post-send poll.
 # Active nursery steering with a usable sensor retains ownership.
 # Never arm before first heartbeat. Failed writes retry under the
@@ -1723,7 +1633,7 @@ interval:
           }
           if (id(deadman_fired)) return;  // once per outage
           const auto parked = infinitesp_core::steer_pair(infinitesp_core::kSteerIdle,
-              id(room_target).state, id(manual_heat_setpoint).state, id(manual_cool_setpoint).state);
+              id(room_target).state);
           if (parked.first < 0 || parked.second < 0) {
             ESP_LOGW(TAG, "invalid nursery target %.1f - no dead-man write",
                      id(room_target).state);
@@ -1748,21 +1658,9 @@ interval:
             return;
           }
           if (action != infinitesp_core::DeadmanBaselineAction::kWrite) return;
-          // R3: steering owns the pair while it is live — the
-          // nursery law writes its pair on a state change (build
-          // 57: no longer every 30 s), so a baseline write here
-          // would be overwritten on the next law state change
-          // and could kill a call the law just started (a heat
-          // call at target 72 writes the manual pair during a
-          // heat call and (H-4, C+4) at idle — (71, 83) with
-          // H=75/C=79 (build 58)). The sensor check is
-          // the point, not just the switch: a stale/NaN/
-          // out-of-range reading leaves the law silent, and
-          // then the dead-man must still rescue a stranded
-          // pair. Standing down leaves deadman_fired clear on
-          // purpose — the once-per-outage shot is not spent,
-          // so a sensor that goes stale later still gets a
-          // rescue on the next tick.
+          // Active steering with a usable BLE sample owns the pair.
+          // Preserve the outage shot until steering is silent; only then
+          // may dead-man park the wall pair.
           bool steering_on = id(steering_switch).state;
           if (steering_on) {
             const int now_ts = (int) id(sntp_time).now().timestamp;

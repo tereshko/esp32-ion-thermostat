@@ -127,25 +127,21 @@ Entity ids the package expects on the node side (check at install):
 ## Build 57 steering entities
 
 - Manual Heat Setpoint (H), Manual Cool Setpoint (C) are persisted
-  inputs — and, since build 57, the CALL pair the nursery law
-  writes (heat and cool alike); since build 58, also the PARKED
-  pair (H−4, C+4) = (71, 83) with the defaults. Ranges H 40–85, C 60–99, step 0.5,
-  defaults 75 / 79; a set that would break cool >= heat + 3 is
-  rejected, the number keeps its previous value, and an invalid
-  restored pair is reset to 75 / 79 at boot. A manual edit at the
-  wall is adopted into H/C instead of being overwritten.
-- Nursery Target °F (slider 60–80, step 0.5, default 72), Nursery
-  Heat On °F (box 50–90, step 0.1, default 71.4) and Nursery Heat
-  Off °F (box 50–90, step 0.1, default 71.8). Expected live IDs:
-  `number.korridor_diy_thermostat_nursery_target_degf`,
-  `number.korridor_diy_thermostat_nursery_heat_on_degf`,
-  `number.korridor_diy_thermostat_nursery_heat_off_degf`.
+  inputs for manual-only operation; defaults 68 / 76, ranges H 40–85,
+  C 60–99, step 0.5 and a minimum gap of 3. Build 60 derives steering
+  pairs from Nursery Target rather than these inputs and retains verified
+  wall-edit adoption.
+- Nursery Target °F (60–80, step 0.5, default 72), Nursery On Offset °F
+  (0.1–1.5, default 0.7) and Nursery Off Offset °F (0.1–1.0, default 0.3).
+  Expected live IDs: `number.korridor_diy_thermostat_nursery_target_degf`,
+  `number.korridor_diy_thermostat_nursery_on_offset_degf`,
+  `number.korridor_diy_thermostat_nursery_off_offset_degf`.
   The stop drop D is a fixed 4 °F in firmware now; the stop-drop
   and offset numbers (build 55 / PR #29) are gone.
 - Wall Manual Heat/Cool Setpoint are independent, read-only 400A readings.
 - Steering Status reports `invalid thresholds` if the triple is
   invalid (heat on >= heat off, or heat off > target), and
-  `invalid manual pair` if H/C fail the guard: the law freezes and
+  `invalid thresholds` if the offsets fail the guard: the law freezes and
   writes nothing until the values are valid again.
 
 ## Home Assistant package — automation logic in one line each
