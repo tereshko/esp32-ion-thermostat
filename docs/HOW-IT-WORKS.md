@@ -118,6 +118,28 @@ proven live (§6). Two behaviours define the contract:
 - The manual slot is **re-seeded from the active profile** whenever the
   user enters manual mode or the profile changes. Writes only stick
   while Touch-N-Go Manual is active.
+
+**The wall's hold state is not visible from the SAM seat.** No bus table
+reports whether the thermostat is following its schedule program or
+holding Touch-N-Go Manual: the 3B03 hold fields (bytes 11, 37, 38+)
+exist in the SAM dialect but the thermostat serves an unregistered SAM
+all-zero 3B02/3B03 replies, so the hold reader always sees zero; 3B02
+carries no activity or hold field at all; the 400A manual slot cannot be
+used as a proxy, because re-seeding makes it equal to the active profile
+on entry and stale edits survive after the wall returns to schedule. The
+only source of truth for Manual vs schedule is the wall's own screen.
+Treat every 400A write as conditional on the owner having put the wall
+in Touch-N-Go Manual by hand.
+
+That blindness is why the nursery law defends itself in firmware
+(build 61) instead of trusting the row: a row that moves to the owner's
+pair is re-asserted, a row that moves to a schedule profile is never
+adopted into the manual numbers, and a wall that refuses the same pair
+three times in a row raises `wall not adopting` on the steering status
+instead of `ok`. The one case no firmware can see: the wall leaving
+manual mode without touching the row — the manual slot still holds the
+law's pair, but the wall heats by its schedule. If the burner runs while
+the law is idle and the status is `ok`, check the wall's screen first.
 - While manual *is* active, it survives mode switches (Off→Heat→Cool)
   untouched.
 
