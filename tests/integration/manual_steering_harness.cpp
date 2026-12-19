@@ -314,6 +314,45 @@ TEST(steering_yaml_confirmed_park_then_wall_restores_previous_pair) {
   env.tick(72);
   CHECK_EQ(env.hub.writes.size(), 1);
 }
+TEST(steering_yaml_overshoot_past_cool_on_recalls_heat) {
+  // BUILD 61 regression pin for the 03:31 incident (SM4, fixed
+  // in build 60): with the wall in Heat, an overshoot past the
+  // mirrored cool-on threshold must NOT recall heat. Thresholds
+  // 71.5/71.7, target 72, manual (75, 79): cool_on = 72.5.
+  Controller env;
+  env.set_cool(79);
+  env.set_heat(75);
+  env.hub.mode = infinitesp_core::kModeHeat;  // wall in Heat
+  env.tick(71.4);  // call
+  CHECK(env.hub.writes.back() == std::make_pair(75, 79));
+  env.tick(71.8);  // stop: park (71, 83)
+  CHECK(env.hub.writes.back() == std::make_pair(71, 83));
+  env.tick(72.7);  // overshoot past cool_on 72.5 — no recall in Heat
+  CHECK_EQ(env.hub.writes.size(), 2);
+  env.tick(73.0);
+  env.tick(73.5);
+  CHECK_EQ(env.hub.writes.size(), 2);
+  CHECK_EQ(env.hub.wall.heat_f, 71);
+  CHECK(env.steering_status.state == "ok");
+}
+TEST(steering_yaml_confirmed_park_then_wall_restores_call_pair) {
+  // BUILD 61 (path #2): the park verified on the wall, then the
+  // wall re-seeded Manual from its active profile back to the
+  // call pair. The law must re-assert the park — three ticks,
+  // the park goes back out and sticks.
+  Controller env;
+  env.set_cool(79);
+  env.set_heat(75);
+  env.tick(72);  // park (71, 83) written and confirmed
+  CHECK(env.hub.writes.back() == std::make_pair(71, 83));
+  CHECK_EQ(env.hub.wall.heat_f, 71);
+  env.hub.poll(75, 79);  // the wall re-seeds Manual from its profile
+  env.tick(72);
+  CHECK(env.hub.writes.back() == std::make_pair(71, 83));
+  env.tick(72);
+  env.tick(72);
+  CHECK_EQ(env.hub.wall.heat_f, 71);
+}
 TEST(steering_yaml_new_call_supersedes_pending_stop) {
   Controller env;
   env.tick(70.3);

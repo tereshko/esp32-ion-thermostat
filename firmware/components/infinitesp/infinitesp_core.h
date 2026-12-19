@@ -1177,10 +1177,35 @@ inline SteerPairDecision steer_pair_decision(int state, int prev_state, bool man
   // used to be a separate rule below.
   if (written != desired)
     return {SteerPairAction::kWrite, desired.first, desired.second};
+  const int mh = (int) lroundf(manual_heat), mc = (int) lroundf(manual_cool);
+  // BUILD 61 (owner, 2026-12-19 — wall re-seed defect, found in
+  // the review of the 03:31 incident): the law's park verified on
+  // the wall, then the wall re-seeded its Manual slot from the
+  // active profile back to the owner's pair — and the rule below
+  // blessed it as steady state forever, so the wall kept calling
+  // heat on its corridor sensor with the status at ok. A row that
+  // MOVED to the owner's pair while the law's acknowledged intent
+  // is a different pair is re-asserted, not blessed: the law's
+  // pair goes back out.
+  //
+  // The move guard (cached != prev_cached) is the whole point:
+  // the row that did NOT move is the tick-after-adoption steady
+  // state — adoption sets the manual numbers to the row it
+  // adopted, so without the guard the tick after EVERY adoption
+  // would overwrite the just-adopted edit and revert the merged
+  // build-59 preserve-wall-edits behaviour (PR #67). A re-seed
+  // is a move; the post-adoption steady state is not. The two
+  // are indistinguishable in the moved case — a hand edit to
+  // exactly the manual numbers is overwritten too, and the owner
+  // can put it back; any other hand edit still adopts below.
+  // (written == desired and cached != written hold here: the
+  // rules above took every other shape.)
+  if (cached != prev_cached && cached.first == mh && cached.second == mc)
+    return {SteerPairAction::kWrite, desired.first, desired.second};
   // The wall already holds the owner's pair (a manual edit the
   // law adopted, or the owner driving the wall by hand): the
-  // law writes only on its next state change.
-  const int mh = (int) lroundf(manual_heat), mc = (int) lroundf(manual_cool);
+  // law writes only on its next state change — unless the row
+  // just moved there, which the rule above re-asserts.
   if (cached.first == mh && cached.second == mc)
     return {SteerPairAction::kNothing, -1, -1};
   // New manual numbers while the law is idle: remembered for

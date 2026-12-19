@@ -586,6 +586,41 @@ TEST(manual_pair_decision_adopted_edit_is_preserved_while_idle) {
   CHECK_EQ((int) d.action, (int) SteerPairAction::kNothing);
 }
 
+TEST(manual_pair_decision_reseed_to_manual_pair_is_reasserted) {
+  // BUILD 61 (owner, 2026-12-19 — wall re-seed defect, found in
+  // the review of the 03:31 incident): the law's park (71, 83)
+  // verified on the wall, then the wall re-seeded its Manual
+  // slot from the active profile back to the owner's pair
+  // (75, 79). The row MOVED to the manual pair while the law's
+  // acknowledged intent is the parked pair — re-assert the park,
+  // do not bless the re-seed as steady state (the old rule-4
+  // kNothing here kept the wall calling heat on its corridor
+  // sensor forever with the status at ok).
+  auto d = steer_pair_decision(kSteerIdle, kSteerIdle, false, {71, 83}, {71, 83}, {75, 79}, {71, 83},
+                               75.0f, 79.0f, {71, 83}, false);
+  CHECK_EQ((int) d.action, (int) SteerPairAction::kWrite);
+  CHECK_EQ(d.heat_f, 71);
+  CHECK_EQ(d.cool_f, 83);
+}
+
+TEST(manual_pair_decision_adopted_edit_still_preserved) {
+  // BUILD 61: the re-assert rule above fires only on a MOVED
+  // row. The tick after an adoption — the row unmoved, the
+  // manual numbers now equal the wall pair — is still steady
+  // state: the adopted edit stands until the next state
+  // transition (merged build-59 preserve-wall-edits behaviour,
+  // PR #67). Without the move guard this tick would overwrite
+  // the just-adopted edit.
+  auto d = steer_pair_decision(kSteerIdle, kSteerIdle, false, {71, 83}, {71, 83}, {75, 79}, {75, 79},
+                               75.0f, 79.0f, {71, 83}, false);
+  CHECK_EQ((int) d.action, (int) SteerPairAction::kNothing);
+  // Same for an adopted pair that is not the original manual
+  // pair (76/80 adopted as H=76/C=80, parked (72, 84)).
+  d = steer_pair_decision(kSteerIdle, kSteerIdle, false, {72, 84}, {72, 84}, {76, 80}, {76, 80},
+                          76.0f, 80.0f, {72, 84}, false);
+  CHECK_EQ((int) d.action, (int) SteerPairAction::kNothing);
+}
+
 TEST(manual_next_state_parked_row_goes_idle) {
   // BUILD 59 (state-machine hunt, bug 1): a wall row parked
   // (by hand, or by the dead-man) while the law is calling
