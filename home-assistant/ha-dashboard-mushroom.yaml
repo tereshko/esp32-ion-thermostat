@@ -49,26 +49,26 @@ views:
             icon: mdi:thermometer-minus
           - type: custom:mushroom-number-card
             entity: number.korridor_diy_thermostat_ion_heat_on_degf
-            name: Ion — уставка нагрева
+            name: Ion - нагрев до
             icon: mdi:fire
           - type: custom:mushroom-number-card
             entity: number.korridor_diy_thermostat_ion_heat_off_degf
-            name: Ion — уставка остановки
+            name: Ion - нагрев простоя
             icon: mdi:fire-off
           - type: custom:mushroom-number-card
-            entity: number.korridor_diy_thermostat_ion_cool_off_degf
-            name: Ion Cool Off
-            icon: mdi:snowflake
-          - type: custom:mushroom-number-card
             entity: number.korridor_diy_thermostat_ion_cool_on_degf
-            name: Ion Cool On
+            name: Ion - холод до
             icon: mdi:arrow-expand-vertical
+          - type: custom:mushroom-number-card
+            entity: number.korridor_diy_thermostat_ion_cool_off_degf
+            name: Ion - холод простоя
+            icon: mdi:snowflake
           - type: custom:mushroom-entity-card
             entity: switch.korridor_diy_thermostat_nursery_temperature_control
             name: Держать по детской
             icon: mdi:thermometer-check
       - type: grid
-        title: Manual control
+        title: Ручное управление
         cards:
           - type: custom:mushroom-number-card
             entity: number.korridor_diy_thermostat_manual_heat_setpoint
