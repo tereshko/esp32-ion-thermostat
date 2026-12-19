@@ -1,7 +1,7 @@
 name: panel-fw
 
 # R1 (external review 2026-12-08): the panel firmware builds on
-# every push/PR, like the node firmware (esphome-compile.yml)
+# PR updates and pushes to main, like the node firmware (esphome-compile.yml)
 # and the unit suite (tests.yml). A red build means the panel
 # change is not done. The host-render frames are uploaded as an
 # artifact so a UI change can be eyeballed from CI alone, and
@@ -12,7 +12,13 @@ name: panel-fw
 # (release.yml).
 on:
   push:
+    branches: [main]
   pull_request:
+
+# A PR runs once per updated head. Main still verifies each merge commit.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   panel-fw:
@@ -30,9 +36,21 @@ jobs:
           if-no-files-found: error
       - name: Install host-render dependency (libpng)
         run: sudo apt-get update && sudo apt-get install -y libpng-dev
+      - name: Cache host-render compilation objects
+        uses: ./.github/actions/setup-ccache
+        with:
+          namespace: panel-host-render-${{ hashFiles('panel-fw/platformio.ini') }}
+          source-hash: ${{ hashFiles('panel-fw/src/**', 'panel-fw/include/**', 'panel-fw/tools/host-render/**') }}
+          max-size: 128M
       - name: Render UI frames on the host LVGL build
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
         working-directory: panel-fw
         run: ./tools/host-render/run.sh
+      - name: Show compiler cache statistics
+        if: always()
+        run: ccache --show-stats
       - name: Upload rendered frames
         uses: actions/upload-artifact@v4
         with:

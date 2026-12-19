@@ -1,10 +1,16 @@
 name: tests
 
-# TESTING.md rule 3: the suite runs on every push. A red suite
+# TESTING.md rule 3: the suite runs on PR updates and pushes to main. A red suite
 # means the code is wrong until the owner says otherwise.
 on:
   push:
+    branches: [main]
   pull_request:
+
+# A PR runs once per updated head. Main still verifies each merge commit.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   unit-tests:
@@ -22,8 +28,13 @@ jobs:
         env:
           CJSON_SOURCE_DIR: ${{ github.workspace }}/tests/build/cjson
         run: bash tests/run.sh
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: .github/ci/requirements-tests.txt
       - name: Install YAML and Jinja test dependencies
-        run: python -m pip install PyYAML==6.0.3 Jinja2==3.1.6
+        run: python -m pip install -r .github/ci/requirements-tests.txt
       - name: Run thermostat automation integration tests
         run: bash tests/integration/run.sh
       - uses: actions/setup-node@v4

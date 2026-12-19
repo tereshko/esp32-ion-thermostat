@@ -28,6 +28,24 @@ rests on them, not the other way around.
 5. Refactors of tested code must be behavior-identical: the same suite,
    unmodified, stays green before and after.
 
+## CI scheduling and caches
+
+Feature branches are verified through pull requests, including every update to
+an open PR. Push checks run on `main` so each merge commit gets a fresh full
+verification. Superseded PR runs cancel; the release workflow still runs on
+main. The PTY workflow retains its existing node-path filters and also watches
+its setup dependencies.
+
+CI caches pinned Python downloads, ESP-IDF/PlatformIO toolchains, and compiler
+objects. Every job still executes its own tests, builds and artifact checks;
+no test results, firmware outputs or generated project directories are restored
+as completed checks. The clean firmware-package build still starts in a newly
+extracted ZIP directory and uses the compiler's content-checked object cache.
+Cache keys include toolchain inputs and compiler object caches validate source
+and flags. The panel ELF is linked again on CI's fresh checkout, and the build
+requires the ROM symbol guard to report success for both environments. On a
+cache miss the same commands build from scratch.
+
 ## What the suite covers
 
 - Frame codec and CRC against real captured frames.
@@ -50,7 +68,7 @@ rests on them, not the other way around.
   steady-state 0305 marker — including the commissioning
   transient, where the same 02 A8 word must read as OFF.
 - CI compile gate (`.github/workflows/esphome-compile.yml`): the
-  node firmware must compile on every push, dummy secrets.
+  node firmware must compile on every PR update and push to main, dummy secrets.
 - Host-platform scenario (`tests/host/`): the whole production
   component, compiled unmodified for ESPHome's `host` platform,
   driven against a fake wall on a PTY — the 4605 mode write is

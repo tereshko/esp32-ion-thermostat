@@ -53,4 +53,7 @@ def check(source, target, env):
     print("ROM symbol check: no project global collides with ROM linker symbols")
 
 
+# Object-file caching must not bypass the post-link guard on a warm build.
+# Always link the ELF in a fresh build directory and run this check.
+env.NoCache("$BUILD_DIR/${PROGNAME}.elf")  # noqa: F821
 env.AddPostAction("$BUILD_DIR/${PROGNAME}.elf", check)  # noqa: F821

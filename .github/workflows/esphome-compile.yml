@@ -1,13 +1,19 @@
 name: esphome-compile
 
 # TESTING.md rule 3 / TODO-REVIEW item 15: the node firmware must
-# compile on every push, with a dummy secrets.yaml. A red compile
+# compile on PR updates and pushes to main, with dummy secrets. A red compile
 # means the firmware change is not done. The unit suite has its
 # own workflow (tests.yml); this one is the build gate for the
 # ESP32 target the wall node actually runs.
 on:
   push:
+    branches: [main]
   pull_request:
+
+# A PR runs once per updated head. Main still verifies each merge commit.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   esphome-compile:
@@ -17,8 +23,25 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/ci/requirements-esphome.txt
+      - name: Cache native ESP-IDF toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/esphome/idf/frameworks
+            ~/.cache/esphome/idf/tools
+            ~/.cache/esphome/idf/component_mirror
+            ~/.cache/esphome/idf/idf-env.json
+          key: esphome-idf-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/ci/requirements-esphome.txt') }}
+      - name: Cache ESP-IDF compilation objects
+        uses: ./.github/actions/setup-ccache
+        with:
+          namespace: node-${{ hashFiles('.github/ci/requirements-esphome.txt') }}
+          source-hash: ${{ hashFiles('firmware/thermostat.yaml', 'firmware/components/**') }}
+          max-size: 512M
       - name: Install ESPHome (pinned, same version as local builds)
-        run: pip install esphome==2026.10.0
+        run: python -m pip install -r .github/ci/requirements-esphome.txt
       - name: Write dummy secrets
         run: |
           cat > firmware/secrets.yaml <<'EOF'
@@ -36,6 +59,9 @@ jobs:
           cp firmware/secrets.yaml "${{ runner.temp }}/node-clean/secrets.yaml"
           cd "${{ runner.temp }}/node-clean"
           esphome compile thermostat.yaml
+      - name: Show compiler cache statistics
+        if: always()
+        run: ccache --show-stats
       - uses: actions/upload-artifact@v4
         with:
           name: node-fw-source
