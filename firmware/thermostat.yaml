@@ -1438,8 +1438,32 @@ interval:
           id(steer_prev_cached_heat) = stored_heat;
           id(steer_prev_cached_cool) = stored_cool;
           id(steer_state) = state;
+          // (4) PAIR OWNERSHIP (build 57, extended build 59/60):
+          // write only on a state change, a manual-number
+          // change while calling, or when nothing was ever
+          // written; adopt a manual wall edit instead of
+          // overwriting it; a refused write is retried, not
+          // adopted. Build 59 (Codex): the tick waits while
+          // the hub owns a pending verification, and a
+          // dropped/disarmed write invalidates `written`
+          // above, so the decision retries instead of
+          // waiting. See infinitesp_core::steer_pair_decision.
+          //
+          // BUILD 60 (adopt gates): the decision also takes
+          // the parked pair and a write_in_flight flag. A row
+          // with a parked byte on either side is a stop, never
+          // an adoption; while the law's own write is still in
+          // flight, a moved row is not adopted either. The
+          // flag reads the (possibly invalidated) `written`
+          // local, not the globals.
+          auto parked_pr = hub->steer_pair(infinitesp_core::kSteerIdle, target, mh, mc);
+          bool write_in_flight =
+              written.first >= 0 && written.second >= 0 &&
+              hub->comfort_verify_pending() &&
+              hub->comfort_verify_armed_for(4, (uint8_t) written.first, (uint8_t) written.second);
           auto decision = infinitesp_core::steer_pair_decision(
-              state, prev_state, manual_changed, desired, written, served, prev_cached, mh, mc);
+              state, prev_state, manual_changed, desired, written, served, prev_cached, mh, mc, parked_pr,
+              write_in_flight);
           if (supersede)
             decision = {infinitesp_core::SteerPairAction::kWrite, desired.first, desired.second};
           if (decision.action == infinitesp_core::SteerPairAction::kNothing) {
@@ -1475,7 +1499,11 @@ interval:
             id(steer_written_heat) = acknowledged.first;
             id(steer_written_cool) = acknowledged.second;
             id(steer_last_logged_reason) = -1;
-            ESP_LOGI(TAG, "wall manual pair heat %d cool %d adopted - not overwritten",
+            // Build 59: an adoption rewrites the owner's
+            // manual numbers in flash — log it at WARN, not
+            // INFO, so a bad adoption is visible in the log
+            // ring instead of buried in routine lines.
+            ESP_LOGW(TAG, "wall manual pair heat %d cool %d adopted - not overwritten",
                      decision.heat_f, decision.cool_f);
             publish_status();
             return;

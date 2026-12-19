@@ -1119,6 +1119,13 @@ inline std::pair<int, int> steer_pair(int state, float target, float manual_heat
 // intent yet, or invalidated by a reset, dead-man or failed write.
 // prev_cached (-1,-1)
 // means "no row seen yet this boot".
+//   parked: the idle (parked) pair, for the adopt gate — a
+//     row at or below its heat byte (heat call) or at or
+//     above its cool byte (cool call) is a stop, never an
+//     adoption (build 59).
+//   write_in_flight: the hub's verification has not judged
+//     the law's last write yet — while true, a moved row is
+//     not adopted (build 59).
 enum class SteerPairAction : uint8_t { kNothing = 0, kWrite = 1, kAdopt = 2 };
 struct SteerPairDecision {
   SteerPairAction action;
@@ -1128,7 +1135,8 @@ struct SteerPairDecision {
 inline SteerPairDecision steer_pair_decision(int state, int prev_state, bool manual_changed,
                                              std::pair<int, int> desired, std::pair<int, int> written,
                                              std::pair<int, int> cached, std::pair<int, int> prev_cached,
-                                             float manual_heat, float manual_cool) {
+                                             float manual_heat, float manual_cool,
+                                             std::pair<int, int> parked, bool write_in_flight) {
   if (desired == cached)
     return {SteerPairAction::kNothing, -1, -1};
   // A state change always writes the new pair: this is what
@@ -1170,6 +1178,45 @@ inline SteerPairDecision steer_pair_decision(int state, int prev_state, bool man
     // wall holds a pair the manual numbers cannot represent
     // (deadband broken, out of range), in which case re-assert
     // the law's pair instead of blessing garbage.
+    //
+    // What "never overwrite it" means (build 59, Codex,
+    // merged as PR #67 — preserve wall edits): the adopt
+    // preserves the owner's edit, not just the numbers. The
+    // tick acknowledges the NEW computed pair as `written`
+    // (the parked pair while idle, the call pair while
+    // calling), so the next tick sees written == desired and
+    // the row unmoved and writes nothing — the edit stands
+    // until the next state transition. While calling, the row
+    // is preserved the same way: the call pair equals the
+    // adopted pair. Residual (documented in the PR): with
+    // the wall at the adopted heat byte above the corridor,
+    // the wall keeps calling for heat while the law is idle,
+    // and the nursery can overshoot heat_off — the owner's
+    // explicit edit wins; the law re-asserts its pair only
+    // on the next state transition.
+    //
+    // BUILD 59 (owner, 2026-12-19 — adopt gates): two moves
+    // are never adoptions. First, while the law's own write
+    // is still in flight (write_in_flight: the hub's
+    // verification has not judged it yet), the row that moved
+    // under it is not yet evidence of a manual edit — wait
+    // for the verdict instead of blessing a row our own
+    // write may still overwrite. Second, a row parked at or
+    // below the parked heat byte (heat call) — or at or above
+    // the parked cool byte (cool call) — is a STOP, not a
+    // call pair: the owner stopped the heat/cool by hand (or
+    // the dead-man parked it), and adopting it as the manual
+    // pair would rewrite the owner's numbers with a pair
+    // that cannot call (heat below the corridor) and wedge
+    // the law in its calling state forever. The wall stays
+    // parked; the state machine moves the law to Idle on the
+    // next tick (steer_next_state, parked-row rule).
+    if (write_in_flight)
+      return {SteerPairAction::kNothing, -1, -1};
+    if (state == kSteerHeat && cached.first <= parked.first)
+      return {SteerPairAction::kNothing, -1, -1};
+    if (state == kSteerCool && cached.second >= parked.second)
+      return {SteerPairAction::kNothing, -1, -1};
     if (steer_manual_pair_valid((float) cached.first, (float) cached.second))
       return {SteerPairAction::kAdopt, cached.first, cached.second};
     return {SteerPairAction::kWrite, desired.first, desired.second};

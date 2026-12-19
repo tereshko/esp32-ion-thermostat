@@ -1422,6 +1422,7 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   bool comfort_verify_last_ok_{false};            // that verification matched
   uint32_t comfort_verify_armed_seq_{0};          // arming counter, bumped on every arm
   uint32_t comfort_verify_done_seq_{0};           // arming the last completed verification judged
+  // Build 59 (write-core bug A): a queued 400A write the TX
   uint32_t last_comfort_repeat_ms_{0};            // millis() of the last R2 repeat of this row (0 = never)
   static constexpr uint32_t VERIFY_REPEAT_MIN_INTERVAL_MS = 45000;  // at most one R2 repeat per row per 45 s
 

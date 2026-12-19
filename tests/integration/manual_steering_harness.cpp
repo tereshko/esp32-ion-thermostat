@@ -21,6 +21,12 @@ struct Hub {
   std::pair<int, int> verified{-1, -1};
   const Wall &comfort_readback() const { return wall; }
   uint32_t comfort_write_sequence() const { return sequence; }
+  // Build 60 (adopt gates): the steering tick's
+  // write_in_flight flag reads whether the hub's 400A
+  // verification is still pending. In the stub the
+  // verification is pending exactly while a write is armed
+  // and not yet confirmed or dropped.
+  bool comfort_verify_pending() const { return armed; }
   bool comfort_verify_armed_for(int a, int h, int c) const {
     return a == 4 && armed && heat == h && cool == c;
   }
