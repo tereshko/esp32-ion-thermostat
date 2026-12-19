@@ -32,6 +32,13 @@ unavailable) and refresh the ESPHome device. When the reflashed
 node reconnects, the ESPHome integration discovers the new
 entities automatically:
 
+Build 57 brings the Manual Heat/Cool cards back to the dashboard
+(the numbers stayed in firmware; only the cards were removed in
+build 56). After flashing, the restored H/C are the OLD 68/76 —
+set Heat to 75 in HA, or the call pair stays 68/76 and the heat
+never starts. The numbers are now guarded (cool >= heat + 3) and
+step 0.5, defaults 75 / 79 on a clean node.
+
 - `number.korridor_diy_thermostat_nursery_target_degf` (slider 60–80, default 72),
   `number.korridor_diy_thermostat_nursery_heat_on_degf` (71.4) and
   `number.korridor_diy_thermostat_nursery_heat_off_degf` (71.8), and the two Wall Manual Setpoint sensors.
@@ -121,12 +128,15 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
    paths; they are covered by the host scenario (scenario 5).
 
 10. **Thresholds:** at target 72 / on 71.4 / off 71.8, the
-    idle wall pair is 68/76; at 71.4 °F it becomes 73/76;
-    at 71.8 °F it returns to 68/76. H/C stay whatever the wall
-    holds — they are no longer law inputs. With an invalid
-    triple (e.g. target 71.0 below heat off 71.8) the status
-    reads `invalid thresholds` and the law issues no write.
-    The Nursery Stop Drop and offset entities are gone.
+    idle wall pair is 68/76; at 71.4 °F it becomes the manual
+    pair (75/79 with the defaults — the pair the owner set in
+    HA, not a pair computed from the target); at 71.8 °F it
+    returns to 68/76. A manual edit at the wall is adopted into
+    H/C instead of being overwritten (build 57). With an
+    invalid triple (e.g. target 71.0 below heat off 71.8) the
+    status reads `invalid thresholds` and the law issues no
+    write; with an invalid manual pair it reads `invalid manual
+    pair`. The Nursery Stop Drop and offset entities are gone.
 
 ## 5. What is still pending — NOT in this update
 

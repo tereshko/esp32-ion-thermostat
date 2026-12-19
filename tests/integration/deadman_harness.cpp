@@ -71,6 +71,13 @@ struct Controller {
   Hub *infinitesp_hub = &hub;
   Number ha_heartbeat{0}, deadman_hours{1}, room1_temp{21};
   Number room_target{72};
+  // Build 57: the dead-man lambda reads the manual numbers for
+  // the parked pair and invalidates the steering law's
+  // written-pair tracker when it moves the wall pair. The
+  // harness must declare the same ids the production lambda
+  // uses, as the manual-steering harness does for the tick.
+  Number manual_heat_setpoint{75}, manual_cool_setpoint{79};
+  int steer_written_heat = -1, steer_written_cool = -1;
   Switch deadman_switch{true}, steering_switch{false};
   bool automations_enabled = true;
   bool deadman_requested = false;

@@ -124,10 +124,15 @@ Entity ids the package expects on the node side (check at install):
   `object_id:` in the firmware) and
   `number.diy_thermostat_ha_heartbeat`.
 
-## Build 56 steering entities
+## Build 57 steering entities
 
 - Manual Heat Setpoint (H), Manual Cool Setpoint (C) are persisted
-  inputs — a mirror of the wall's manual row, no longer law inputs.
+  inputs — and, since build 57, the CALL pair the nursery law
+  writes (heat and cool alike). Ranges H 40–85, C 60–99, step 0.5,
+  defaults 75 / 79; a set that would break cool >= heat + 3 is
+  rejected, the number keeps its previous value, and an invalid
+  restored pair is reset to 75 / 79 at boot. A manual edit at the
+  wall is adopted into H/C instead of being overwritten.
 - Nursery Target °F (slider 60–80, step 0.5, default 72), Nursery
   Heat On °F (box 50–90, step 0.1, default 71.4) and Nursery Heat
   Off °F (box 50–90, step 0.1, default 71.8). Expected live IDs:
@@ -138,8 +143,9 @@ Entity ids the package expects on the node side (check at install):
   and offset numbers (build 55 / PR #29) are gone.
 - Wall Manual Heat/Cool Setpoint are independent, read-only 400A readings.
 - Steering Status reports `invalid thresholds` if the triple is
-  invalid (heat on >= heat off, or heat off > target): the law
-  freezes and writes nothing until the triple is valid again.
+  invalid (heat on >= heat off, or heat off > target), and
+  `invalid manual pair` if H/C fail the guard: the law freezes and
+  writes nothing until the values are valid again.
 
 ## Home Assistant package — automation logic in one line each
 

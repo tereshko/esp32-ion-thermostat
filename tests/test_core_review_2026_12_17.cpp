@@ -12,16 +12,16 @@ using namespace infinitesp_core;
 
 TEST(CR_steer_pair_nan_target_refuses) {
   for (int state : {kSteerIdle, kSteerHeat, kSteerCool}) {
-    const auto nan_pair = steer_pair(state, NAN);
+    const auto nan_pair = steer_pair(state, NAN, 75.0f, 79.0f);
     CHECK(nan_pair.first < 0 && nan_pair.second < 0);
-    const auto inf_pair = steer_pair(state, INFINITY);
+    const auto inf_pair = steer_pair(state, INFINITY, 75.0f, 79.0f);
     CHECK(inf_pair.first < 0 && inf_pair.second < 0);
   }
-  CHECK(steer_pair(kSteerIdle, INFINITY).first < 0);
+  CHECK(steer_pair(kSteerIdle, INFINITY, 75.0f, 79.0f).first < 0);
 }
 
 TEST(CR_steer_pair_nan_never_reaches_max_cooling) {
-  auto p = steer_pair(kSteerIdle, NAN);
+  auto p = steer_pair(kSteerIdle, NAN, 75.0f, 79.0f);
   CHECK_EQ(p.first, -1);
   CHECK_EQ(p.second, -1);
 }

@@ -179,20 +179,20 @@ max 2 columns) built on
   build 47): \"Статус слежения за детской\" — Steering Status
   template card, text is the status itself (`ok` / `off` /
   `BLE stale N s` / `BLE out of range` / `clock unsynced` / `NaN` /
-  `row cache stale` / `write refused`); icon green when `ok`, grey
-  when `off`, red otherwise. \"Включение (сдвиг)\" / \"Выключение
-  (сдвиг)\" — nursery on/off offset numbers (PR #29, moved here from
-  Управление so all steering tuning sits in one place), slider
-  display. \"Dump Log\" — template card whose tap presses
+  `row cache stale` / `write refused` / `invalid thresholds` /
+  `invalid manual pair`); icon green when `ok`, grey when `off`, red otherwise.
+  \"Dump Log\" — template card whose tap presses
   `button.*_dump_log` (R7, replays the last ~100 log lines).
   \"Прошивка узла\" — node firmware version entity card (PR #31,
   moved here from the Rooms chips, e.g. `node-fw build 47`).
 - **Управление (Control) grid**:
   - Mode select — `select.*_hvac_mode`.
-  - \"Отступ при остановке\" — parking drop D, slider display.
+  - \"Цель\" — Nursery Target, slider display.
+  - \"Включаем тепло при\" / \"Выключаем тепло при\" — the absolute
+    heat on/off thresholds.
   - \"Держать по детской\" — the nursery control switch.
   - \"Тепло вручную\" / \"Холод вручную\" — manual heat/cool setpoint
-    numbers, slider display.
+    numbers (build 57: the call pair the law writes), box display.
 - **Печь (Furnace) grid** (PR #35): \"Горелка\" — Burner Active;
   \"Ступень нагрева\" — IDU heat stage (0/1/2, accepted demand, not
   flame proof); \"Вентилятор\" — blower RPM; \"Расход воздуха\" —

@@ -96,12 +96,15 @@ TEST(steer_pair_table) {
   p = fixture_pair(kSteerIdle, 73.0f);
   CHECK_EQ(p.first, 69);
   CHECK_EQ(p.second, 77);
+  // Build 57: the call pair is the owner's manual pair
+  // (75, 79), not a computed (target+1, target+4) / (target-4,
+  // target-1) — the fixture defaults are the owner's numbers.
   p = fixture_pair(kSteerHeat, 73.0f);
-  CHECK_EQ(p.first, 74);
-  CHECK_EQ(p.second, 77);
+  CHECK_EQ(p.first, 75);
+  CHECK_EQ(p.second, 79);
   p = fixture_pair(kSteerCool, 73.0f);
-  CHECK_EQ(p.first, 69);
-  CHECK_EQ(p.second, 72);
+  CHECK_EQ(p.first, 75);
+  CHECK_EQ(p.second, 79);
 }
 
 TEST(steer_pair_target_rounding) {
@@ -135,23 +138,25 @@ TEST(steer_pair_edge_clamps) {
   p = fixture_pair(kSteerIdle, 51.0f);
   CHECK_EQ(p.first, 50);
   CHECK_EQ(p.second, 55);
-  p = fixture_pair(kSteerCool, 51.0f);
-  CHECK_EQ(p.first, 50);
-  CHECK_EQ(p.second, 53);
-  p = fixture_pair(kSteerHeat, 51.0f);
-  CHECK_EQ(p.first, 52);
-  CHECK_EQ(p.second, 55);
   // High edge: cool above 99 pins cool = 99, heat = cool - 3.
   // 98 clamps to 96 in the fixture (the pair is built from 96).
   p = fixture_pair(kSteerIdle, 98.0f);
   CHECK_EQ(p.first, 92);
   CHECK_EQ(p.second, 99);
+  // Build 57: a call pair is the owner's manual pair (75, 79)
+  // at any target — the target clamps do not touch it.
+  p = fixture_pair(kSteerCool, 51.0f);
+  CHECK_EQ(p.first, 75);
+  CHECK_EQ(p.second, 79);
+  p = fixture_pair(kSteerHeat, 51.0f);
+  CHECK_EQ(p.first, 75);
+  CHECK_EQ(p.second, 79);
   p = fixture_pair(kSteerHeat, 98.0f);
-  CHECK_EQ(p.first, 96);
-  CHECK_EQ(p.second, 99);
+  CHECK_EQ(p.first, 75);
+  CHECK_EQ(p.second, 79);
   p = fixture_pair(kSteerCool, 98.0f);
-  CHECK_EQ(p.first, 92);
-  CHECK_EQ(p.second, 95);
+  CHECK_EQ(p.first, 75);
+  CHECK_EQ(p.second, 79);
 }
 
 TEST(steer_pair_always_respects_deadband) {
@@ -262,15 +267,15 @@ TEST(steer_thresholds_invalid_freezes_state) {
   // reaches the law cannot start or stop a call.
   const float t = 72.0f;
   auto next_bad = [t](int state, float sensor) {
-    return steer_next_state(state, sensor, t, 71.8f, 71.4f, -1, -1, 71);
+    return steer_next_state(state, sensor, t, 71.8f, 71.4f, -1, -1, 71, 75.0f, 79.0f);
   };
   CHECK_EQ(next_bad(kSteerIdle, 60.0f), kSteerIdle);
   CHECK_EQ(next_bad(kSteerIdle, 90.0f), kSteerIdle);
   CHECK_EQ(next_bad(kSteerHeat, 90.0f), kSteerHeat);
   CHECK_EQ(next_bad(kSteerCool, 60.0f), kSteerCool);
   // Same for a non-finite triple.
-  CHECK_EQ(steer_next_state(kSteerIdle, 60.0f, NAN, 71.4f, 71.8f, -1, -1, 71), kSteerIdle);
-  CHECK_EQ(steer_next_state(kSteerHeat, 90.0f, 72.0f, 71.4f, INFINITY, -1, -1, 71), kSteerHeat);
+  CHECK_EQ(steer_next_state(kSteerIdle, 60.0f, NAN, 71.4f, 71.8f, -1, -1, 71, 75.0f, 79.0f), kSteerIdle);
+  CHECK_EQ(steer_next_state(kSteerHeat, 90.0f, 72.0f, 71.4f, INFINITY, -1, -1, 71, 75.0f, 79.0f), kSteerHeat);
 }
 
 TEST(steer_off_reset_pair_always_respects_deadband) {

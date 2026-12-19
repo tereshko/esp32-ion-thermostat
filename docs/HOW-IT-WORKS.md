@@ -426,19 +426,25 @@ node build; `firmware/home-assistant.yaml` is its HA package.
   bus health).
 - Control: ten setpoint numbers (heat/cool × 5 activities) through the
   single guarded write-core of §6 — no climate component.
-- Sensor steering (D12, build 56) uses three absolute thresholds:
+- Sensor steering (D12, build 57) uses three absolute thresholds:
   Nursery Target (default 72 °F, slider 60–80), Nursery Heat On
   (71.4 °F) and Nursery Heat Off (71.8 °F). Cool mirrors from the
   target: cool starts at target + (target − heat on) and stops at
   target + (target − heat off). The stop drop D is a fixed 4 °F in
   firmware now — no longer a number — and the on/off offsets are
-  gone. Manual H/C are a mirror of the wall's manual row, not law
-  inputs. Every 30 s:
+  gone. The CALL pair is the owner's manual pair (H, C) from the
+  Manual Heat/Cool numbers (defaults 75 / 79, guarded
+  cool >= heat + 3): the thresholds decide WHEN to call/stop, the
+  manual pair decides WHAT is written. The pair is written only
+  on a law state change, on a manual-number change while calling,
+  or when nothing was ever written — a steady-state tick whose
+  wall row moved adopts the manual edit into H/C instead of
+  overwriting it (build 57 fixed the build 56 overwrite). Every 30 s:
   - Heat starts at sensor ≤ heat on and stops at sensor ≥ heat off.
-    The heat pair is (target+1, target+4).
+    The heat pair is the manual pair.
   - Cool starts at sensor ≥ target + (target − heat on) and stops
-    at sensor ≤ target + (target − heat off). The cool pair is
-    (target−4, target−1).
+    at sensor ≤ target + (target − heat off). The cool pair is the
+    manual pair too.
   - Idle is (target−4, target+4). A running compressor may adopt
     cool above the cool-off mirror; a running blower with
     compressor off and stored heat above target−2 may adopt heat
@@ -448,7 +454,8 @@ node build; `firmware/home-assistant.yaml` is its HA package.
   The rails change the other byte only when needed to retain the gap.
   An invalid triple (heat on ≥ heat off, or heat off > target)
   reports `invalid thresholds` and freezes the law — no write —
-  until the triple is valid again. Stale (>900 s), missing or
+  until the triple is valid again, and an invalid manual pair
+  reports `invalid manual pair` the same way. Stale (>900 s), missing or
   out-of-range BLE (−10…50 °C) also prevents writes. Manual H/C
   survive the wall's read-back, which is shown separately as Wall
   Manual Heat/Cool Setpoint. Switching off restores the target
