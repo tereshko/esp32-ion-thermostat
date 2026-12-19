@@ -805,6 +805,13 @@ inline bool verify_currently_ok(bool last_ok, uint32_t armed_seq, uint32_t done_
   return last_ok && armed_seq != 0 && done_seq == armed_seq;
 }
 
+// Build 61 (path #3): consecutive 400A VERIFY MISMATCHes of the
+// currently armed write that mean the wall is not adopting the
+// pair (not in Touch-N-Go Manual, or re-seeding every write).
+// After this many, the steering status stops saying "ok" and
+// names the wall instead (kWallNotAdopting).
+inline constexpr uint8_t kComfortVerifyMismatchStuckThreshold = 3;
+
 // ------------------------------------------------------------
 // Write guards (pure decisions; the component supplies the
 // ages/intervals and owns the logging and the side effects).
@@ -936,6 +943,15 @@ enum class SteerSensorReason : uint8_t {
   // law validates it again — under a NEW value, 10, because 8
   // stays retired: a stale reason must never be reinterpreted.
   kInvalidManualPair = 10,  // manual heat/cool pair fails steer_manual_pair_valid
+  // Build 61 (path #3, owner 2026-12-19): the wall has refused
+  // the same 400A pair three times in a row — it is not
+  // adopting the pair (not in Touch-N-Go Manual, or re-seeding
+  // every write). A mismatch never sets a reason by itself; the
+  // component counts them and the tick raises this reason when
+  // the count reaches kComfortVerifyMismatchStuckThreshold.
+  // Values 0-10 never move (a stale reason must never be
+  // reinterpreted), so this takes the next free value, 11.
+  kWallNotAdopting = 11,  // wall refused the same 400A pair 3x in a row
 };
 
 inline SteerSensorReason steer_sensor_reason(float t_c, int ble_age_s, int now_ts) {
@@ -974,6 +990,8 @@ inline const char *steer_sensor_reason_name(SteerSensorReason r) {
       return "invalid thresholds";
     case SteerSensorReason::kInvalidManualPair:
       return "invalid manual pair";
+    case SteerSensorReason::kWallNotAdopting:
+      return "wall not adopting";
   }
   return "unknown";
 }

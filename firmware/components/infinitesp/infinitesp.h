@@ -885,6 +885,12 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   bool comfort_pair_verified(uint8_t activity, uint8_t heat_f, uint8_t cool_f) const;
   bool comfort_fan_verified(uint8_t activity, uint8_t fan_mode) const;
   bool comfort_verify_armed_for(uint8_t activity, uint8_t heat_f, uint8_t cool_f) const;
+  // Build 61 (path #3): the currently armed 400A write has been
+  // refused by the wall kComfortVerifyMismatchStuckThreshold
+  // times in a row — the wall is not adopting the pair. False
+  // once nothing is pending (a stale count from a finished
+  // verification never reports stuck).
+  bool comfort_verify_mismatch_stuck() const;
   // Read-back getters for any activity (row bytes from the poll
   // cache; -1 while the row is not cached yet).
   int get_activity_heat_f(uint8_t activity) const;
@@ -1429,6 +1435,11 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   bool comfort_verify_last_ok_{false};            // that verification matched
   uint32_t comfort_verify_armed_seq_{0};          // arming counter, bumped on every arm
   uint32_t comfort_verify_done_seq_{0};           // arming the last completed verification judged
+  // Build 61 (path #3): consecutive VERIFY MISMATCHes of the
+  // currently armed 400A write. Reset on every new arming (a
+  // new write starts a fresh count); only meaningful while a
+  // verification is pending — see comfort_verify_mismatch_stuck.
+  uint8_t comfort_verify_mismatch_count_{0};
   // Build 60 (C1, four-agent review): ONE deferred verification
   // slot. The armed slot holds one write; a second write queued
   // while the first is pending used to silently re-arm the slot

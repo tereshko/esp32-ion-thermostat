@@ -632,6 +632,12 @@ TEST(manual_pair_matches_profile) {
   CHECK(!steer_pair_matches_profile({-1, -1}, profiles));
 }
 
+TEST(manual_wall_not_adopting_reason_name) {
+  // BUILD 61 (path #3): the new status reason and its text.
+  CHECK(std::string(steer_sensor_reason_name(SteerSensorReason::kWallNotAdopting)) == "wall not adopting");
+  CHECK(steer_status_text(SteerSensorReason::kWallNotAdopting, 0) == "wall not adopting");
+}
+
 TEST(manual_next_state_parked_row_goes_idle) {
   // BUILD 59 (state-machine hunt, bug 1): a wall row parked
   // (by hand, or by the dead-man) while the law is calling

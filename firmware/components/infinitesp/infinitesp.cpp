@@ -1638,6 +1638,15 @@ void InfinitESPComponent::handle_reply_(bool own_poll_matched, uint32_t poll_tx_
           ESP_LOGW("InfinitESP", "400A write VERIFY MISMATCH (activity %u): reply row too short (%u bytes)",
                    comfort_verify_activity_, (unsigned) data.size());
         }
+        // Build 61 (path #3): the wall refused the armed pair.
+        // Count consecutive refusals of this arming — the
+        // steering tick escalates to "wall not adopting" at
+        // kComfortVerifyMismatchStuckThreshold instead of
+        // reporting ok forever. A supersede below resets the
+        // count (activate_deferred_verify_ arms a new pair); a
+        // repeat keeps counting the same pair.
+        if (comfort_verify_mismatch_count_ < 255)
+          comfort_verify_mismatch_count_++;
         // Build 60 (C1): if the deferred write already went out
         // and overwrote bytes this write was verifying (same
         // activity, overlapping mask), the armed write is
@@ -3352,6 +3361,10 @@ bool InfinitESPComponent::write_comfort_bytes_(uint8_t activity, int heat_f, int
     // sets this when the frame actually leaves (mark_verify_sent_).
     comfort_verify_sent_ = false;
     comfort_verify_armed_seq_++;  // this arming owns the next completion; a stale OK never counts
+    // Build 61 (path #3): a new write starts a fresh mismatch
+    // count — refusals of the previous pair must not make the
+    // new one report stuck before it is even judged.
+    comfort_verify_mismatch_count_ = 0;
     ESP_LOGI("InfinitESP", "400A %s entry write queued (heat %u, cool %u, fan %u)", ACTIVITY_NAMES[activity],
              new_row[base + 0], new_row[base + 1], new_row[base + 2]);
   }
@@ -3572,6 +3585,9 @@ void InfinitESPComponent::activate_deferred_verify_() {
   comfort_verify_pending_ = true;
   comfort_verify_sent_ = comfort_verify_deferred_sent_;
   comfort_verify_armed_seq_++;
+  // Build 61 (path #3): the deferred write is a new arming —
+  // refusals of the superseded pair do not carry over.
+  comfort_verify_mismatch_count_ = 0;
   comfort_verify_deferred_ = false;
   comfort_verify_deferred_sent_ = false;
   ESP_LOGI("InfinitESP", "400A deferred verification armed (activity %u)", comfort_verify_activity_);
@@ -3618,6 +3634,15 @@ bool InfinitESPComponent::comfort_fan_verified(uint8_t activity, uint8_t fan_mod
                                             comfort_verify_done_seq_))
     return false;
   return infinitesp_core::comfort_fan(comfort_verify_last_row_, activity) == (int) fan_mode;
+}
+
+// Build 61 (path #3): stuck only while a verification is
+// pending — a count left over from a finished verification
+// (verified, disarmed, repeat refused) never reports stuck;
+// the next arming resets the count to zero.
+bool InfinitESPComponent::comfort_verify_mismatch_stuck() const {
+  return comfort_verify_pending_ &&
+         comfort_verify_mismatch_count_ >= infinitesp_core::kComfortVerifyMismatchStuckThreshold;
 }
 
 bool InfinitESPComponent::comfort_verify_armed_for(uint8_t activity, uint8_t heat_f,

@@ -20,6 +20,18 @@ struct Hub {
   uint32_t sequence = 0;
   bool defer = false, armed = false, refuse = false;
   std::pair<int, int> verified{-1, -1};
+  // Build 61 (path #3): consecutive mismatches of the armed pair.
+  int mismatch_count = 0;
+  bool comfort_verify_mismatch_stuck() const {
+    return armed && mismatch_count >= infinitesp_core::kComfortVerifyMismatchStuckThreshold;
+  }
+  // Simulate a 400A reply judging the armed write a mismatch:
+  // the wall does not serve the queued pair; the repeat keeps
+  // the verification armed on the same pair.
+  void mismatch() {
+    if (armed)
+      mismatch_count++;
+  }
   const Wall &comfort_readback() const { return wall; }
   uint32_t comfort_write_sequence() const { return sequence; }
   // Build 60 (adopt gates): the steering tick's
@@ -80,6 +92,7 @@ struct Hub {
     writes.emplace_back(h, c);
     ++sequence;
     verified = {-1, -1};
+    mismatch_count = 0;  // Build 61 (path #3): a new arming starts a fresh count
     armed = true;
     if (!defer) confirm();
     return true;
@@ -389,6 +402,31 @@ TEST(steering_yaml_reseed_to_profile_is_not_adopted) {
   env.tick(72);
   CHECK_EQ(env.hub.writes.size(), 3);
   CHECK_EQ(env.hub.wall.heat_f, 71);
+}
+TEST(steering_yaml_wall_not_adopting_after_repeated_mismatch) {
+  // BUILD 61 (path #3): the wall refuses the same pair three
+  // times in a row — the status stops saying "ok" and names the
+  // wall. One or two mismatches still read "ok"; adopting the
+  // pair clears it.
+  Controller env;
+  env.set_cool(79);
+  env.set_heat(75);
+  env.hub.defer = true;
+  env.tick(72);  // park (71, 83) queued, verification armed
+  CHECK(env.hub.armed);
+  CHECK(env.steering_status.state == "ok");
+  env.hub.mismatch();  // 1st refusal
+  env.tick(72);
+  CHECK(env.steering_status.state == "ok");
+  env.hub.mismatch();  // 2nd refusal
+  env.tick(72);
+  CHECK(env.steering_status.state == "ok");
+  env.hub.mismatch();  // 3rd refusal — stuck
+  env.tick(72);
+  CHECK(env.steering_status.state == "wall not adopting");
+  env.hub.confirm();  // the wall adopts the park after all
+  env.tick(72);
+  CHECK(env.steering_status.state == "ok");
 }
 TEST(steering_yaml_new_call_supersedes_pending_stop) {
   Controller env;

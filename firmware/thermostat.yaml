@@ -1400,6 +1400,20 @@ interval:
             return;
           }
           auto *hub = id(infinitesp_hub);
+          // BUILD 61 (path #3): the wall has refused the same
+          // 400A pair three times in a row — it is not in
+          // Touch-N-Go Manual (or re-seeds every write), so the
+          // law is not governing the wall. Say so instead of
+          // "ok": the mismatch counter is the escalation (a
+          // mismatch never sets a reason by itself), and it
+          // clears the moment the wall adopts a pair. A more
+          // specific reason below (stale row cache, refused
+          // write) still overrides this one.
+          if (hub->comfort_verify_mismatch_stuck()) {
+            id(steer_sensor_reason) = (int) infinitesp_core::SteerSensorReason::kWallNotAdopting;
+            if (warn_due(infinitesp_core::SteerSensorReason::kWallNotAdopting))
+              ESP_LOGW(TAG, "wall not adopting the 400A pair (3 verify mismatches in a row) - check Touch-N-Go Manual on the wall");
+          }
           int stored_heat = hub->comfort_readback().heat(4);
           int stored_cool = hub->comfort_readback().cool(4);
           // The law writes the 400A manual pair as a full-row
