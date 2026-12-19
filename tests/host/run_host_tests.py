@@ -424,17 +424,23 @@ class FakeWall(threading.Thread):
         while not self.stop_flag:
             self._maybe_emit_furnace()
             now = time.time()
-            # While flooding, a 400A reply every ~15 ms keeps the
+            # While flooding, a 400A reply every ~10 ms keeps the
             # bus busy (the component's drain needs 50 ms of idle
             # before it sends). The select timeout shrinks with it
-            # so the flood cadence holds. 15 ms, not 20: the first
-            # run at 20 ms flaked once when scheduling jitter
-            # opened a >50 ms gap and the drain fired through it;
-            # the ~15 ms cadence leaves a 3x margin to the gate.
+            # so the flood cadence holds. 10 ms, not 15: the 15 ms
+            # cadence (PR #50, ex 20 ms) flaked in CI on 2026-12-19
+            # — the runner sustained only ~19 ms (2616 frames in
+            # 50.6 s), so the 3x margin to the 50 ms gate was not
+            # there in practice, scheduling jitter opened a gap,
+            # and the drain fired a queued write through it before
+            # the wall's newer row was observed. The same commit
+            # passed the same job 7 s earlier, so this is the
+            # rig's timing, not the component: the drop logic
+            # itself is unchanged and still drops on a newer row.
             if now < self.flood_until:
                 if now >= self.next_flood_emit:
                     self._emit_flood_reply()
-                    self.next_flood_emit = now + 0.015
+                    self.next_flood_emit = now + 0.010
                 timeout = 0.005
             else:
                 timeout = 0.2

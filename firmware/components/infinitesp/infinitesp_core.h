@@ -33,7 +33,7 @@ namespace infinitesp_core {
 // text sensor and prints it in the boot log, so the build the
 // live node runs is visible in HA. Pinned by
 // tests/test_node_version.cpp.
-inline constexpr int kNodeFwVersion = 55;
+inline constexpr int kNodeFwVersion = 56;
 
 // ------------------------------------------------------------
 // Frame codec (ABCD bus).
@@ -824,56 +824,59 @@ inline bool rate_limit_ok(uint32_t last_write_ms, uint32_t now_ms, uint32_t min_
 }
 
 // ------------------------------------------------------------
-// Nursery steering law (owner decision D12, 2026-12-01).
-// One target; the wall's row stores a pair, so the unused byte
-// is parked at the minimum legal separation and never pursued.
-// State: 0 idle, 1 heat call, 2 cool call. All temperatures are
-// degrees Fahrenheit; the target is rounded to whole degrees
-// (lroundf) for the pair, thresholds compare against the raw
-// float target.
+// Nursery steering law (owner decision D12, 2026-12-01;
+// absolute thresholds, owner 2026-12-18, build 56).
+// Three numbers, all absolute degrees Fahrenheit, all set
+// from Home Assistant: the target (Nursery Target), and the
+// heat start/stop temperatures (Nursery Heat On / Heat Off).
+// The wall's row stores a pair, so the unused byte is parked
+// 4 F away (D, build 56: a constant, no longer a number) and
+// never pursued. State: 0 idle, 1 heat call, 2 cool call.
+// The target is rounded to whole degrees (lroundf) for the
+// pair; thresholds compare against the raw float values.
 //
-// The hysteresis thresholds are symmetric offsets from the
-// target, shared by heat and cool (mirrored), and adjustable
-// from Home Assistant (owner, 2026-12-12):
-//   start heat: sensor <= target - on_off   stop heat: sensor >= target - off_off
-//   start cool: sensor >= target + on_off   stop cool: sensor <= target + off_off
-// (The stop thresholds sit inside the target because the
-// equipment's own tail carries the room the rest of the way.)
-// Defaults on_off 0.7 / off_off 0.3 are the original law.
-// The on offset must stay strictly above the off offset: an
-// inverted pair (on <= off) would chatter the furnace, so an
-// insane pair is never applied — it falls back to the
-// defaults (see steer_sanitize_thresholds).
+//   start heat: sensor <= heat_on    stop heat: sensor >= heat_off
+//   start cool: sensor >= cool_on    stop cool: sensor <= cool_off
+//   cool_on  = target + (target - heat_on)   (mirrored around the target)
+//   cool_off = target + (target - heat_off)
+// Owner's example (target 72): heat starts at 71.4 and stops
+// at 71.8; cool mirrors to 72.6 / 72.2.
+//
+// The triple must satisfy heat_on < heat_off <= target, all
+// finite and inside the writable 40..99 band (the HA numbers
+// enforce the narrower 60..80 / 50..90 ranges on top). A set
+// that would break the triple is REJECTED in the yaml (the
+// number keeps its previous value, the status says so); the
+// core never applies an invalid triple either —
+// steer_next_state returns the state unchanged. There is no
+// fallback to defaults: a frozen law is diagnosable, a
+// silently substituted threshold is not.
 // ------------------------------------------------------------
 constexpr int kSteerIdle = 0;
 constexpr int kSteerHeat = 1;
 constexpr int kSteerCool = 2;
-constexpr float kSteerStopDropDefault = 4.0f;
-constexpr float kSteerOnOffsetDefault = 0.7f;
-constexpr float kSteerOffOffsetDefault = 0.3f;
-constexpr float kSteerOnOffsetMin = 0.1f;
-constexpr float kSteerOnOffsetMax = 1.5f;
-constexpr float kSteerOffOffsetMin = 0.1f;
-constexpr float kSteerOffOffsetMax = 1.0f;
+// D, the parking distance of the unused pair byte (build 56:
+// a constant 4, no longer an HA number).
+constexpr float kSteerStopDrop = 4.0f;
+// Fallback target for the switch-off reset when the target is
+// NaN/inf (build 54 behaviour, restored in build 56).
+constexpr float kSteerFallbackTargetF = 72.0f;
 
-struct SteerThresholds {
-  float on_off{kSteerOnOffsetDefault};
-  float off_off{kSteerOffOffsetDefault};
-};
-
-// Sane = both offsets inside their HA ranges and the on offset
-// strictly above the off offset (the hysteresis must stay open).
-inline bool steer_thresholds_sane(float on_off, float off_off) {
-  return on_off >= kSteerOnOffsetMin && on_off <= kSteerOnOffsetMax &&
-         off_off >= kSteerOffOffsetMin && off_off <= kSteerOffOffsetMax && on_off > off_off;
+// Valid = finite, inside the writable band, and the hysteresis
+// open: heat_on strictly below heat_off, heat_off at or below
+// the target (so the mirrored cool thresholds stay open too).
+inline bool steer_thresholds_valid(float target, float heat_on, float heat_off) {
+  return std::isfinite(target) && std::isfinite(heat_on) && std::isfinite(heat_off) &&
+         target >= 40 && target <= 99 && heat_on >= 40 && heat_on <= 99 &&
+         heat_off >= 40 && heat_off <= 99 && heat_on < heat_off && heat_off <= target;
 }
 
-// Never apply an insane pair: fall back to the original law's
-// thresholds instead of inverting the hysteresis.
-inline SteerThresholds steer_sanitize_thresholds(float on_off, float off_off) {
-  if (steer_thresholds_sane(on_off, off_off))
-    return {on_off, off_off};
-  return {kSteerOnOffsetDefault, kSteerOffOffsetDefault};
+// Mirrored cool thresholds (see the header above).
+inline float steer_cool_on_f(float target, float heat_on) {
+  return target + (target - heat_on);
+}
+inline float steer_cool_off_f(float target, float heat_off) {
+  return target + (target - heat_off);
 }
 
 // ------------------------------------------------------------
@@ -914,16 +917,21 @@ enum class SteerSensorReason : uint8_t {
   // R1 (2026-12-15): the two silences B7 does not cover. The
   // values 0-5 are B7's and never move — the YAML global
   // steer_sensor_reason stores the raw int, and a renumber
-  // would silently reinterpret a stale reason. The law writes
-  // the 400A manual pair from the poll cache, so a missing or
-  // too-old row base is a different silence from a bad sensor
-  // reading, and a guard refusal after the checks pass is a
-  // third one: each needs its own reason or the C1 diagnosis
-  // ("why did the law not move the pair at 03:47?") is
-  // unanswerable from the status entity.
+  // would silently reinterpret a stale reason. Build 56
+  // retires 8 (the manual-pair law is gone) and adds 9; the
+  // old values 0-7 still never move. The law writes the 400A
+  // manual pair from the poll cache, so a missing or too-old
+  // row base is a different silence from a bad sensor reading,
+  // and a guard refusal after the checks pass is a third one:
+  // each needs its own reason or the C1 diagnosis ("why did
+  // the law not move the pair at 03:47?") is unanswerable from
+  // the status entity.
   kRowCacheStale = 6,  // 400A manual row not cached yet, or its cache older than the 90 s write ceiling
   kWriteRefused = 7,   // row cache fresh, but the hub write-core refused the law's write
-  kInvalidManualPair = 8,
+  // 8 (kInvalidManualPair) retired with the build-55 manual-pair
+  // law: the law no longer validates an H/C pair, so the value
+  // is never produced again — it stays unassigned, not reused.
+  kInvalidThresholds = 9,  // target / heat-on / heat-off triple fails steer_thresholds_valid
 };
 
 inline SteerSensorReason steer_sensor_reason(float t_c, int ble_age_s, int now_ts) {
@@ -958,8 +966,8 @@ inline const char *steer_sensor_reason_name(SteerSensorReason r) {
       return "row cache stale";
     case SteerSensorReason::kWriteRefused:
       return "write refused";
-    case SteerSensorReason::kInvalidManualPair:
-      return "write refused: invalid manual pair";
+    case SteerSensorReason::kInvalidThresholds:
+      return "invalid thresholds";
   }
   return "unknown";
 }
@@ -1006,27 +1014,25 @@ inline bool deadman_may_write(bool steering_on, SteerSensorReason sensor_reason)
   return !(steering_on && sensor_reason == SteerSensorReason::kOk);
 }
 
-// Manual H/C are the user's targets. D only moves the parked bytes.
-inline bool steer_manual_pair_valid(float heat, float cool) {
-  return std::isfinite(heat) && std::isfinite(cool) &&
-         heat >= 40 && heat <= 99 && cool >= 40 && cool <= 99 &&
-         cool >= heat + 3;
-}
-
-inline bool steer_stop_drop_valid(float drop) {
-  return std::isfinite(drop) && drop >= 2 && drop <= 8;
-}
-
-inline float steer_sanitize_stop_drop(float drop) {
-  return steer_stop_drop_valid(drop) ? drop : kSteerStopDropDefault;
-}
-
-inline std::pair<int, int> steer_pair(int state, float heat, float cool, float drop) {
-  if (!steer_manual_pair_valid(heat, cool))
+// The wall pair is a pure function of (state, target):
+//   heat call: (target+1, target+4)
+//   idle:      (target-4, target+4)
+//   cool call: (target-4, target-1)
+// The target is rounded once (lroundf, halves away from zero);
+// adding an integer offset commutes with the rounding, so the
+// pair is the same whether the offset is applied before or
+// after it. A non-finite target refuses (-1, -1): the pair
+// builder never emits a guess, so the dead-man's "parked
+// first < 0" check and the law's row-cache check both treat
+// it as "no pair". The clamps pin the pair inside the
+// writable 50..99 band and repair the deadband only if the
+// clamp actually narrowed it.
+inline std::pair<int, int> steer_pair(int state, float target) {
+  if (!std::isfinite(target))
     return {-1, -1};
-  drop = steer_sanitize_stop_drop(drop);
-  int ph = (int) lroundf(state == kSteerHeat ? heat : heat - drop);
-  int pc = (int) lroundf(state == kSteerCool ? cool : cool + drop);
+  int t = (int) lroundf(target);
+  int ph = state == kSteerHeat ? t + 1 : t - 4;
+  int pc = state == kSteerCool ? t - 1 : t + 4;
   // Clamp the lower heat rail first, then the upper cool rail.
   // Repair a deadband only if the clamp actually narrowed it.
   if (ph < 50) {
@@ -1042,31 +1048,41 @@ inline std::pair<int, int> steer_pair(int state, float heat, float cool, float d
 
 // Adoption precedes normal hysteresis. The blower tail alone never adopts a
 // parked byte, including the lower clamp. A colder sensor can always start.
-inline int steer_next_state(int state, float sensor_f, float heat, float cool, float drop,
-                            int compressor, int blower_rpm, int stored_heat_f,
-                            float on_off = kSteerOnOffsetDefault,
-                            float off_off = kSteerOffOffsetDefault) {
-  if (!steer_manual_pair_valid(heat, cool))
+// An invalid threshold triple freezes the state machine: the yaml
+// rejects bad sets and records kInvalidThresholds, and the core
+// never moves on a triple it cannot trust.
+inline int steer_next_state(int state, float sensor_f, float target, float heat_on, float heat_off,
+                            int compressor, int blower_rpm, int stored_heat_f) {
+  if (!steer_thresholds_valid(target, heat_on, heat_off))
     return state;
-  const auto th = steer_sanitize_thresholds(on_off, off_off);
-  const int parked_heat = steer_pair(kSteerIdle, heat, cool, drop).first;
-  if (compressor == 1 && state != kSteerCool && sensor_f > cool + th.off_off)
+  const float cool_on = steer_cool_on_f(target, heat_on);
+  const float cool_off = steer_cool_off_f(target, heat_off);
+  const int parked_heat = steer_pair(kSteerIdle, target).first;
+  if (compressor == 1 && state != kSteerCool && sensor_f > cool_off)
     state = kSteerCool;
   else if (compressor == 0 && blower_rpm > 0 && state == kSteerIdle &&
-           sensor_f < heat - th.off_off && stored_heat_f > heat - 2 && stored_heat_f > parked_heat)
+           sensor_f < heat_off && stored_heat_f > target - 2 && stored_heat_f > parked_heat)
     state = kSteerHeat;
-  if (state == kSteerHeat && sensor_f >= heat - th.off_off)
+  if (state == kSteerHeat && sensor_f >= heat_off)
     state = kSteerIdle;
-  else if (state == kSteerCool && sensor_f <= cool + th.off_off)
+  else if (state == kSteerCool && sensor_f <= cool_off)
     state = kSteerIdle;
-  else if (state == kSteerIdle && sensor_f <= heat - th.on_off)
+  else if (state == kSteerIdle && sensor_f <= heat_on)
     state = kSteerHeat;
-  else if (state == kSteerIdle && sensor_f >= cool + th.on_off)
+  else if (state == kSteerIdle && sensor_f >= cool_on)
     state = kSteerCool;
   return state;
 }
 
-// Restore the active setpoint alone in Heat/Cool; a paired reset must be valid.
+// Switch-off reset (owner, 2026-12-10; build 54 shape,
+// restored in build 56): the pair gap is an Auto-mode
+// concept, so Heat writes heat alone, Cool writes cool alone,
+// and Auto/Off/Fan Only (or an unknown/stale mode) write the
+// pair target / target + 3. A non-finite target falls back to
+// 72 (kSteerFallbackTargetF); out-of-band targets clamp to
+// 50..99, and the pair clamp pulls heat down so cool stays
+// <= 99. The reset always writes: there is no invalid pair
+// to refuse, only a target to fall back from.
 struct SteerOffReset {
   bool write_heat;
   int heat_f;
@@ -1074,16 +1090,24 @@ struct SteerOffReset {
   int cool_f;
 };
 
-inline SteerOffReset steer_off_reset(int mode, float heat, float cool) {
-  if (mode == kModeHeat && std::isfinite(heat) && heat >= 40 && heat <= 99)
-    return {true, std::max(50, (int) lroundf(heat)), false, -1};
-  if (mode == kModeCool && std::isfinite(cool) && cool >= 40 && cool <= 99)
-    return {false, -1, true, std::max(50, (int) lroundf(cool))};
-  if (mode == kModeHeat || mode == kModeCool || !steer_manual_pair_valid(heat, cool))
-    return {false, -1, false, -1};
-  int ph = std::max(50, (int) lroundf(heat));
-  int pc = std::max(ph + 3, (int) lroundf(cool));
-  return {true, ph, true, pc};
+inline SteerOffReset steer_off_reset(int mode, float target_f) {
+  if (!std::isfinite(target_f))
+    target_f = kSteerFallbackTargetF;
+  int t = (int) lroundf(target_f);
+  if (t < 50)
+    t = 50;
+  if (t > 99)
+    t = 99;
+  if (mode == kModeHeat)
+    return {true, t, false, -1};
+  if (mode == kModeCool)
+    return {false, -1, true, t};
+  int pc = t + 3;
+  if (pc > 99) {
+    pc = 99;
+    t = pc - 3;
+  }
+  return {true, t, true, pc};
 }
 
 // ------------------------------------------------------------

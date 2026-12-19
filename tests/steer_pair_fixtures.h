@@ -1,30 +1,23 @@
 #pragma once
 #include "infinitesp_core.h"
 
+// Fixtures translate a (target, sensor) pair into the law's
+// absolute thresholds. The default hysteresis is the original
+// D12 law: heat starts 0.7 below the target and stops 0.3
+// below it (cool mirrors around the target). Explicit on/off
+// arguments are the DISTANCES below the target, so a test
+// written as (target, on, off) drives heat_on = target - on,
+// heat_off = target - off — the same numbers the owner sets
+// in HA, just expressed as distances for readability.
 inline int fixture_next(int state, float sensor, float reference, int comp, int rpm, int stored,
-                        float on = infinitesp_core::kSteerOnOffsetDefault,
-                        float off = infinitesp_core::kSteerOffOffsetDefault) {
-  // Fixtures below express the distance from the active threshold. Give
-  // heat and cool independent targets 4 F apart.
-  const float h = std::min(reference, 95.0f);
-  const float c = h + 4;
-  if (sensor < reference)
-    sensor += h - reference;
-  else if (sensor > reference)
-    sensor += c - reference;
-  return infinitesp_core::steer_next_state(state, sensor, h, c, 4, comp, rpm, stored, on, off);
+                        float on = 0.7f, float off = 0.3f) {
+  return infinitesp_core::steer_next_state(state, sensor, reference, reference - on, reference - off,
+                                           comp, rpm, stored);
 }
 inline std::pair<int,int> fixture_pair(int state, float reference) {
-  const float h = std::max(40.0f, std::min(96.0f, reference));
-  return infinitesp_core::steer_pair(state, h, std::min(99.0f, h + 4), 4);
+  const float t = std::max(40.0f, std::min(96.0f, reference));
+  return infinitesp_core::steer_pair(state, t);
 }
 inline infinitesp_core::SteerOffReset fixture_reset(int mode, float reference) {
-  // Keep the old single-active-side boundary cases, with a distinct other
-  // target. For paired modes use the nearest valid H/C at the band rails.
-  const float active = std::max(40.0f, std::min(99.0f, reference));
-  float heat = std::max(40.0f, std::min(96.0f, active));
-  float cool = heat + 3;
-  if (mode == infinitesp_core::kModeHeat) heat = active;
-  if (mode == infinitesp_core::kModeCool) cool = active;
-  return infinitesp_core::steer_off_reset(mode, heat, cool);
+  return infinitesp_core::steer_off_reset(mode, reference);
 }

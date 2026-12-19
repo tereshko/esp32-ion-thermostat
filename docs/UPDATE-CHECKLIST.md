@@ -7,7 +7,8 @@ node, R1–R4, R6–R8), PR #50 (verify-record fixes), PRs #51–#52
 (readback evidence), PRs #53–#54 (queue/age/telemetry guards,
 monotonic heartbeat), PR #56 (idle pair target±4), PR #57 (reviewed
 core fixes, build 53), PR #58 (integration tests) and PR #59
-(review-regression fixes, build 54) have merged.
+(review-regression fixes, build 54), PR #61 (manual-pair law, build 55) and PR #63
+(absolute thresholds, build 56) have merged.
 The device flash is Anton's job (OTA); this file is the HA side.
 PRs #50–#54 and #56–#59 add no entities and no dashboard changes — the checks
 below are unchanged except the version number in §4.1.
@@ -24,13 +25,16 @@ below are unchanged except the version number in §4.1.
 
 ## 2. What HA discovers on its own
 
-Build 55 includes an updated package and dashboard. Remove the obsolete Nursery Target card and refresh the ESPHome device. When the reflashed node
-reconnects, the ESPHome integration discovers the new entities
-automatically:
+Build 56 removes the Nursery Stop Drop and offset numbers and
+brings back Nursery Target plus two absolute threshold numbers.
+Delete the obsolete Stop Drop / offset cards (their entities go
+unavailable) and refresh the ESPHome device. When the reflashed
+node reconnects, the ESPHome integration discovers the new
+entities automatically:
 
-- `number.korridor_diy_thermostat_nursery_stop_drop_degf` (D, default 4) and the two Wall Manual Setpoint sensors.
-- `number.korridor_diy_thermostat_nursery_on_offset_f` and
-  `number.korridor_diy_thermostat_nursery_off_offset_f` (PR #29)
+- `number.korridor_diy_thermostat_nursery_target_degf` (slider 60–80, default 72),
+  `number.korridor_diy_thermostat_nursery_heat_on_degf` (71.4) and
+  `number.korridor_diy_thermostat_nursery_heat_off_degf` (71.8), and the two Wall Manual Setpoint sensors.
 - `text_sensor.korridor_diy_thermostat_node_firmware_version`
   (PR #31)
 - `binary_sensor.korridor_diy_thermostat_burner_active`,
@@ -71,12 +75,12 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
 ## 4. Verify after flashing
 
 1. **Version:** `text_sensor.korridor_diy_thermostat_node_firmware_version`
-   reads `node-fw build 55`. If it reads an older build, the flash
+   reads `node-fw build 56`. If it reads an older build, the flash
    did not land — do not trust the new entities yet.
-2. **Offsets move the law:** set Manual Heat 72, Manual Cool 76, Nursery Stop Drop 4, On Offset 0.8,
-   Off Offset 0.2, steering on. Heat must start at 71.2 °F and stop
+2. **Thresholds move the law:** set Target 72, Heat On 71.4,
+   Heat Off 71.8, steering on. Heat must start at 71.4 °F and stop
    at 71.8 °F (Room 1 sensor). The steering log line shows
-   `on=0.8 off=0.2`.
+   `target=72.0 on=71.4 off=71.8`.
 3. **Burner:** during a heat call, "Горелка" flips on. Expect a
    delay: the stage shows 1/2 during the ~61–83 s ignition window
    while the burner is still off; the burner flips when the furnace
@@ -86,7 +90,7 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
    blower RPM > 0, airflow CFM > 0. Stage is the stage the furnace
    accepted, not flame proof (see `docs/HOW-IT-WORKS.md` §5).
 5. **No-heat check (12.12 incident):** with steering on, nursery
-   below H − 0.7 and a fresh Room 1 reading (last-updated in HA
+   at or below Heat On (71.4 °F) and a fresh Room 1 reading (last-updated in HA
    under 15 min), the law must write a heating pair and the wall
    HEAT TO must rise. If it does not, pull the node log (`steering` /
    `InfinitESP` lines) — see `docs/OPEN-ITEMS.md`. The "Steering
@@ -116,11 +120,13 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
    pair the normal path would refuse. No live check forces these
    paths; they are covered by the host scenario (scenario 5).
 
-10. **Manual H/C:** at 71/76, D=4, on/off=0.6/0.2, the
-    idle wall pair is 67/80; at 70.4 °F it becomes 71/80;
-    at 70.8 °F it returns to 67/80. H/C stay 71/76.
-    With 74/76 the status is invalid manual pair and the law
-    issues no write. The old Nursery Target entity is obsolete.
+10. **Thresholds:** at target 72 / on 71.4 / off 71.8, the
+    idle wall pair is 68/76; at 71.4 °F it becomes 73/76;
+    at 71.8 °F it returns to 68/76. H/C stay whatever the wall
+    holds — they are no longer law inputs. With an invalid
+    triple (e.g. target 71.0 below heat off 71.8) the status
+    reads `invalid thresholds` and the law issues no write.
+    The Nursery Stop Drop and offset entities are gone.
 
 ## 5. What is still pending — NOT in this update
 

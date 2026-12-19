@@ -132,9 +132,9 @@ class Hub : public esphome::infinitesp::InfinitESPComponent {
     int state = infinitesp_core::kSteerIdle;
     comfort(0);
     auto step = [&](float sensor, int expected_heat, int expected_cool) {
-      state = steer_next_state(state, sensor, 71, 76, 4, 0, 0,
-                               get_activity_heat_f(4), 0.6f, 0.2f);
-      auto pair = steer_pair(state, 71, 76, 4);
+      state = steer_next_state(state, sensor, 72, 70.4f, 70.8f, 0, 0,
+                               get_activity_heat_f(4));
+      auto pair = steer_pair(state, 72);
       const bool expected = pair.first == expected_heat && pair.second == expected_cool;
       last_comfort_write_ms_ = 0;  // Simulate the elapsed global cooldown.
       bool queued = write_activity_pair(4, pair.first, pair.second);
@@ -152,9 +152,9 @@ class Hub : public esphome::infinitesp::InfinitESPComponent {
       expect("manual steering pair sent and verified", expected && queued && sent &&
              comfort_readback().pair_since(ticket, 4, expected_heat, expected_cool));
     };
-    step(72.0f, 67, 80);
-    step(70.4f, 71, 80);
-    step(70.8f, 67, 80);
+    step(72.0f, 68, 76);
+    step(70.4f, 73, 76);
+    step(70.8f, 68, 76);
   }
 };
 

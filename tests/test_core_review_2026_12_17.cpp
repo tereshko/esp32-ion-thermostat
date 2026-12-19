@@ -10,29 +10,36 @@
 
 using namespace infinitesp_core;
 
-TEST(CR_steer_pair_nan_target_refuses_invalid_manual_pair) {
+TEST(CR_steer_pair_nan_target_refuses) {
   for (int state : {kSteerIdle, kSteerHeat, kSteerCool}) {
-    const auto nan_heat = steer_pair(state, NAN, 76, 4);
-    const auto nan_cool = steer_pair(state, 72, NAN, 4);
-    CHECK(nan_heat.first < 0 && nan_heat.second < 0);
-    CHECK(nan_cool.first < 0 && nan_cool.second < 0);
+    const auto nan_pair = steer_pair(state, NAN);
+    CHECK(nan_pair.first < 0 && nan_pair.second < 0);
+    const auto inf_pair = steer_pair(state, INFINITY);
+    CHECK(inf_pair.first < 0 && inf_pair.second < 0);
   }
-  CHECK(steer_pair(kSteerIdle, INFINITY, 76, 4).first < 0);
+  CHECK(steer_pair(kSteerIdle, INFINITY).first < 0);
 }
 
 TEST(CR_steer_pair_nan_never_reaches_max_cooling) {
-  auto p = steer_pair(kSteerIdle, NAN, 76, 4);
+  auto p = steer_pair(kSteerIdle, NAN);
   CHECK_EQ(p.first, -1);
   CHECK_EQ(p.second, -1);
 }
 
-TEST(CR_steer_off_reset_nan_target_refuses_invalid_active_value) {
-  CHECK(!steer_off_reset(kModeHeat, NAN, 76).write_heat);
-  CHECK(!steer_off_reset(kModeCool, 72, NAN).write_cool);
-  CHECK(!steer_off_reset(kModeAuto, NAN, 76).write_heat);
-  CHECK(!steer_off_reset(kModeAuto, 72, NAN).write_cool);
-  CHECK(steer_off_reset(kModeHeat, 72, NAN).write_heat);
-  CHECK(steer_off_reset(kModeCool, NAN, 76).write_cool);
+TEST(CR_steer_off_reset_nan_target_falls_back_to_72) {
+  // Build 54 shape, restored in build 56: a non-finite target
+  // falls back to 72 instead of refusing — the reset is a
+  // deliberate user action, and 72 is the safe target.
+  const auto heat = steer_off_reset(kModeHeat, NAN);
+  CHECK(heat.write_heat && !heat.write_cool);
+  CHECK_EQ(heat.heat_f, 72);
+  const auto cool = steer_off_reset(kModeCool, NAN);
+  CHECK(cool.write_cool && !cool.write_heat);
+  CHECK_EQ(cool.cool_f, 72);
+  const auto both = steer_off_reset(kModeAuto, NAN);
+  CHECK(both.write_heat && both.write_cool);
+  CHECK_EQ(both.heat_f, 72);
+  CHECK_EQ(both.cool_f, 75);
 }
 
 TEST(CR_steer_status_text_no_ble_yet) {
