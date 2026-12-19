@@ -34,15 +34,15 @@ below are unchanged except the version number in §4.1.
 
 ## 2. What HA discovers on its own
 
-Build 60 restores Nursery On Offset and Nursery Off Offset. Replace the
-obsolete absolute Heat On/Heat Off dashboard cards and refresh the ESPHome
-device. Verify the saved target and offsets after discovery. Manual H/C
-values default to 68/76 on a clean node; saved valid values remain for
-manual operation with steering disabled.
+Build 61 replaces relative offsets with absolute room thresholds and
+separate Ion heat-on/off settings. Replace obsolete offset cards and
+refresh the ESPHome device. Verify these five settings after discovery:
 
-- `number.korridor_diy_thermostat_nursery_target_degf` (slider 60–80, default 72),
-  `number.korridor_diy_thermostat_nursery_on_offset_degf` (0.7) and
-  `number.korridor_diy_thermostat_nursery_off_offset_degf` (0.3), and the two Wall Manual Setpoint sensors.
+- `number.korridor_diy_thermostat_nursery_target_degf` (72),
+  `number.korridor_diy_thermostat_nursery_room_heat_on_degf` (71.4),
+  `number.korridor_diy_thermostat_nursery_room_heat_off_degf` (71.6).
+- `number.korridor_diy_thermostat_ion_heat_on_degf` (76),
+  `number.korridor_diy_thermostat_ion_heat_off_degf` (68).
 - `text_sensor.korridor_diy_thermostat_node_firmware_version`
   (PR #31)
 - `binary_sensor.korridor_diy_thermostat_burner_active`,
@@ -83,11 +83,11 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
 ## 4. Verify after flashing
 
 1. **Version:** `text_sensor.korridor_diy_thermostat_node_firmware_version`
-   reads `node-fw build 60`. If it reads an older build, the flash
+   reads `node-fw build 61`. If it reads an older build, the flash
    did not land — do not trust the new entities yet.
-2. **Thresholds move the law:** set Target 72, On Offset 0.7,
-   Off Offset 0.3. Heat starts at 71.3 °F and stops at 71.7 °F.
-   The log shows `target=72.0 on=0.7 off=0.3`.
+2. **Independent heat settings:** set Target 72, Room Heat On 71.4,
+   Room Heat Off 71.6, Ion Heat On 76 and Ion Heat Off 68. The room
+   heat call starts at 71.4 and stops at 71.6; wall pair 76/79 then 68/76.
 3. **Burner:** during a heat call, "Горелка" flips on. Expect a
    delay: the stage shows 1/2 during the ~61–83 s ignition window
    while the burner is still off; the burner flips when the furnace
@@ -97,7 +97,7 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
    blower RPM > 0, airflow CFM > 0. Stage is the stage the furnace
    accepted, not flame proof (see `docs/HOW-IT-WORKS.md` §5).
 5. **No-heat check (12.12 incident):** with steering on, nursery
-   at or below target minus On Offset (71.3 °F) and a fresh Room 1 reading (last-updated in HA
+   at or below Room Heat On (71.4 °F) and a fresh Room 1 reading (last-updated in HA
    under 15 min), the law must write a heating pair and the wall
    HEAT TO must rise. If it does not, pull the node log (`steering` /
    `InfinitESP` lines) — see `docs/OPEN-ITEMS.md`. The "Steering
@@ -127,10 +127,12 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
    pair the normal path would refuse. No live check forces these
    paths; they are covered by the host scenario (scenario 5).
 
-10. **Thresholds:** target 72 / on 0.7 / off 0.3 gives idle 68/76,
-    heat 73/76 at 71.3, idle again at 71.7, cool 68/71 at 72.7,
-    and idle at 72.3. Wall edits in steady state hold until the next
-    transition or target change. Invalid offsets report `invalid thresholds`.
+10. **Thresholds:** target 72, room on/off 71.4/71.6, Ion on/off
+    76/68 gives idle 68/76, heat 76/79, and returns to idle at 71.6.
+    Change Ion Heat On while calling and verify the new heat byte plus a
+    valid cool gap. A refused/dropped command retries; observe actual
+    Wall Manual Heat/Cool Setpoint and burner status before judging success.
+
 
 
 ## 5. What is still pending — NOT in this update

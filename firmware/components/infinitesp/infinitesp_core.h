@@ -17,6 +17,7 @@
 // thermostat.yaml steering lambda (2026-12-07, tests stage 1).
 // ============================================================
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -33,7 +34,7 @@ namespace infinitesp_core {
 // text sensor and prints it in the boot log, so the build the
 // live node runs is visible in HA. Pinned by
 // tests/test_node_version.cpp.
-inline constexpr int kNodeFwVersion = 60;
+inline constexpr int kNodeFwVersion = 61;
 
 // ------------------------------------------------------------
 // Frame codec (ABCD bus).
@@ -826,12 +827,9 @@ inline bool rate_limit_ok(uint32_t last_write_ms, uint32_t now_ms, uint32_t min_
 // ------------------------------------------------------------
 // Nursery steering law (owner decision D12, 2026-12-01;
 // absolute thresholds, owner 2026-12-18, build 56).
-// Build 60 restores the build 47 target and relative offsets. The
-// adapter derives heat_on = target - on and heat_off = target - off;
-// cooling mirrors those thresholds. At target 72 and offsets 0.7/0.3,
-// heat starts/stops at 71.3/71.7 and cool at 72.7/72.3. The state
-// machine accepts the derived absolute temperatures so its hysteresis
-// checks remain independent of HA. Invalid thresholds freeze the law.
+// Build 61 exposes absolute room heat-on/off thresholds and independent
+// Ion heat-on/off setpoints. Cooling mirrors the room thresholds about
+// the target. Invalid thresholds freeze the law.
 constexpr int kSteerIdle = 0;
 constexpr int kSteerHeat = 1;
 constexpr int kSteerCool = 2;
@@ -849,6 +847,12 @@ inline bool steer_thresholds_valid(float target, float heat_on, float heat_off) 
   return std::isfinite(target) && std::isfinite(heat_on) && std::isfinite(heat_off) &&
          target >= 40 && target <= 99 && heat_on >= 40 && heat_on <= 99 &&
          heat_off >= 40 && heat_off <= 99 && heat_on < heat_off && heat_off <= target;
+}
+
+// The HA room controls use narrower ranges than the internal state machine.
+inline bool steer_room_settings_valid(float target, float heat_on, float heat_off) {
+  return target >= 60.0f && target <= 80.0f && heat_on >= 50.0f &&
+         heat_off <= 90.0f && steer_thresholds_valid(target, heat_on, heat_off);
 }
 
 // Build 47's relative distances, with explicit validation for HA restore.
@@ -923,6 +927,7 @@ enum class SteerSensorReason : uint8_t {
   // law validates it again — under a NEW value, 10, because 8
   // stays retired: a stale reason must never be reinterpreted.
   kInvalidManualPair = 10,  // manual heat/cool pair fails steer_manual_pair_valid
+  kInvalidIonHeatSettings = 11,
 };
 
 inline SteerSensorReason steer_sensor_reason(float t_c, int ble_age_s, int now_ts) {
@@ -961,6 +966,8 @@ inline const char *steer_sensor_reason_name(SteerSensorReason r) {
       return "invalid thresholds";
     case SteerSensorReason::kInvalidManualPair:
       return "invalid manual pair";
+    case SteerSensorReason::kInvalidIonHeatSettings:
+      return "invalid Ion heat settings";
   }
   return "unknown";
 }
@@ -1016,6 +1023,28 @@ inline std::pair<int, int> steer_pair(int state, float target) {
   return {ph, pc};
 }
 
+// Whole Fahrenheit bytes: the upper heat rail leaves a 3 F gap below
+// the wall's maximum cool byte, and the stop must be below the call.
+inline bool steer_ion_heat_valid(float heat_on, float heat_off) {
+  return std::isfinite(heat_on) && std::isfinite(heat_off) &&
+         heat_on >= 51.0f && heat_on <= 96.0f && heat_off >= 50.0f &&
+         heat_off <= 95.0f && std::floor(heat_on) == heat_on &&
+         std::floor(heat_off) == heat_off && heat_on > heat_off;
+}
+
+// Preserve the classic cooling pair. In heat/idle, use the explicit Ion
+// heat setpoint; park cooling at target+4 or higher if the 3 F gap needs it.
+inline std::pair<int, int> steer_configured_pair(int state, float target, float ion_on, float ion_off) {
+  auto pair = steer_pair(state, target);
+  if (pair.first < 0 || !steer_ion_heat_valid(ion_on, ion_off))
+    return {-1, -1};
+  if (state == kSteerCool)
+    return pair;
+  pair.first = (int) (state == kSteerHeat ? ion_on : ion_off);
+  pair.second = std::max(pair.second, pair.first + 3);
+  return pair;
+}
+
 // Build 59's write-confirmation ownership is retained: retry a
 // refused/disarmed intent, acknowledge matching served rows, and adopt
 // an actual wall edit during steady state until the next law transition
@@ -1047,16 +1076,19 @@ inline SteerPairDecision steer_pair_decision(int state, int prev_state,
 // rejects bad sets and records kInvalidThresholds, and the core
 // never moves on a triple it cannot trust.
 inline int steer_next_state(int state, float sensor_f, float target, float heat_on, float heat_off,
-                            int compressor, int blower_rpm, int stored_heat_f) {
+                            int compressor, int blower_rpm, int stored_heat_f,
+                            int adoption_min_heat = -1, int configured_parked_heat = -1,
+                            bool allow_adoption = true) {
   if (!steer_thresholds_valid(target, heat_on, heat_off))
     return state;
   const float cool_on = steer_cool_on_f(target, heat_on);
   const float cool_off = steer_cool_off_f(target, heat_off);
-  const int parked_heat = steer_pair(kSteerIdle, target).first;
-  if (compressor == 1 && state != kSteerCool && sensor_f > cool_off)
+  const int parked_heat = configured_parked_heat >= 0 ? configured_parked_heat : steer_pair(kSteerIdle, target).first;
+  const int min_heat = adoption_min_heat >= 0 ? adoption_min_heat : (int) lroundf(target) - 1;
+  if (allow_adoption && compressor == 1 && state != kSteerCool && sensor_f > cool_off)
     state = kSteerCool;
-  else if (compressor == 0 && blower_rpm > 0 && state == kSteerIdle &&
-           sensor_f < heat_off && stored_heat_f > (int) lroundf(target) - 2 && stored_heat_f > parked_heat)
+  else if (allow_adoption && compressor == 0 && blower_rpm > 0 && state == kSteerIdle &&
+           sensor_f < heat_off && stored_heat_f >= min_heat && stored_heat_f > parked_heat)
     state = kSteerHeat;
   if (state == kSteerHeat && sensor_f >= heat_off)
     state = kSteerIdle;

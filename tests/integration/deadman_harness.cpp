@@ -70,7 +70,8 @@ struct Controller {
   Hub hub;
   Hub *infinitesp_hub = &hub;
   Number ha_heartbeat{0}, deadman_hours{1}, room1_temp{21};
-  Number room_target{72};
+  Number room_target{72}, room_heat_on_f{71.4}, room_heat_off_f{71.6};
+  Number ion_heat_on_f{76}, ion_heat_off_f{68};
   // Build 57: the dead-man lambda reads the manual numbers for
   // the parked pair and invalidates the steering law's
   // written-pair tracker when it moves the wall pair. The
@@ -260,18 +261,19 @@ TEST(deadman_yaml_disabling_clears_pending_ownership) {
   env.tick();
   CHECK(!env.deadman_fired);
 }
-TEST(deadman_yaml_park_uses_target) {
-  // A changed target shifts both parked bytes, independently of manual H/C.
+TEST(deadman_yaml_park_uses_configured_heat_off_and_target_cool) {
+  // The configured heat-off byte is independent of target; the cool side tracks target.
   Controller env;
   env.room_target.state = 70;
-  env.hub.expected_heat = 66;
+  env.ion_heat_off_f.state = 65;
+  env.hub.expected_heat = 65;
   env.hub.expected_cool = 74;
   env.expire_with_unsafe_pair();
   env.tick();
-  const std::vector<std::pair<uint8_t, uint8_t>> baseline{{66, 74}};
+  const std::vector<std::pair<uint8_t, uint8_t>> baseline{{65, 74}};
   CHECK(env.hub.requests == baseline);
   CHECK(!env.deadman_fired);
-  env.hub.reply(66, 74);
+  env.hub.reply(65, 74);
   env.tick();
   CHECK(env.deadman_fired);
 }

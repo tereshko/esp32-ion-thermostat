@@ -426,25 +426,29 @@ node build; `firmware/home-assistant.yaml` is its HA package.
   bus health).
 - Control: ten setpoint numbers (heat/cool × 5 activities) through the
   single guarded write-core of §6 — no climate component.
-- Sensor steering (D12, build 60) restores the build 47 target-based
-  law with build 52's wider parking pair. Nursery Target defaults to
-  72 °F, On Offset to 0.7 °F and Off Offset to 0.3 °F. Heat starts
-  at T−on and stops at T−off; cooling starts at T+on and stops
-  at T+off. At target 72 the wall pairs are:
-  - Heat (73, 76), starts at 71.3 and stops at 71.7.
-  - Cool (68, 71), starts at 72.7 and stops at 72.3.
-  - Idle (68, 76); dead-man requests the same target-based park.
-  The rounded target computes the wall bytes, raw target and offsets
-  compute hysteresis. Clamps preserve 50–99 °F and the 3 °F gap.
-  Blower adoption requires stored heat above rounded target−2 and
-  above the parked byte. A colder sensor starts heat independently.
-  Build 59's verified readback and recovery of disarmed writes remain;
-  an actual wall edit in steady state is adopted into manual H/C and
-  held until the next state or target change. Manual H/C are independent
-  of steering and drive the wall when steering is off. Invalid offsets
-  are rejected, invalid restored preferences repaired, and stale or
-  out-of-range BLE prevents steering. Switch-off resets the active
-  setpoint to target in Heat/Cool or target/target+3 otherwise.
+- Sensor steering (D12, build 61) separates the room's temperature thresholds
+  from the heat setpoints written to Ion. The default target is 72 °F;
+  Nursery Room Heat On is 71.4 °F and Off is 71.6 °F. Ion Heat On is 76 °F
+  and Ion Heat Off is 68 °F (whole degrees). The 30 s tick compares the
+  fresh BLE room sample to the thresholds, while the wall controls equipment
+  using its own temperature. At the defaults:
+  - Heat starts at or below 71.4; writes (76, 79).
+  - Heat stops at or above 71.6; parks (68, 76).
+  - Cooling mirrors around target (starts 72.6, stops 72.4) and keeps the
+    classic target-based pair (68, 71).
+  On a heat call or idle, the cool byte is at least target+4 (within the
+  allowed band) and at least heat+3, so the user's heat byte is preserved.
+  Ion on must exceed Ion off, both fit in the wall's whole-degree range,
+  and room on < room off <= target. Invalid settings are rejected and
+  invalid restored preferences repaired. The blower may adopt a heat call
+  only above the parked byte and at or above the configured Ion heat-on
+  byte. A refused or pending stop suppresses adoption inside the hysteresis
+  band until parking settles. A cold room below its threshold starts heat independently.
+  Build 59's verified readback, retry after refusal/drop and manual wall-edit
+  adoption remain. Manual H/C drive the wall with steering off. Dead-man
+  requests the configured heat-off park, and switch-off remains mode-aware.
+  An accepted wall setpoint is not evidence that the equipment actually
+  started or stopped; compare the wall temperature and operating telemetry.
   The wall remains the controller and must
   be in Touch-N-Go Manual.
 - Fan circulation with call credit: real heating/cooling fan minutes

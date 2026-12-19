@@ -124,23 +124,21 @@ Entity ids the package expects on the node side (check at install):
   `object_id:` in the firmware) and
   `number.diy_thermostat_ha_heartbeat`.
 
-## Build 60 steering entities
+## Build 61 steering entities
 
-- Manual Heat Setpoint (H), Manual Cool Setpoint (C) are persisted
-  inputs for manual-only operation; defaults 68 / 76, ranges H 40–85,
-  C 60–99, step 0.5 and a minimum gap of 3. Build 60 derives steering
-  pairs from Nursery Target rather than these inputs and retains verified
-  wall-edit adoption.
-- Nursery Target °F (60–80, step 0.5, default 72), Nursery On Offset °F
-  (0.1–1.5, default 0.7) and Nursery Off Offset °F (0.1–1.0, default 0.3).
-  Expected live IDs: `number.korridor_diy_thermostat_nursery_target_degf`,
-  `number.korridor_diy_thermostat_nursery_on_offset_degf`,
-  `number.korridor_diy_thermostat_nursery_off_offset_degf`.
-  Idle parking uses the fixed 4 °F distance from the target; the
-  separate Stop Drop number is retired.
-- Wall Manual Heat/Cool Setpoint are independent, read-only 400A readings.
-- Steering Status reports `invalid thresholds` if the target or offsets
-  fail validation. The law writes nothing until the values are valid again.
+- Nursery Target °F (60–80, default 72), Nursery Room Heat On °F
+  (default 71.4) and Nursery Room Heat Off °F (default 71.6).
+  The room thresholds control when the BLE steering state starts/stops heat.
+- Ion Heat On °F (51–96, default 76) and Ion Heat Off °F (50–95,
+  default 68) are independent whole-degree wall heat setpoints.
+  Expected live IDs: `number.korridor_diy_thermostat_ion_heat_on_degf`,
+  `number.korridor_diy_thermostat_ion_heat_off_degf`,
+  `number.korridor_diy_thermostat_nursery_room_heat_on_degf`,
+  `number.korridor_diy_thermostat_nursery_room_heat_off_degf`.
+- Manual Heat/Cool Setpoint remain persisted manual-mode inputs; Wall
+  Manual Heat/Cool Setpoint remain independent, read-only 400A readings.
+- Steering Status reports `invalid thresholds` or `invalid Ion heat settings`
+  for bad settings, in addition to the sensor and write-guard reasons.
 
 ## Home Assistant package — automation logic in one line each
 

@@ -36,13 +36,21 @@ views:
             icon: mdi:thermometer
             display_mode: slider
           - type: custom:mushroom-number-card
-            entity: number.korridor_diy_thermostat_nursery_on_offset_degf
-            name: Отступ включения
+            entity: number.korridor_diy_thermostat_nursery_room_heat_on_degf
+            name: Комната — нагрев включить
             icon: mdi:thermometer-plus
           - type: custom:mushroom-number-card
-            entity: number.korridor_diy_thermostat_nursery_off_offset_degf
-            name: Отступ выключения
+            entity: number.korridor_diy_thermostat_nursery_room_heat_off_degf
+            name: Комната — нагрев выключить
             icon: mdi:thermometer-minus
+          - type: custom:mushroom-number-card
+            entity: number.korridor_diy_thermostat_ion_heat_on_degf
+            name: Ion — уставка нагрева
+            icon: mdi:fire
+          - type: custom:mushroom-number-card
+            entity: number.korridor_diy_thermostat_ion_heat_off_degf
+            name: Ion — уставка остановки
+            icon: mdi:fire-off
           - type: custom:mushroom-number-card
             entity: number.korridor_diy_thermostat_manual_heat_setpoint
             name: Тепло вручную

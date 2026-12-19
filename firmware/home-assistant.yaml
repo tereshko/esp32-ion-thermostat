@@ -12,7 +12,7 @@
 #   1. Time-of-day profiles (Day / Evening / Night) written
 #      into the ESP's persisted H/C manual numbers at each period start.
 #      These manual profiles govern with nursery steering disabled.
-#      With it enabled the node uses its target and relative offsets.
+#      With it enabled the node uses its room thresholds and Ion heat settings.
 #      The wall must be in Touch-N-Go Manual for them to
 #      govern - the same wall contract.
 #   2. Hold semantics on top of the profiles:

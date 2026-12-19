@@ -79,8 +79,10 @@ stored bytes, not a live bus re-read on demand.
 | Entity (repo-predicted) | Range / default | What it is |
 |---|---|---|
 | `number.diy_thermostat_nursery_target_f` | 60–80 °F, default 72, step 0.5 | Nursery target; the heat/idle/cool wall pairs are built from it. |
-| `number.diy_thermostat_nursery_on_offset_f` | 0.1–1.5 °F, default 0.7, step 0.1 | Heat starts at target minus this offset; cooling mirrors. Must be greater than off offset. |
-| `number.diy_thermostat_nursery_off_offset_f` | 0.1–1.0 °F, default 0.3, step 0.1 | Heat stops at target minus this offset; cooling mirrors. Invalid changes are rejected. |
+| `number.diy_thermostat_nursery_room_heat_on_f` | 50–90 °F, default 71.4, step 0.1 | Room temperature at or below which heat starts. |
+| `number.diy_thermostat_nursery_room_heat_off_f` | 50–90 °F, default 71.6, step 0.1 | Room temperature at or above which heat stops; must exceed the on threshold and be at or below target. |
+| `number.diy_thermostat_ion_heat_on_f` | 51–96 °F, default 76, step 1 | Ion heat setpoint during the room heat call. |
+| `number.diy_thermostat_ion_heat_off_f` | 50–95 °F, default 68, step 1 | Ion parked heat setpoint; must be below Ion Heat On. |
 | `number.diy_thermostat_fan_minutes_per_hour` | 5–60, default 15 | Circulation budget, minutes per hour (call minutes credited). Hidden while automations are off. |
 | `number.diy_thermostat_ha_heartbeat` | 0–2,000,000,000, step 1 | HA writes the current epoch every 5 min. The node measures elapsed time from local receipt using its monotonic clock. Zero clears the heartbeat, and every reboot starts unarmed. Never hidden: the HA heartbeat automation must be able to write it even while automations are off. |
 | `number.diy_thermostat_deadman_hours` | 1–24 h, default 6 | Dead-man limit. Hidden while automations are off. |
@@ -180,7 +182,7 @@ max 2 columns) built on
   template card, text is the status itself (`ok` / `off` /
   `BLE stale N s` / `BLE out of range` / `clock unsynced` / `NaN` /
   `row cache stale` / `write refused` / `invalid thresholds` /
-  `invalid manual pair`); icon green when `ok`, grey when `off`, red otherwise.
+  `invalid Ion heat settings`); icon green when `ok`, grey when `off`, red otherwise.
   \"Dump Log\" — template card whose tap presses
   `button.*_dump_log` (R7, replays the last ~100 log lines).
   \"Прошивка узла\" — node firmware version entity card (PR #31,
@@ -188,8 +190,7 @@ max 2 columns) built on
 - **Управление (Control) grid**:
   - Mode select — `select.*_hvac_mode`.
   - \"Цель\" — Nursery Target, slider display.
-  - \"Отступ включения\" / \"Отступ выключения\" — the relative
-    on/off offsets from the target.
+  - Room Heat On/Off — absolute BLE thresholds; Ion Heat On/Off — wall heat setpoints.
   - \"Держать по детской\" — the nursery control switch.
   - \"Тепло вручную\" / \"Холод вручную\" — manual heat/cool setpoint
     numbers (manual operation with steering off), box display.
@@ -228,8 +229,10 @@ repo names would break the live dashboard.
 | `sensor.diy_thermostat_heat_source` | same (hub-spawned text sensor) | ✓ matches |
 | `select.korridor_diy_thermostat_hvac_mode` | `select.diy_thermostat_hvac_mode` | ✗ prefix differs — live ID is `korridor_` |
 | `number.korridor_diy_thermostat_nursery_target_degf` | `number.diy_thermostat_nursery_target_f` | Restored build 60 ID; verify after discovery. |
-| `number.diy_thermostat_nursery_on_offset_f` | 0.1–1.5 °F, default 0.7, step 0.1 | Heat starts at target minus this offset; cooling mirrors. Must be greater than off offset. |
-| `number.diy_thermostat_nursery_off_offset_f` | 0.1–1.0 °F, default 0.3, step 0.1 | Heat stops at target minus this offset; cooling mirrors. Invalid changes are rejected. |
+| `number.korridor_diy_thermostat_nursery_room_heat_on_degf` | `number.diy_thermostat_nursery_room_heat_on_f` | New build 61 entity. |
+| `number.korridor_diy_thermostat_nursery_room_heat_off_degf` | `number.diy_thermostat_nursery_room_heat_off_f` | New build 61 entity. |
+| `number.korridor_diy_thermostat_ion_heat_on_degf` | `number.diy_thermostat_ion_heat_on_f` | New build 61 entity. |
+| `number.korridor_diy_thermostat_ion_heat_off_degf` | `number.diy_thermostat_ion_heat_off_f` | New build 61 entity. |
 | `switch.korridor_diy_thermostat_nursery_temperature_control` | `switch.diy_thermostat_nursery_temperature_control` | ✗ prefix differs — live ID is `korridor_` |
 | `number.korridor_diy_thermostat_manual_heat_setpoint` | `number.diy_thermostat_manual_heat_setpoint` | ✗ prefix differs — live ID is `korridor_` |
 | `number.korridor_diy_thermostat_manual_cool_setpoint` | `number.diy_thermostat_manual_cool_setpoint` | ✗ prefix differs — live ID is `korridor_` |

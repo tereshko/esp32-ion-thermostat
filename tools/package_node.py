@@ -32,15 +32,16 @@ ESPHome 2026.10.0
 5. Соберите: esphome compile thermostat.yaml
 6. Для установки на проверяемый узел используйте ESPHome OTA или USB
    по процедуре firmware/README.md репозитория. На стене выберите Touch-N-Go Manual.
-7. В Home Assistant проверьте Nursery Target °F, Nursery On Offset °F,
-   Nursery Off Offset °F. По умолчанию 72 / 0.7 / 0.3. При цели 72
-   нагрев 73/76, охлаждение 68/71, простой 68/76. Сдвиги отсчитываются
-   от цели; ручные H/C действуют при выключенном слежении.
-   Реальные байты стены видны в Wall Manual Heat/Cool Setpoint.
+7. В Home Assistant проверьте Nursery Target (72), Nursery Room Heat On
+   (71.4), Nursery Room Heat Off (71.6), Ion Heat On (76), Ion Heat Off (68).
+   Пороги комнаты определяют моменты запуска/остановки; уставки Ion
+   определяют байты стены. Пары по умолчанию: 76/79 при нагреве, 68/76
+   при остановке, 68/71 при охлаждении. Wall Manual Heat/Cool показывают
+   фактические байты стены. Учитывайте показания датчика самого Ion.
 8. Для расписания используйте home-assistant.yaml как пакет HA,
    сверив entity_id с фактическими именами. Проверьте версию node-fw build {build}.
-9. Обновите дашборд под восстановленные On/Off Offset; прежние абсолютные
-   Heat On/Heat Off больше не используются. Проверьте сохраненную цель и сдвиги.
+9. Обновите дашборд под пять новых/сохранённых настроек. Прежние относительные
+   On/Off Offset больше не применяются; проверьте восстановленные значения.
 """
     target.parent.mkdir(parents=True, exist_ok=True)
     with ZipFile(target, "w", compression=ZIP_DEFLATED) as archive:

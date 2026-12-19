@@ -93,33 +93,47 @@ esphome:
         - lambda: |-
             ESP_LOGI("steering", "steering = %s (restore)",
                      id(steering_switch).state ? "ON" : "OFF");
-    # Recover invalid restored threshold inputs directly through preferences,
-    # since an inverted pair can cause both guarded setters to reject a repair.
+    # Restore independent room thresholds and Ion setpoints. Repair invalid
+    # preference pairs directly, since the number guards may reject both edits.
     - priority: -110
       then:
         - lambda: |-
             float t = id(room_target).state;
-            float on = id(nursery_on_offset).state;
-            float off = id(nursery_off_offset).state;
-            // Also exercised by the standalone ESPHome host threshold test.
-            bool triple_ok = std::isfinite(t) && std::isfinite(on) && std::isfinite(off) &&
-                             t >= 60.0f && t <= 80.0f && on >= 0.1f && on <= 1.5f &&
-                             off >= 0.1f && off <= 1.0f && on > off;
-            if (!triple_ok) {
-              ESP_LOGW("steering", "restored thresholds target %.2f / on %.2f / off %.2f are invalid - reset to 72 / 0.7 / 0.3",
-                       t, on, off);
-              float rt = 72.0f, ron = 0.7f, roff = 0.3f;
+            float on = id(room_heat_on_f).state;
+            float off = id(room_heat_off_f).state;
+            if (!infinitesp_core::steer_room_settings_valid(t, on, off)) {
+              float rt = (std::isfinite(t) && t >= 60.0f && t <= 80.0f) ? t : 72.0f;
+              float ron = rt - 0.6f, roff = rt - 0.4f;
+              ESP_LOGW("steering", "restored thresholds invalid %.2f / %.2f / %.2f - repair to %.2f / %.2f / %.2f",
+                       t, on, off, rt, ron, roff);
               auto t_pref = id(room_target).make_entity_preference<float>();
-              auto on_pref = id(nursery_on_offset).make_entity_preference<float>();
-              auto off_pref = id(nursery_off_offset).make_entity_preference<float>();
+              auto on_pref = id(room_heat_on_f).make_entity_preference<float>();
+              auto off_pref = id(room_heat_off_f).make_entity_preference<float>();
               bool saved_t = t_pref.save(&rt);
               bool saved_on = on_pref.save(&ron);
               bool saved_off = off_pref.save(&roff);
               if (!saved_t || !saved_on || !saved_off)
                 ESP_LOGE("steering", "threshold repair: preference save failed");
               id(room_target).publish_state(rt);
-              id(nursery_on_offset).publish_state(ron);
-              id(nursery_off_offset).publish_state(roff);
+              id(room_heat_on_f).publish_state(ron);
+              id(room_heat_off_f).publish_state(roff);
+            }
+    - priority: -112
+      then:
+        - lambda: |-
+            float on = id(ion_heat_on_f).state;
+            float off = id(ion_heat_off_f).state;
+            if (!infinitesp_core::steer_ion_heat_valid(on, off)) {
+              ESP_LOGW("steering", "restored Ion heat settings invalid %.2f / %.2f - repair to 76 / 68", on, off);
+              float ron = 76.0f, roff = 68.0f;
+              auto on_pref = id(ion_heat_on_f).make_entity_preference<float>();
+              auto off_pref = id(ion_heat_off_f).make_entity_preference<float>();
+              bool saved_on = on_pref.save(&ron);
+              bool saved_off = off_pref.save(&roff);
+              if (!saved_on || !saved_off)
+                ESP_LOGE("steering", "Ion heat repair: preference save failed");
+              id(ion_heat_on_f).publish_state(ron);
+              id(ion_heat_off_f).publish_state(roff);
             }
     # A restored manual pair that is invalid or NaN (a
     # rejected set used to reach flash, see the manual
@@ -819,8 +833,8 @@ number:
 # restore_value keeps it across reboots). They never touch the
 # bus themselves — the interval lambdas below read them.
 # ============================================================
-  # Build 60 restores build 47 relative hysteresis. Reject inverted
-  # offsets and repair invalid saved preferences, as in build 59.
+  # Room thresholds decide when to call. Separate Ion heat settings decide
+  # which wall heat byte to write. No settings action writes the bus directly.
   - platform: template
     name: "Nursery Target °F"
     id: room_target
@@ -835,14 +849,14 @@ number:
     set_action:
       - if:
           condition:
-            lambda: 'return !std::isfinite(x) || x < 60.0f || x > 80.0f;'
+            lambda: 'return !infinitesp_core::steer_room_settings_valid(x, id(room_heat_on_f).state, id(room_heat_off_f).state);'
           then:
             - lambda: |-
                 ESP_LOGW("steering", "room_target %.2f rejected: invalid range or hysteresis", x);
                 id(room_target).publish_state(id(room_target).state);
             - if:
                 condition:
-                  lambda: 'return std::isfinite(id(room_target).state) && std::isfinite(id(nursery_on_offset).state) && std::isfinite(id(nursery_off_offset).state) && id(room_target).state >= 60.0f && id(room_target).state <= 80.0f && id(nursery_on_offset).state >= 0.1f && id(nursery_on_offset).state <= 1.5f && id(nursery_off_offset).state >= 0.1f && id(nursery_off_offset).state <= 1.0f && id(nursery_on_offset).state > id(nursery_off_offset).state;'
+                  lambda: 'return infinitesp_core::steer_room_settings_valid(id(room_target).state, id(room_heat_on_f).state, id(room_heat_off_f).state);'
                 then:
                   - delay: 50ms
                   - number.set:
@@ -852,12 +866,12 @@ number:
             - lambda: id(room_target).publish_state(x);
 
   - platform: template
-    name: "Nursery On Offset °F"
-    id: nursery_on_offset
-    min_value: 0.1
-    max_value: 1.5
+    name: "Nursery Room Heat On °F"
+    id: room_heat_on_f
+    min_value: 50
+    max_value: 90
     step: 0.1
-    initial_value: 0.7
+    initial_value: 71.4
     optimistic: false
     restore_value: true
     mode: box
@@ -865,29 +879,29 @@ number:
     set_action:
       - if:
           condition:
-            lambda: 'return !std::isfinite(x) || x < 0.1f || x > 1.5f || x <= id(nursery_off_offset).state;'
+            lambda: 'return !infinitesp_core::steer_room_settings_valid(id(room_target).state, x, id(room_heat_off_f).state);'
           then:
             - lambda: |-
-                ESP_LOGW("steering", "nursery_on_offset %.2f rejected: invalid range or hysteresis", x);
-                id(nursery_on_offset).publish_state(id(nursery_on_offset).state);
+                ESP_LOGW("steering", "room_heat_on_f %.2f rejected: invalid range or hysteresis", x);
+                id(room_heat_on_f).publish_state(id(room_heat_on_f).state);
             - if:
                 condition:
-                  lambda: 'return std::isfinite(id(room_target).state) && std::isfinite(id(nursery_on_offset).state) && std::isfinite(id(nursery_off_offset).state) && id(room_target).state >= 60.0f && id(room_target).state <= 80.0f && id(nursery_on_offset).state >= 0.1f && id(nursery_on_offset).state <= 1.5f && id(nursery_off_offset).state >= 0.1f && id(nursery_off_offset).state <= 1.0f && id(nursery_on_offset).state > id(nursery_off_offset).state;'
+                  lambda: 'return infinitesp_core::steer_room_settings_valid(id(room_target).state, id(room_heat_on_f).state, id(room_heat_off_f).state);'
                 then:
                   - delay: 50ms
                   - number.set:
-                      id: nursery_on_offset
-                      value: !lambda 'return id(nursery_on_offset).state;'
+                      id: room_heat_on_f
+                      value: !lambda 'return id(room_heat_on_f).state;'
           else:
-            - lambda: id(nursery_on_offset).publish_state(x);
+            - lambda: id(room_heat_on_f).publish_state(x);
 
   - platform: template
-    name: "Nursery Off Offset °F"
-    id: nursery_off_offset
-    min_value: 0.1
-    max_value: 1.0
+    name: "Nursery Room Heat Off °F"
+    id: room_heat_off_f
+    min_value: 50
+    max_value: 90
     step: 0.1
-    initial_value: 0.3
+    initial_value: 71.6
     optimistic: false
     restore_value: true
     mode: box
@@ -895,21 +909,81 @@ number:
     set_action:
       - if:
           condition:
-            lambda: 'return !std::isfinite(x) || x < 0.1f || x > 1.0f || x >= id(nursery_on_offset).state;'
+            lambda: 'return !infinitesp_core::steer_room_settings_valid(id(room_target).state, id(room_heat_on_f).state, x);'
           then:
             - lambda: |-
-                ESP_LOGW("steering", "nursery_off_offset %.2f rejected: invalid range or hysteresis", x);
-                id(nursery_off_offset).publish_state(id(nursery_off_offset).state);
+                ESP_LOGW("steering", "room_heat_off_f %.2f rejected: invalid range or hysteresis", x);
+                id(room_heat_off_f).publish_state(id(room_heat_off_f).state);
             - if:
                 condition:
-                  lambda: 'return std::isfinite(id(room_target).state) && std::isfinite(id(nursery_on_offset).state) && std::isfinite(id(nursery_off_offset).state) && id(room_target).state >= 60.0f && id(room_target).state <= 80.0f && id(nursery_on_offset).state >= 0.1f && id(nursery_on_offset).state <= 1.5f && id(nursery_off_offset).state >= 0.1f && id(nursery_off_offset).state <= 1.0f && id(nursery_on_offset).state > id(nursery_off_offset).state;'
+                  lambda: 'return infinitesp_core::steer_room_settings_valid(id(room_target).state, id(room_heat_on_f).state, id(room_heat_off_f).state);'
                 then:
                   - delay: 50ms
                   - number.set:
-                      id: nursery_off_offset
-                      value: !lambda 'return id(nursery_off_offset).state;'
+                      id: room_heat_off_f
+                      value: !lambda 'return id(room_heat_off_f).state;'
           else:
-            - lambda: id(nursery_off_offset).publish_state(x);
+            - lambda: id(room_heat_off_f).publish_state(x);
+
+  - platform: template
+    name: "Ion Heat On °F"
+    id: ion_heat_on_f
+    min_value: 51
+    max_value: 96
+    step: 1
+    initial_value: 76
+    optimistic: false
+    restore_value: true
+    mode: box
+    unit_of_measurement: "°F"
+    set_action:
+      - if:
+          condition:
+            lambda: 'return !infinitesp_core::steer_ion_heat_valid(x, id(ion_heat_off_f).state);'
+          then:
+            - lambda: |-
+                ESP_LOGW("steering", "ion_heat_on_f %.2f rejected: invalid range or hysteresis", x);
+                id(ion_heat_on_f).publish_state(id(ion_heat_on_f).state);
+            - if:
+                condition:
+                  lambda: 'return infinitesp_core::steer_ion_heat_valid(id(ion_heat_on_f).state, id(ion_heat_off_f).state);'
+                then:
+                  - delay: 50ms
+                  - number.set:
+                      id: ion_heat_on_f
+                      value: !lambda 'return id(ion_heat_on_f).state;'
+          else:
+            - lambda: id(ion_heat_on_f).publish_state(x);
+
+  - platform: template
+    name: "Ion Heat Off °F"
+    id: ion_heat_off_f
+    min_value: 50
+    max_value: 95
+    step: 1
+    initial_value: 68
+    optimistic: false
+    restore_value: true
+    mode: box
+    unit_of_measurement: "°F"
+    set_action:
+      - if:
+          condition:
+            lambda: 'return !infinitesp_core::steer_ion_heat_valid(id(ion_heat_on_f).state, x);'
+          then:
+            - lambda: |-
+                ESP_LOGW("steering", "ion_heat_off_f %.2f rejected: invalid range or hysteresis", x);
+                id(ion_heat_off_f).publish_state(id(ion_heat_off_f).state);
+            - if:
+                condition:
+                  lambda: 'return infinitesp_core::steer_ion_heat_valid(id(ion_heat_on_f).state, id(ion_heat_off_f).state);'
+                then:
+                  - delay: 50ms
+                  - number.set:
+                      id: ion_heat_off_f
+                      value: !lambda 'return id(ion_heat_off_f).state;'
+          else:
+            - lambda: id(ion_heat_off_f).publish_state(x);
 
   - platform: template
     name: "Fan Minutes Per Hour"
@@ -1180,11 +1254,10 @@ interval:
           }
 
 # ============================================================
-# NURSERY TEMPERATURE CONTROL (30 s tick). Build 47's target and
-# relative hysteresis: heat starts at T-on and stops at T-off;
-# cooling mirrors around T. Call pairs are (T+1,T+4)/(T-4,T-1),
-# idle is (T-4,T+4) (build 52). Build 59's readback/retry and
-# manual wall-edit ownership survive; manual H/C are independent.
+# NURSERY TEMPERATURE CONTROL (30 s tick). Absolute room heat-on/off
+# thresholds drive hysteresis; the independent Ion heat-on/off settings
+# drive the wall heat byte. Cooling remains mirrored about the target.
+# Actual readback, write retry and wall-edit adoption are retained.
 # The wall remains in charge of equipment; we only write Manual 400A.
 # ============================================================
   - interval: 30s
@@ -1250,12 +1323,21 @@ interval:
           }
           float t_s_f = t_s * 9.0f / 5.0f + 32.0f;  // sensor state is C; everything else here is F
           float target = id(room_target).state;
-          float on = id(nursery_on_offset).state;
-          float off = id(nursery_off_offset).state;
-          if (!infinitesp_core::steer_offsets_valid(target, on, off)) {
+          float on = id(room_heat_on_f).state;
+          float off = id(room_heat_off_f).state;
+          float ion_on = id(ion_heat_on_f).state;
+          float ion_off = id(ion_heat_off_f).state;
+          if (!infinitesp_core::steer_room_settings_valid(target, on, off)) {
             id(steer_sensor_reason) = (int) infinitesp_core::SteerSensorReason::kInvalidThresholds;
             if (warn_due(infinitesp_core::SteerSensorReason::kInvalidThresholds))
               ESP_LOGW(TAG, "invalid thresholds target=%.1f on=%.1f off=%.1f - no steering", target, on, off);
+            publish_status();
+            return;
+          }
+          if (!infinitesp_core::steer_ion_heat_valid(ion_on, ion_off)) {
+            id(steer_sensor_reason) = (int) infinitesp_core::SteerSensorReason::kInvalidIonHeatSettings;
+            if (warn_due(infinitesp_core::SteerSensorReason::kInvalidIonHeatSettings))
+              ESP_LOGW(TAG, "invalid Ion heat settings on %.1f off %.1f - no steering", ion_on, ion_off);
             publish_status();
             return;
           }
@@ -1304,16 +1386,26 @@ interval:
           // wrappers; the law is pinned by the host unit tests
           // (tests/, TESTING.md). Do not re-implement the
           // thresholds or the pair table here.
-          int state = hub->steer_next_state(id(steer_state), t_s_f, target, target - on, target - off,
-                                            comp, rpm, stored_heat);
-          const auto desired = hub->steer_pair(state, target);
+          // Once the law has stopped, a delayed/refused parking write must
+          // not be mistaken for a new blower-driven call inside hysteresis.
+          // The ordinary room start thresholds remain unconditional.
+          const auto parked = infinitesp_core::steer_configured_pair(infinitesp_core::kSteerIdle,
+                                                                     target, ion_on, ion_off);
+          const std::pair<int, int> served_pair{stored_heat, stored_cool};
+          const std::pair<int, int> previous_intent{id(steer_written_heat), id(steer_written_cool)};
+          const bool awaiting_park = id(steer_state) == infinitesp_core::kSteerIdle &&
+              id(steer_prev_state) == infinitesp_core::kSteerIdle && served_pair != parked &&
+              (previous_intent != parked || id(steer_write_pending));
+          int state = infinitesp_core::steer_next_state(id(steer_state), t_s_f, target, on, off,
+                                            comp, rpm, stored_heat, (int) ion_on, (int) ion_off, !awaiting_park);
+          const auto desired = infinitesp_core::steer_configured_pair(state, target, ion_on, ion_off);
           if (desired.first < 0 || desired.second < 0) {
             id(steer_sensor_reason) = (int) infinitesp_core::SteerSensorReason::kInvalidThresholds;
             publish_status();
             return;
           }
-          const std::pair<int, int> served{stored_heat, stored_cool};
-          std::pair<int, int> written{id(steer_written_heat), id(steer_written_cool)};
+          const auto served = served_pair;
+          auto written = previous_intent;
           bool supersede = false;
           if (id(steer_write_pending)) {
             if (written.first < 0 || written.second < 0) {
@@ -1606,7 +1698,7 @@ interval:
 
 # ============================================================
 # DEAD-MAN RETURN (60 s tick). After a stale HA heartbeat,
-# request the target-4 / target+4 parking pair when it differs from the
+# request the configured Ion heat-off parking pair when it differs from the
 # wall. The write must be confirmed by a matching post-send poll.
 # Active nursery steering with a usable sensor retains ownership.
 # Never arm before first heartbeat. Failed writes retry under the
@@ -1632,8 +1724,8 @@ interval:
             return;
           }
           if (id(deadman_fired)) return;  // once per outage
-          const auto parked = infinitesp_core::steer_pair(infinitesp_core::kSteerIdle,
-              id(room_target).state);
+          const auto parked = infinitesp_core::steer_configured_pair(infinitesp_core::kSteerIdle,
+              id(room_target).state, id(ion_heat_on_f).state, id(ion_heat_off_f).state);
           if (parked.first < 0 || parked.second < 0) {
             ESP_LOGW(TAG, "invalid nursery target %.1f - no dead-man write",
                      id(room_target).state);
@@ -1668,6 +1760,9 @@ interval:
             int ble_age = infinitesp_core::ble_sample_age_seconds(
                 id(infinitesp_hub).monotonic_ms(), id(ble_last_seen_ms));
             auto reason = id(infinitesp_hub).steer_sensor_reason(t_s, ble_age, now_ts);
+            if (!infinitesp_core::steer_room_settings_valid(id(room_target).state, id(room_heat_on_f).state,
+                                                            id(room_heat_off_f).state))
+              reason = infinitesp_core::SteerSensorReason::kInvalidThresholds;
             if (!infinitesp_core::deadman_may_write(steering_on, reason)) {
               ESP_LOGW(TAG, "steering live (sensor %s) - baseline write skipped, steering owns the pair",
                        infinitesp_core::steer_sensor_reason_name(reason));
