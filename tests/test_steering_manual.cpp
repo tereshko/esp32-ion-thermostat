@@ -382,3 +382,69 @@ TEST(classic_pair_exact_sweep_and_invalid_target_guard) {
   CHECK(steer_pair(kSteerHeat, -INFINITY) == std::make_pair(-1, -1));
   CHECK(steer_pair(kSteerIdle, 39.9f) == std::make_pair(-1, -1));
 }
+
+TEST(configured_heat_uses_room_thresholds_and_ion_setpoints_independently) {
+  const float target = 72.0f;
+  const float room_on = 71.4f, room_off = 71.6f;
+  const int ion_on = 76, ion_off = 68;
+  const float corridor = 74.0f;
+  CHECK(steer_room_settings_valid(target, room_on, room_off));
+  CHECK(steer_ion_heat_valid(ion_on, ion_off));
+  int state = steer_next_state(kSteerIdle, 71.5f, target, room_on, room_off,
+                               0, 0, ion_off, ion_on, ion_off);
+  CHECK_EQ(state, kSteerIdle);
+  state = steer_next_state(state, 71.4f, target, room_on, room_off,
+                           0, 0, ion_off, ion_on, ion_off);
+  CHECK_EQ(state, kSteerHeat);
+  auto call = steer_configured_pair(state, target, ion_on, ion_off);
+  CHECK(call == std::make_pair(76, 79));
+  CHECK(call.first > corridor);
+  state = steer_next_state(state, 71.5f, target, room_on, room_off,
+                           0, 800, ion_on, ion_on, ion_off);
+  CHECK_EQ(state, kSteerHeat);
+  state = steer_next_state(state, 71.6f, target, room_on, room_off,
+                           0, 800, ion_on, ion_on, ion_off);
+  CHECK_EQ(state, kSteerIdle);
+  auto park = steer_configured_pair(state, target, ion_on, ion_off);
+  CHECK(park == std::make_pair(68, 76));
+  CHECK(park.first < corridor);
+  CHECK_EQ(steer_next_state(state, 71.5f, target, room_on, room_off,
+                            0, 800, ion_off, ion_on, ion_off), kSteerIdle);
+  CHECK_EQ(steer_next_state(state, 71.5f, target, room_on, room_off,
+                            0, 800, ion_on, ion_on, ion_off), kSteerHeat);
+  // A pending/refused stop suppresses adoption inside the band, but
+  // never prevents a genuine new call at the configured start threshold.
+  CHECK_EQ(steer_next_state(kSteerIdle, 71.5f, target, room_on, room_off,
+                            0, 800, ion_on, ion_on, ion_off, false), kSteerIdle);
+  CHECK_EQ(steer_next_state(kSteerIdle, 71.4f, target, room_on, room_off,
+                            0, 800, ion_on, ion_on, ion_off, false), kSteerHeat);
+  CHECK(steer_configured_pair(kSteerCool, target, ion_on, ion_off) == std::make_pair(68, 71));
+}
+
+TEST(configured_ion_heat_guard_and_pair_bounds) {
+  CHECK(!steer_room_settings_valid(72, 71.6f, 71.4f));
+  CHECK(!steer_room_settings_valid(72, 71.4f, 71.4f));
+  CHECK(!steer_room_settings_valid(72, 71.4f, 72.1f));
+  CHECK(!steer_room_settings_valid(NAN, 71.4f, 71.6f));
+  CHECK(!steer_ion_heat_valid(68, 76));
+  CHECK(!steer_ion_heat_valid(76, 76));
+  CHECK(!steer_ion_heat_valid(97, 68));
+  CHECK(!steer_ion_heat_valid(76, 49));
+  CHECK(!steer_ion_heat_valid(76.5f, 68));
+  CHECK(!steer_ion_heat_valid(NAN, 68));
+  CHECK(!steer_ion_heat_valid(76, INFINITY));
+  CHECK(steer_configured_pair(kSteerHeat, 72, 97, 68) == std::make_pair(-1, -1));
+  CHECK(steer_configured_pair(kSteerIdle, NAN, 76, 68) == std::make_pair(-1, -1));
+  for (int on = 51; on <= 96; ++on) {
+    for (int off = 50; off < on; ++off) {
+      const auto call = steer_configured_pair(kSteerHeat, 72, on, off);
+      const auto park = steer_configured_pair(kSteerIdle, 72, on, off);
+      CHECK_EQ(call.first, on);
+      CHECK_EQ(park.first, off);
+      CHECK(comfort_pair_ok(call.first, call.second));
+      CHECK(comfort_pair_ok(park.first, park.second));
+      CHECK(call.second <= 99);
+      CHECK(park.second <= 99);
+    }
+  }
+}

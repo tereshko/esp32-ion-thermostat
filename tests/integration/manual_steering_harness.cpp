@@ -81,7 +81,8 @@ struct Controller {
     template <typename T> Pref make_entity_preference() { return {}; }
   };
   Number manual_heat_setpoint{72}, manual_cool_setpoint{76};
-  Number room_target{72}, nursery_on_offset{0.7}, nursery_off_offset{0.3}, room1_temp{22};
+  Number room_target{72}, room_heat_on_f{71.4}, room_heat_off_f{71.6}, room1_temp{22};
+  Number ion_heat_on_f{76}, ion_heat_off_f{68};
   Number home_heat_setpoint, home_cool_setpoint, away_heat_setpoint, away_cool_setpoint;
   Number sleep_heat_setpoint, sleep_cool_setpoint, wake_heat_setpoint, wake_cool_setpoint;
   struct Switch { bool state = true; } steering_switch;
@@ -141,8 +142,8 @@ TEST(steering_yaml_manual_values_survive_park_and_readback) {
   env.tick(72);
   CHECK_EQ(env.hub.writes.size(), 1);
   env.tick(70.3);
-  // Heat call is computed from the target, not manual H/C.
-  CHECK(env.hub.writes.back() == std::make_pair(73, 76));
+  // Heat call uses the separate Ion setting, not manual H/C.
+  CHECK(env.hub.writes.back() == std::make_pair(76, 79));
   env.sync();
   env.tick(71.9);
   CHECK(env.hub.writes.back() == std::make_pair(68, 76));
@@ -154,11 +155,11 @@ TEST(steering_yaml_manual_values_survive_park_and_readback) {
 }
 TEST(steering_yaml_invalid_thresholds_and_stale_sensor_write_nothing) {
   Controller env;
-  env.nursery_on_offset.state = 0.2;  // below off: invalid hysteresis
+  env.room_heat_on_f.state = 71.8;  // above off: invalid hysteresis
   env.tick(60);
   CHECK(env.hub.writes.empty());
   CHECK(env.steering_status.state == "invalid thresholds");
-  env.nursery_on_offset.state = 0.7;
+  env.room_heat_on_f.state = 71.4;
   env.hub.now += 901000;
   env.tick(60);
   CHECK(env.hub.writes.empty());
@@ -166,19 +167,19 @@ TEST(steering_yaml_invalid_thresholds_and_stale_sensor_write_nothing) {
 TEST(steering_yaml_dropped_stop_retries_after_real_poll) {
   Controller env;
   env.tick(70.3);
-  CHECK_EQ(env.hub.wall.heat_f, 73);
+  CHECK_EQ(env.hub.wall.heat_f, 76);
   env.hub.defer = true;
   env.tick(72);
   CHECK(env.hub.armed);
   CHECK_EQ(env.hub.writes.size(), 2);
-  CHECK_EQ(env.hub.wall.heat_f, 73);
+  CHECK_EQ(env.hub.wall.heat_f, 76);
   env.tick(72); // optimistic cache is parked, verification still armed
   CHECK_EQ(env.hub.writes.size(), 2);
   env.hub.drop();
   env.tick(72); // optimistic cache still parked, no new write yet
   CHECK_EQ(env.hub.writes.size(), 2);
   CHECK(env.steering_status.state == "write refused");
-  env.hub.poll(73, 76);
+  env.hub.poll(76, 79);
   env.hub.refuse = true;
   env.tick(72);
   CHECK_EQ(env.hub.writes.size(), 2);
@@ -208,7 +209,7 @@ TEST(steering_yaml_idle_wall_edit_survives_next_ticks_and_next_call) {
   CHECK_EQ(env.hub.writes.size(), 1);
   CHECK_EQ(env.hub.wall.heat_f, 76);
   env.tick(70.3);
-  CHECK_EQ(env.hub.wall.heat_f, 73);
+  CHECK_EQ(env.hub.wall.heat_f, 76);
   env.tick(72);
   CHECK(env.hub.writes.back() == std::make_pair(68, 76));
 }
@@ -242,25 +243,27 @@ TEST(steering_yaml_new_call_supersedes_pending_stop) {
   CHECK(env.hub.armed);
   env.tick(70.3);
   CHECK_EQ(env.hub.writes.size(), 3);
-  CHECK(env.hub.writes.back() == std::make_pair(73, 76));
+  CHECK(env.hub.writes.back() == std::make_pair(76, 79));
   env.hub.confirm();
   env.tick(70.3);
   CHECK_EQ(env.hub.writes.size(), 3);
 }
-TEST(steering_yaml_target_change_shifts_thresholds_and_pair) {
+TEST(steering_yaml_target_change_keeps_absolute_room_thresholds) {
   Controller env;
   env.tick(72);
   CHECK(env.hub.writes.back() == std::make_pair(68, 76));
   env.room_target.state = 73;
   env.tick(72);
-  CHECK(env.hub.writes.back() == std::make_pair(74, 77));
-  env.tick(72.8);
-  CHECK(env.hub.writes.back() == std::make_pair(69, 77));
+  CHECK(env.hub.writes.back() == std::make_pair(68, 77));
+  env.tick(71.3);
+  CHECK(env.hub.writes.back() == std::make_pair(76, 79));
+  env.tick(71.7);
+  CHECK(env.hub.writes.back() == std::make_pair(68, 77));
 }
 TEST(steering_yaml_manual_setpoint_edit_does_not_change_active_classic_call) {
   Controller env;
   env.tick(70.3);
-  CHECK(env.hub.writes.back() == std::make_pair(73, 76));
+  CHECK(env.hub.writes.back() == std::make_pair(76, 79));
   env.set_cool(79);
   env.set_heat(75);
   env.tick(70.3);
@@ -269,5 +272,66 @@ TEST(steering_yaml_manual_setpoint_edit_does_not_change_active_classic_call) {
   CHECK_EQ(env.manual_cool_setpoint.state, 79);
   env.tick(72);
   CHECK(env.hub.writes.back() == std::make_pair(68, 76));
+}
+TEST(steering_yaml_ion_settings_change_active_pair_and_stop_pair) {
+  Controller env;
+  env.tick(71.4f);
+  CHECK(env.hub.writes.back() == std::make_pair(76, 79));
+  CHECK(env.hub.wall.heat_f > 74);
+  env.ion_heat_on_f.state = 78;
+  env.tick(71.5f);
+  CHECK(env.hub.writes.back() == std::make_pair(78, 81));
+  env.ion_heat_off_f.state = 66;
+  env.tick(71.6f);
+  CHECK(env.hub.writes.back() == std::make_pair(66, 76));
+  CHECK(env.hub.wall.heat_f < 74);
+}
+TEST(steering_yaml_dropped_start_retries_until_confirmed) {
+  Controller env;
+  env.tick(72);
+  env.hub.defer = true;
+  env.hub.refuse = true;
+  env.tick(71.3f);
+  CHECK_EQ(env.hub.writes.size(), 1);
+  CHECK(env.steering_status.state == "write refused");
+  env.hub.refuse = false;
+  env.tick(71.3f);
+  CHECK_EQ(env.hub.writes.size(), 2);
+  CHECK(env.hub.writes.back() == std::make_pair(76, 79));
+  env.tick(71.3f);
+  CHECK_EQ(env.hub.writes.size(), 2);
+  env.hub.drop();
+  env.hub.poll(68, 76);
+  env.tick(71.3f);
+  CHECK_EQ(env.hub.writes.size(), 3);
+  env.hub.confirm();
+  env.tick(71.3f);
+  CHECK_EQ(env.hub.writes.size(), 3);
+  CHECK_EQ(env.hub.wall.heat_f, 76);
+}
+TEST(steering_yaml_invalid_ion_settings_write_nothing) {
+  Controller env;
+  env.ion_heat_on_f.state = 67;
+  env.tick(71.3f);
+  CHECK(env.hub.writes.empty());
+  CHECK(env.steering_status.state == "invalid Ion heat settings");
+}
+TEST(steering_yaml_refused_stop_does_not_re_adopt_blower_inside_band) {
+  Controller env;
+  env.tick(71.3f);
+  CHECK(env.hub.writes.back() == std::make_pair(76, 79));
+  env.hub.rpm = 800;
+  env.hub.refuse = true;
+  env.tick(71.6f);
+  CHECK_EQ(env.hub.writes.size(), 1);
+  CHECK_EQ(env.steer_state, kSteerIdle);
+  env.hub.refuse = false;
+  env.tick(71.5f); // old call still runs, but the room did not cross the on threshold
+  CHECK_EQ(env.steer_state, kSteerIdle);
+  CHECK(env.hub.writes.back() == std::make_pair(68, 76));
+  env.tick(71.5f);
+  CHECK_EQ(env.hub.writes.size(), 2);
+  env.tick(71.3f); // a genuinely cold room can always start a new call
+  CHECK(env.hub.writes.back() == std::make_pair(76, 79));
 }
 }  // namespace
