@@ -230,11 +230,12 @@ TEST(steer2_rapid_target_changes) {
 TEST(steer2_pair_target_extremes) {
   std::pair<int, int> p;
   // Absolute low edge: target 50. Build 57: a call pair is
-  // the owner's manual pair (75, 79) at any target; only the
-  // idle pair is computed from the target.
+  // the owner's manual pair (75, 79) at any target. Build 58:
+  // the idle pair is (H-4, C+4) = (71, 83) at any target too
+  // — the target plays no part in any pair anymore.
   p = fixture_pair(kSteerIdle, 50.0f);
-  CHECK_EQ(p.first, 50);
-  CHECK_EQ(p.second, 54);
+  CHECK_EQ(p.first, 71);
+  CHECK_EQ(p.second, 83);
   p = fixture_pair(kSteerHeat, 50.0f);
   CHECK_EQ(p.first, 75);
   CHECK_EQ(p.second, 79);
@@ -242,10 +243,9 @@ TEST(steer2_pair_target_extremes) {
   CHECK_EQ(p.first, 75);
   CHECK_EQ(p.second, 79);
   // Absolute high edge: target 99.
-  // 99 clamps to 96 in the fixture (the pair is built from 96).
   p = fixture_pair(kSteerIdle, 99.0f);
-  CHECK_EQ(p.first, 92);
-  CHECK_EQ(p.second, 99);
+  CHECK_EQ(p.first, 71);
+  CHECK_EQ(p.second, 83);
   p = fixture_pair(kSteerHeat, 99.0f);
   CHECK_EQ(p.first, 75);
   CHECK_EQ(p.second, 79);
@@ -254,21 +254,21 @@ TEST(steer2_pair_target_extremes) {
   CHECK_EQ(p.second, 79);
   // Mid-range spot check.
   p = fixture_pair(kSteerIdle, 85.0f);
-  CHECK_EQ(p.first, 81);
-  CHECK_EQ(p.second, 89);
+  CHECK_EQ(p.first, 71);
+  CHECK_EQ(p.second, 83);
   p = fixture_pair(kSteerHeat, 85.0f);
   CHECK_EQ(p.first, 75);
   CHECK_EQ(p.second, 79);
   p = fixture_pair(kSteerCool, 85.0f);
   CHECK_EQ(p.first, 75);
   CHECK_EQ(p.second, 79);
-  // Half-degree targets round away from zero for the pair.
-  p = fixture_pair(kSteerIdle, 50.5f);  // lroundf -> 51
-  CHECK_EQ(p.first, 50);
-  CHECK_EQ(p.second, 55);
-  p = fixture_pair(kSteerIdle, 98.5f);  // lroundf -> 99 -> clamped to 96
-  CHECK_EQ(p.first, 92);
-  CHECK_EQ(p.second, 99);
+  // Half-degree targets change nothing for the pair.
+  p = fixture_pair(kSteerIdle, 50.5f);
+  CHECK_EQ(p.first, 71);
+  CHECK_EQ(p.second, 83);
+  p = fixture_pair(kSteerIdle, 98.5f);
+  CHECK_EQ(p.first, 71);
+  CHECK_EQ(p.second, 83);
   // Every integer target in range: the pair always passes the
   // deadband and stays inside 50..99, in every state.
   for (int ti = 50; ti <= 99; ti++) {
@@ -292,10 +292,10 @@ TEST(steer2_law_at_target_extremes) {
 }
 
 TEST(steer2_fractional_target_thresholds_vs_pair) {
-  // Thresholds compare against the RAW float target; the idle
-  // pair uses lroundf(target). At 72.5 the heat call starts at
-  // 71.8 but the idle pair is built from 73 — while the call
-  // pair is the owner's manual pair (75, 79), build 57.
+  // Thresholds compare against the RAW float target; the pair
+  // no longer uses the target at all (build 58: idle is
+  // (H-4, C+4) = (71, 83) at 72.5 and at 72.4 alike), while
+  // the call pair is the owner's manual pair (75, 79).
   const float t = 72.5f;
   CHECK_EQ(next2(kSteerIdle, t - 0.7f, t), kSteerHeat);
   CHECK_EQ(next2(kSteerIdle, t - 0.7f + 0.01f, t), kSteerIdle);
@@ -303,14 +303,17 @@ TEST(steer2_fractional_target_thresholds_vs_pair) {
   CHECK_EQ(p.first, 75);
   CHECK_EQ(p.second, 79);
   p = fixture_pair(kSteerIdle, t);
-  CHECK_EQ(p.first, 69);
-  CHECK_EQ(p.second, 77);
-  // At 72.4 the idle pair is built from 72 and the start is at 71.7.
+  CHECK_EQ(p.first, 71);
+  CHECK_EQ(p.second, 83);
+  // At 72.4 the start is at 71.7; the idle pair is the same.
   const float t2 = 72.4f;
   CHECK_EQ(next2(kSteerIdle, t2 - 0.7f, t2), kSteerHeat);
   p = fixture_pair(kSteerHeat, t2);
   CHECK_EQ(p.first, 75);
   CHECK_EQ(p.second, 79);
+  p = fixture_pair(kSteerIdle, t2);
+  CHECK_EQ(p.first, 71);
+  CHECK_EQ(p.second, 83);
 }
 
 TEST(steer2_adoption_parameterized_thresholds) {
@@ -327,10 +330,12 @@ TEST(steer2_adoption_parameterized_thresholds) {
   CHECK_EQ(np(kSteerHeat, t + 0.2f + 0.01f, t, 1, -1, 71), kSteerCool);
   CHECK_EQ(np(kSteerIdle, t - 0.2f, t, 0, 800, 74), kSteerIdle);  // at the stop line: no adopt
   CHECK_EQ(np(kSteerIdle, t - 0.2f - 0.01f, t, 0, 800, 74), kSteerHeat);
-  // The stored-byte adoption guard is target - 2: at target
-  // 72.5 the boundary is 70.5, so both 72 and 71 adopt.
+  // The stored-byte adoption guard is max(target - 2,
+  // parked_heat): at target 72.5 the boundary is 70.5, but the
+  // parked heat is 71 (H-4, build 58), so 72 adopts and 71
+  // does not — the parked byte itself never re-adopts a stop.
   CHECK_EQ(np(kSteerIdle, 72.0f, 72.5f, 0, 800, 72), kSteerHeat);
-  CHECK_EQ(np(kSteerIdle, 72.0f, 72.5f, 0, 800, 71), kSteerHeat);
+  CHECK_EQ(np(kSteerIdle, 72.0f, 72.5f, 0, 800, 71), kSteerIdle);
 }
 
 TEST(steer2_adoption_unknown_and_garbage_inputs) {

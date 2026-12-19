@@ -1240,7 +1240,9 @@ interval:
 # at 72.6, stops at 72.2. The thresholds decide WHEN to
 # call/stop; the CALL pair is the owner's manual pair (H, C)
 # from the Manual Heat/Cool numbers (build 57). IDLE:
-# (target-4, target+4). D = 4 is a constant in the core now.
+# (manual_heat-4, manual_cool+4) — the parked pair is the
+# owner's too (build 58), not target-4/target+4. D = 4 is a
+# constant in the core now.
 # The pair is written ONLY on a law state change, on a manual
 # number change while calling, or when nothing was ever
 # written (boot, reset, dead-man): a steady-state tick whose
@@ -1350,7 +1352,7 @@ interval:
             id(steer_sensor_reason) = (int) infinitesp_core::SteerSensorReason::kRowCacheStale;
             if (warn_due(infinitesp_core::SteerSensorReason::kRowCacheStale))
               ESP_LOGW(TAG, "400A manual row cache age %u ms > %u ms - no steering",
-                       row_age_ms, id(infinitesp_hub).MANUAL_WRITE_MAX_CACHE_AGE_MS);
+                       (unsigned) row_age_ms, (unsigned) id(infinitesp_hub).MANUAL_WRITE_MAX_CACHE_AGE_MS);
             publish_status();
             return;
           }
@@ -1732,7 +1734,8 @@ interval:
           // would be overwritten on the next law state change
           // and could kill a call the law just started (a heat
           // call at target 72 writes the manual pair during a
-          // heat call and 68/76 at idle). The sensor check is
+          // heat call and (H-4, C+4) at idle — (71, 83) with
+          // H=75/C=79 (build 58)). The sensor check is
           // the point, not just the switch: a stale/NaN/
           // out-of-range reading leaves the law silent, and
           // then the dead-man must still rescue a stranded

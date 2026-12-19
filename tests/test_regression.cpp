@@ -568,34 +568,49 @@ TEST(regr_deadman_steering_off_with_good_sensor_fires) {
 // recorded untestable-on-host in the W6 report.)
 // ------------------------------------------------------------
 
-TEST(regr_coldjump_law_cannot_emit_83_from_target_72) {
+TEST(regr_parked_pair_comes_from_manual_not_target) {
+  // Was regr_coldjump_law_cannot_emit_83_from_target_72: it
+  // guarded the old target-computed idle pair, where 83 could
+  // never come from target 72. Build 58: the parked pair is
+  // (H-4, C+4) = (71, 83) — the 83 IS legitimate now, it
+  // comes from the manual cool (79 + 4), not the target. The
+  // guard that replaces it: no pair in any state is computed
+  // from the target at all — idle is (H-4, C+4), calls are
+  // (H, C), whatever the target.
   const int states[] = {kSteerIdle, kSteerHeat, kSteerCool};
   for (int s : states) {
     std::pair<int, int> p = fixture_pair(s, 72.0f);
     if (s == kSteerIdle) {
-      // The idle pair is computed from the target: each byte
-      // sits within 4 F of it.
-      CHECK(p.first >= 68 && p.first <= 76);
-      CHECK(p.second >= 68 && p.second <= 76);
+      CHECK_EQ(p.first, 71);
+      CHECK_EQ(p.second, 83);
     } else {
-      // Build 57: a call pair is the owner's manual pair
-      // (75, 79) — the law emits nothing computed from the
-      // target while calling.
       CHECK_EQ(p.first, 75);
       CHECK_EQ(p.second, 79);
     }
-    CHECK(p.first != 83 && p.second != 83);
+  }
+  // And at a different target the pairs are identical: the
+  // target moves the thresholds, never the pair.
+  for (int s : states) {
+    std::pair<int, int> p = fixture_pair(s, 68.0f);
+    if (s == kSteerIdle) {
+      CHECK_EQ(p.first, 71);
+      CHECK_EQ(p.second, 83);
+    } else {
+      CHECK_EQ(p.first, 75);
+      CHECK_EQ(p.second, 79);
+    }
   }
 }
 
-TEST(regr_steer_pair_bounded_by_target_full_sweep) {
-  // Every integer target in the law's 40..99 band, every state:
-  // the pair stays inside the writable 50..99 band and
-  // respects the deadband. The idle pair never strays more
-  // than 4 F from the target except where the band clamps pin
-  // it to an edge; a call pair is the owner's manual pair
-  // (75, 79) at every target (build 57), so it is bounded by
-  // the manual-pair guard, not by the target.
+TEST(regr_steer_pair_bounded_by_manual_full_sweep) {
+  // Was regr_steer_pair_bounded_by_target_full_sweep: it
+  // bounded the idle pair by the target. Build 58: the pair
+  // is bounded by the MANUAL numbers, not the target — every
+  // integer target in the law's 40..99 band, every state: the
+  // pair stays inside the writable 50..99 band and respects
+  // the deadband; the idle pair is (H-4, C+4) = (71, 83) at
+  // every target, and a call pair is the owner's manual pair
+  // (75, 79) at every target.
   for (int t = 40; t <= 99; t++) {
     for (int s : {kSteerIdle, kSteerHeat, kSteerCool}) {
       std::pair<int, int> p = fixture_pair(s, (float) t);
@@ -603,10 +618,8 @@ TEST(regr_steer_pair_bounded_by_target_full_sweep) {
       CHECK(p.first >= 50 && p.first <= 99);
       CHECK(p.second >= 50 && p.second <= 99);
       if (s == kSteerIdle) {
-        // Unclamped, each byte is within 4 of the target; the
-        // clamps only ever pull a byte toward the band.
-        CHECK(p.first <= t + 4 || p.first == 50 || p.first == 96);
-        CHECK(p.second >= t - 4 || p.second == 53 || p.second == 99);
+        CHECK_EQ(p.first, 71);
+        CHECK_EQ(p.second, 83);
       } else {
         CHECK_EQ(p.first, 75);
         CHECK_EQ(p.second, 79);
@@ -620,7 +633,10 @@ TEST(regr_steer_pair_bounded_by_target_full_sweep) {
       std::pair<int, int> p = fixture_pair(s, t);
       CHECK(comfort_pair_ok(p.first, p.second));
       CHECK(p.first >= 50 && p.second <= 99);
-      if (s != kSteerIdle) {
+      if (s == kSteerIdle) {
+        CHECK_EQ(p.first, 71);
+        CHECK_EQ(p.second, 83);
+      } else {
         CHECK_EQ(p.first, 75);
         CHECK_EQ(p.second, 79);
       }
@@ -803,46 +819,45 @@ TEST(regr_steer_nan_sensor_never_starts_a_call) {
   CHECK_EQ(fixture_next(kSteerCool, NAN, t, -1, -1, 71), kSteerCool);
 }
 
-TEST(regr_steer_target_rounding_sweep) {
-  // lroundf: halves round away from zero. On the exact grid
-  // n + 0.5 rounds to n + 1, n + 0.49 rounds to n — checked
-  // where neither band clamp fires (t_i in 54..95); the
-  // clamp edges get their own expectations below.
-  for (int n = 54; n <= 90; n++) {
-    std::pair<int, int> up = fixture_pair(kSteerIdle, n + 0.5f);
+TEST(regr_steer_manual_rounding_sweep) {
+  // Was regr_steer_target_rounding_sweep: it swept lroundf
+  // over the target. Build 58: the rounding applies to the
+  // MANUAL numbers — the idle pair is (H-4, C+4), the target
+  // plays no part. lroundf: halves round away from zero.
+  // Heat grid (cool fixed at 90, so the gap stays valid):
+  // n + 0.5 rounds to n + 1, n + 0.49 rounds to n.
+  for (int n = 54; n <= 80; n++) {
+    std::pair<int, int> up = fixture_pair(kSteerIdle, 72.0f, n + 0.5f, 90.0f);
     CHECK_EQ(up.first, n - 3);   // (n+1) - 4
-    CHECK_EQ(up.second, n + 5);  // (n+1) + 4
-    std::pair<int, int> down = fixture_pair(kSteerIdle, n + 0.49f);
+    CHECK_EQ(up.second, 94);     // 90 + 4
+    std::pair<int, int> down = fixture_pair(kSteerIdle, 72.0f, n + 0.49f, 90.0f);
     CHECK_EQ(down.first, n - 4);
-    CHECK_EQ(down.second, n + 4);
+    CHECK_EQ(down.second, 94);
+  }
+  // Cool grid (heat fixed at 75, so the gap stays valid).
+  for (int m = 78; m <= 90; m++) {
+    std::pair<int, int> up = fixture_pair(kSteerIdle, 72.0f, 75.0f, m + 0.5f);
+    CHECK_EQ(up.first, 71);      // 75 - 4
+    CHECK_EQ(up.second, m + 5);  // (m+1) + 4
+    std::pair<int, int> down = fixture_pair(kSteerIdle, 72.0f, 75.0f, m + 0.49f);
+    CHECK_EQ(down.first, 71);
+    CHECK_EQ(down.second, m + 4);
   }
   // Clamp edges: the rounding is the same, the clamps pin the
   // pair to the band (low: heat 50 / cool heat+3; high: cool
   // 99 / heat cool-3).
   std::pair<int, int> p;
-  p = fixture_pair(kSteerIdle, 50.5f);  // -> 51 -> (47,55) -> (50,55)
+  p = fixture_pair(kSteerIdle, 72.0f, 40.5f, 60.0f);  // H -> 41 -> (37,64) -> (50,64)
   CHECK_EQ(p.first, 50);
-  CHECK_EQ(p.second, 55);
-  p = fixture_pair(kSteerIdle, 50.49f);  // -> 50 -> (46,54) -> (50,54)
+  CHECK_EQ(p.second, 64);
+  p = fixture_pair(kSteerIdle, 72.0f, 40.49f, 60.0f);  // H -> 40 -> (36,64) -> (50,64)
   CHECK_EQ(p.first, 50);
-  CHECK_EQ(p.second, 54);
-  p = fixture_pair(kSteerIdle, 51.5f);  // -> 52 -> (48,56) -> (50,56)
-  CHECK_EQ(p.first, 50);
-  CHECK_EQ(p.second, 56);
-  p = fixture_pair(kSteerIdle, 51.49f);  // -> 51 -> (47,55) -> (50,55)
-  CHECK_EQ(p.first, 50);
-  CHECK_EQ(p.second, 55);
-  p = fixture_pair(kSteerIdle, 97.5f);  // -> 98 -> (94,102) -> (96,99)
-  CHECK_EQ(p.first, 92);
+  CHECK_EQ(p.second, 64);
+  p = fixture_pair(kSteerIdle, 72.0f, 85.0f, 98.5f);  // C -> 99 -> (81,103) -> (81,99)
+  CHECK_EQ(p.first, 81);
   CHECK_EQ(p.second, 99);
-  p = fixture_pair(kSteerIdle, 97.49f);  // -> 97 -> (93,101) -> (96,99)
-  CHECK_EQ(p.first, 92);
-  CHECK_EQ(p.second, 99);
-  p = fixture_pair(kSteerIdle, 98.5f);  // -> 99 -> (95,103) -> (96,99)
-  CHECK_EQ(p.first, 92);
-  CHECK_EQ(p.second, 99);
-  p = fixture_pair(kSteerIdle, 98.49f);  // -> 98 -> (94,102) -> (96,99)
-  CHECK_EQ(p.first, 92);
+  p = fixture_pair(kSteerIdle, 72.0f, 85.0f, 98.49f);  // C -> 98 -> (81,102) -> (81,99)
+  CHECK_EQ(p.first, 81);
   CHECK_EQ(p.second, 99);
 }
 

@@ -686,11 +686,12 @@ TEST(bus_steering_cold_nursery_drives_heat_pair) {
   CHECK_EQ(c.manual_heat(), 75);
   CHECK_EQ(c.manual_cool(), 79);
   // The room warms to 72.7 F (target - 0.3): the call stops
-  // and the pair returns to the idle park 69/77 on the wall.
+  // and the pair returns to the idle park (71, 83) on the wall
+  // (build 58: the parked pair is (H-4, C+4), not target-4).
   CHECK(steer_tick(c, wall, state, 72.7f, target, 12000));
   CHECK_EQ(state, kSteerIdle);
-  CHECK_EQ(wall.row400a_stored()[28], 69);
-  CHECK_EQ(wall.row400a_stored()[29], 77);
+  CHECK_EQ(wall.row400a_stored()[28], 71);
+  CHECK_EQ(wall.row400a_stored()[29], 83);
   CHECK_EQ(c.verify(wall, 13000), Verify::kVerified);
 }
 
@@ -709,11 +710,12 @@ TEST(bus_steering_warm_nursery_drives_cool_pair) {
   CHECK_EQ(c.verify(wall, 2000), Verify::kVerified);
   CHECK_EQ(c.manual_heat(), 75);
   CHECK_EQ(c.manual_cool(), 79);
-  // The room cools to 73.3 F (target + 0.3): the call stops.
+  // The room cools to 73.3 F (target + 0.3): the call stops
+  // and the pair returns to the idle park (71, 83).
   CHECK(steer_tick(c, wall, state, 73.3f, target, 12000));
   CHECK_EQ(state, kSteerIdle);
-  CHECK_EQ(wall.row400a_stored()[28], 69);
-  CHECK_EQ(wall.row400a_stored()[29], 77);
+  CHECK_EQ(wall.row400a_stored()[28], 71);
+  CHECK_EQ(wall.row400a_stored()[29], 83);
 }
 
 TEST(bus_steering_refused_write_leaves_furnace_unchanged) {

@@ -128,7 +128,8 @@ Entity ids the package expects on the node side (check at install):
 
 - Manual Heat Setpoint (H), Manual Cool Setpoint (C) are persisted
   inputs — and, since build 57, the CALL pair the nursery law
-  writes (heat and cool alike). Ranges H 40–85, C 60–99, step 0.5,
+  writes (heat and cool alike); since build 58, also the PARKED
+  pair (H−4, C+4) = (71, 83) with the defaults. Ranges H 40–85, C 60–99, step 0.5,
   defaults 75 / 79; a set that would break cool >= heat + 3 is
   rejected, the number keeps its previous value, and an invalid
   restored pair is reset to 75 / 79 at boot. A manual edit at the

@@ -439,17 +439,23 @@ node build; `firmware/home-assistant.yaml` is its HA package.
   on a law state change, on a manual-number change while calling,
   or when nothing was ever written — a steady-state tick whose
   wall row moved adopts the manual edit into H/C instead of
-  overwriting it (build 57 fixed the build 56 overwrite). Every 30 s:
+  overwriting it (build 57 fixed the build 56 overwrite). A
+  write the hub refused is retried on the next tick (build 58
+  fixed the stop-stick defect: one refused parked write left
+  the wall on the call pair forever). Every 30 s:
   - Heat starts at sensor ≤ heat on and stops at sensor ≥ heat off.
     The heat pair is the manual pair.
   - Cool starts at sensor ≥ target + (target − heat on) and stops
     at sensor ≤ target + (target − heat off). The cool pair is the
     manual pair too.
-  - Idle is (target−4, target+4). A running compressor may adopt
+  - Idle is (H−4, C+4) = (71, 83) with the owner's H=75/C=79
+    (build 58: the parked pair is the owner's too, not
+    target−4/target+4). A running compressor may adopt
     cool above the cool-off mirror; a running blower with
-    compressor off and stored heat above target−2 may adopt heat
-    below heat off. The parked byte cannot adopt a stopped call
-    merely from the blower tail.
+    compressor off and stored heat above target−2 AND above the
+    parked heat (71) may adopt heat below heat off. The parked
+    byte itself cannot adopt a stopped call merely from the
+    blower tail.
   The write-core preserves the 3 °F deadband and the 50–99 °F limit.
   The rails change the other byte only when needed to retain the gap.
   An invalid triple (heat on ≥ heat off, or heat off > target)
@@ -462,7 +468,8 @@ node build; `firmware/home-assistant.yaml` is its HA package.
   only in Heat (heat = target), the target only in Cool
   (cool = target), and target / target+3 in Auto, Off, Fan Only
   or an unknown/stale system mode. The dead-man parks at
-  (target−4, target+4). The wall remains the controller and must
+  (H−4, C+4) = (71, 83) with the owner's H=75/C=79 (build 58).
+  The wall remains the controller and must
   be in Touch-N-Go Manual.
 - Fan circulation with call credit: real heating/cooling fan minutes
   count toward the hourly circulation target; the node only tops up

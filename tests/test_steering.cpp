@@ -93,9 +93,12 @@ TEST(steer_adoption_heat_from_blower) {
 
 TEST(steer_pair_table) {
   std::pair<int, int> p;
+  // Build 58: the idle pair is the parked pair (H-4, C+4) =
+  // (71, 83) — built from the manual numbers, not the target.
+  // The target plays no part in any pair anymore.
   p = fixture_pair(kSteerIdle, 73.0f);
-  CHECK_EQ(p.first, 69);
-  CHECK_EQ(p.second, 77);
+  CHECK_EQ(p.first, 71);
+  CHECK_EQ(p.second, 83);
   // Build 57: the call pair is the owner's manual pair
   // (75, 79), not a computed (target+1, target+4) / (target-4,
   // target-1) — the fixture defaults are the owner's numbers.
@@ -107,17 +110,27 @@ TEST(steer_pair_table) {
   CHECK_EQ(p.second, 79);
 }
 
-TEST(steer_pair_target_rounding) {
-  // The pair works on lroundf(target): halves round away from 0.
+TEST(steer_pair_manual_rounding) {
+  // Build 58: the pair works on lroundf(manual_heat) and
+  // lroundf(manual_cool) — halves round away from zero. The
+  // target plays no part: the idle pair is (71, 83) at 73.5,
+  // 73.4 and 72.5 alike.
   std::pair<int, int> p = fixture_pair(kSteerIdle, 73.5f);
-  CHECK_EQ(p.first, 70);
-  CHECK_EQ(p.second, 78);
+  CHECK_EQ(p.first, 71);
+  CHECK_EQ(p.second, 83);
   p = fixture_pair(kSteerIdle, 73.4f);
-  CHECK_EQ(p.first, 69);
-  CHECK_EQ(p.second, 77);
+  CHECK_EQ(p.first, 71);
+  CHECK_EQ(p.second, 83);
   p = fixture_pair(kSteerIdle, 72.5f);
-  CHECK_EQ(p.first, 69);
-  CHECK_EQ(p.second, 77);
+  CHECK_EQ(p.first, 71);
+  CHECK_EQ(p.second, 83);
+  // Half-degree manual numbers round: 75.5 -> 76, 79.5 -> 80.
+  p = fixture_pair(kSteerIdle, 72.0f, 75.5f, 79.5f);
+  CHECK_EQ(p.first, 72);
+  CHECK_EQ(p.second, 84);
+  p = fixture_pair(kSteerIdle, 72.0f, 75.4f, 79.4f);
+  CHECK_EQ(p.first, 71);
+  CHECK_EQ(p.second, 83);
 }
 
 TEST(steer_pair_idle_drops_below_corridor) {
@@ -126,22 +139,25 @@ TEST(steer_pair_idle_drops_below_corridor) {
   // heat while its corridor sensor sits below the heat byte,
   // and the corridor was below 70. The idle pair must park
   // the heat byte below the corridor temperature, so a stop
-  // ends the wall's call for sure: target - 4 / target + 4.
+  // ends the wall's call for sure. Build 58: the parked pair
+  // is (H-4, C+4) = (71, 83) with the owner's H=75 — heat 71
+  // sits below the corridor 73, so the stop lands.
   std::pair<int, int> p = fixture_pair(kSteerIdle, 72.0f);
-  CHECK_EQ(p.first, 68);
-  CHECK_EQ(p.second, 76);
+  CHECK_EQ(p.first, 71);
+  CHECK_EQ(p.second, 83);
 }
 
 TEST(steer_pair_edge_clamps) {
   std::pair<int, int> p;
-  // Low edge: heat below 50 pins heat = 50, cool = heat + 3.
-  p = fixture_pair(kSteerIdle, 51.0f);
+  // Low edge: the parked heat below 50 pins heat = 50, cool
+  // = heat + 3. (H-4 with H=40 is 36, so the clamp fires.)
+  p = fixture_pair(kSteerIdle, 72.0f, 40.0f, 60.0f);
   CHECK_EQ(p.first, 50);
-  CHECK_EQ(p.second, 55);
-  // High edge: cool above 99 pins cool = 99, heat = cool - 3.
-  // 98 clamps to 96 in the fixture (the pair is built from 96).
-  p = fixture_pair(kSteerIdle, 98.0f);
-  CHECK_EQ(p.first, 92);
+  CHECK_EQ(p.second, 64);
+  // High edge: the parked cool above 99 pins cool = 99, heat
+  // = cool - 3. (C+4 with C=99 is 103, so the clamp fires.)
+  p = fixture_pair(kSteerIdle, 72.0f, 85.0f, 99.0f);
+  CHECK_EQ(p.first, 81);
   CHECK_EQ(p.second, 99);
   // Build 57: a call pair is the owner's manual pair (75, 79)
   // at any target — the target clamps do not touch it.
