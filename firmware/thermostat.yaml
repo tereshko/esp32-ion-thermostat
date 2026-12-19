@@ -1449,7 +1449,7 @@ interval:
             auto h_pref = id(manual_heat_setpoint).make_entity_preference<float>();
             auto c_pref = id(manual_cool_setpoint).make_entity_preference<float>();
             if (!h_pref.save(&ah) || !c_pref.save(&ac))
-              ESP_LOGE(TAG, "manual pair adopt: preference save failed");
+              ESP_LOGW(TAG, "manual pair adopt: preference save failed");
             id(manual_heat_setpoint).publish_state(ah);
             id(manual_cool_setpoint).publish_state(ac);
             id(steer_prev_manual_heat) = ah;
