@@ -826,32 +826,12 @@ inline bool rate_limit_ok(uint32_t last_write_ms, uint32_t now_ms, uint32_t min_
 // ------------------------------------------------------------
 // Nursery steering law (owner decision D12, 2026-12-01;
 // absolute thresholds, owner 2026-12-18, build 56).
-// Three numbers, all absolute degrees Fahrenheit, all set
-// from Home Assistant: the target (Nursery Target), and the
-// heat start/stop temperatures (Nursery Heat On / Heat Off).
-// The wall's row stores a pair, so the unused byte is parked
-// 4 F away (D, build 56: a constant, no longer a number) and
-// never pursued. State: 0 idle, 1 heat call, 2 cool call.
-// The target is rounded to whole degrees (lroundf) for the
-// pair; thresholds compare against the raw float values.
-//
-//   start heat: sensor <= heat_on    stop heat: sensor >= heat_off
-//   start cool: sensor >= cool_on    stop cool: sensor <= cool_off
-//   cool_on  = target + (target - heat_on)   (mirrored around the target)
-//   cool_off = target + (target - heat_off)
-// Owner's example (target 72): heat starts at 71.4 and stops
-// at 71.8; cool mirrors to 72.6 / 72.2.
-//
-// The triple must satisfy heat_on < heat_off <= target, all
-// finite and inside the writable 40..99 band (the HA numbers
-// enforce the narrower 60..80 / 50..90 ranges on top). A set
-// that would break the triple is REJECTED in the yaml (the
-// number keeps its previous value, the status says so); the
-// core never applies an invalid triple either —
-// steer_next_state returns the state unchanged. There is no
-// fallback to defaults: a frozen law is diagnosable, a
-// silently substituted threshold is not.
-// ------------------------------------------------------------
+// Build 60 restores the build 47 target and relative offsets. The
+// adapter derives heat_on = target - on and heat_off = target - off;
+// cooling mirrors those thresholds. At target 72 and offsets 0.7/0.3,
+// heat starts/stops at 71.3/71.7 and cool at 72.7/72.3. The state
+// machine accepts the derived absolute temperatures so its hysteresis
+// checks remain independent of HA. Invalid thresholds freeze the law.
 constexpr int kSteerIdle = 0;
 constexpr int kSteerHeat = 1;
 constexpr int kSteerCool = 2;
@@ -1003,29 +983,10 @@ inline std::string steer_status_text(SteerSensorReason r, int ble_age_s) {
   return steer_sensor_reason_name(r);
 }
 
-// R3 (owner, 2026-12-15) — dead-man vs nursery steering mutual
-// exclusion. Both write the manual pair through the same
-// write_activity_pair(): the dead-man writes the parked H-D/C+D pair
-// when the HA heartbeat goes stale, the steering law writes its
-// own pair on a state change, a manual-number change, or after
-// a reset (build 57: no longer every 30 s — a steady-state
-// tick adopts a manual wall edit instead of overwriting it).
-// Without a rule the dead-man can kill a call the law just started
-// (a heat call at target 73 parks
-// a heat call writes H rather than its parked H-D, so the dead-man
-// would "rescue" it back to 68) — and the law would then rewrite
-// its pair one tick later, so the two would fight once per
-// outage. The rule: while steering is enabled AND its sensor
-// reading is usable, steering owns the pair and the dead-man
-// stands down. The sensor test matters, not just the switch: a
-// live sensor is what makes the law able to govern, and the BLE
-// sensor is read by the node itself, so it usually stays live
-// through an HA outage. When the sensor is unusable (stale, NaN,
-// out of range, clock unsynced) the law is silent and the
-// dead-man may write — a stranded pair is exactly what it exists
-// to rescue. Standing down must NOT consume the dead-man's
-// once-per-outage shot (the caller leaves deadman_fired clear),
-// so a sensor that goes stale later still gets a rescue.
+// R3: the dead-man parks the wall pair after the HA heartbeat expires.
+// A live BLE steering law retains ownership; an unusable sensor releases
+// that ownership so the dead-man may rescue a stranded pair. Standing
+// down does not consume the once-per-outage shot.
 inline bool deadman_may_write(bool steering_on, SteerSensorReason sensor_reason) {
   return !(steering_on && sensor_reason == SteerSensorReason::kOk);
 }

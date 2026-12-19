@@ -188,8 +188,8 @@ max 2 columns) built on
 - **Управление (Control) grid**:
   - Mode select — `select.*_hvac_mode`.
   - \"Цель\" — Nursery Target, slider display.
-  - \"Включаем тепло при\" / \"Выключаем тепло при\" — the absolute
-    heat on/off thresholds.
+  - \"Отступ включения\" / \"Отступ выключения\" — the relative
+    on/off offsets from the target.
   - \"Держать по детской\" — the nursery control switch.
   - \"Тепло вручную\" / \"Холод вручную\" — manual heat/cool setpoint
     numbers (manual operation with steering off), box display.

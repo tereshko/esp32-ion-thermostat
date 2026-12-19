@@ -124,7 +124,7 @@ Entity ids the package expects on the node side (check at install):
   `object_id:` in the firmware) and
   `number.diy_thermostat_ha_heartbeat`.
 
-## Build 57 steering entities
+## Build 60 steering entities
 
 - Manual Heat Setpoint (H), Manual Cool Setpoint (C) are persisted
   inputs for manual-only operation; defaults 68 / 76, ranges H 40–85,
@@ -136,13 +136,11 @@ Entity ids the package expects on the node side (check at install):
   Expected live IDs: `number.korridor_diy_thermostat_nursery_target_degf`,
   `number.korridor_diy_thermostat_nursery_on_offset_degf`,
   `number.korridor_diy_thermostat_nursery_off_offset_degf`.
-  The stop drop D is a fixed 4 °F in firmware now; the stop-drop
-  and offset numbers (build 55 / PR #29) are gone.
+  Idle parking uses the fixed 4 °F distance from the target; the
+  separate Stop Drop number is retired.
 - Wall Manual Heat/Cool Setpoint are independent, read-only 400A readings.
-- Steering Status reports `invalid thresholds` if the triple is
-  invalid (heat on >= heat off, or heat off > target), and
-  `invalid thresholds` if the offsets fail the guard: the law freezes and
-  writes nothing until the values are valid again.
+- Steering Status reports `invalid thresholds` if the target or offsets
+  fail validation. The law writes nothing until the values are valid again.
 
 ## Home Assistant package — automation logic in one line each
 
