@@ -34,7 +34,7 @@ namespace infinitesp_core {
 // text sensor and prints it in the boot log, so the build the
 // live node runs is visible in HA. Pinned by
 // tests/test_node_version.cpp.
-inline constexpr int kNodeFwVersion = 61;
+inline constexpr int kNodeFwVersion = 62;
 
 // ------------------------------------------------------------
 // Frame codec (ABCD bus).
@@ -719,6 +719,7 @@ class ComfortReadback {
     if (comfort_row_valid_for_rmw(row, celsius) != RowValidation::kOk) return;
     for (size_t i = 0; i < bytes_.size(); ++i) bytes_[i] = row[i];
     has_bytes_ = true;
+    ++reply_generation_;
     if (!confirms_write) return;
     verified_bytes_ = bytes_;
     confirmed_ = true;
@@ -726,6 +727,7 @@ class ComfortReadback {
   }
 
   uint32_t generation() const { return generation_; }
+  uint32_t reply_generation() const { return reply_generation_; }
   int heat(uint8_t activity) const { return field(activity, 0); }
   int cool(uint8_t activity) const { return field(activity, 1); }
   int fan(uint8_t activity) const { return field(activity, 2); }
@@ -759,6 +761,7 @@ class ComfortReadback {
   std::array<uint8_t, kComfortRowSize> bytes_{};
   std::array<uint8_t, kComfortRowSize> verified_bytes_{};
   uint32_t generation_{};
+  uint32_t reply_generation_{};
   uint32_t request_{};
   bool has_bytes_{false};
   bool confirmed_{false};
@@ -1032,17 +1035,25 @@ inline bool steer_ion_heat_valid(float heat_on, float heat_off) {
          std::floor(heat_off) == heat_off && heat_on > heat_off;
 }
 
-// Preserve the classic cooling pair. In heat/idle, use the explicit Ion
-// heat setpoint; park cooling at target+4 or higher if the 3 F gap needs it.
-inline std::pair<int, int> steer_configured_pair(int state, float target, float ion_on, float ion_off) {
+// The heating and parking pairs are independent of the room target.
+// Each configured heat/idle pair must preserve the owner's five-degree gap.
+inline bool steer_ion_settings_valid(float on, float off, float idle_cool, float call_cool) {
+  return steer_ion_heat_valid(on, off) && std::isfinite(idle_cool) &&
+      std::floor(idle_cool) == idle_cool && idle_cool >= off + 5 && idle_cool <= 99 &&
+      std::isfinite(call_cool) && std::floor(call_cool) == call_cool &&
+      call_cool >= on + 5 && call_cool <= 99;
+}
+
+inline std::pair<int, int> steer_configured_pair(int state, float target, float ion_on, float ion_off,
+                                                 float idle_cool = 73, float call_cool = 81) {
   auto pair = steer_pair(state, target);
-  if (pair.first < 0 || !steer_ion_heat_valid(ion_on, ion_off))
+  if (pair.first < 0 || !steer_ion_settings_valid(ion_on, ion_off, idle_cool, call_cool))
     return {-1, -1};
   if (state == kSteerCool)
     return pair;
-  pair.first = (int) (state == kSteerHeat ? ion_on : ion_off);
-  pair.second = std::max(pair.second, pair.first + 3);
-  return pair;
+  if (state == kSteerHeat)
+    return {(int) ion_on, (int) call_cool};
+  return {(int) ion_off, (int) idle_cool};
 }
 
 // Build 59's write-confirmation ownership is retained: retry a
@@ -1099,6 +1110,28 @@ inline int steer_next_state(int state, float sensor_f, float target, float heat_
   else if (state == kSteerIdle && sensor_f >= cool_on)
     state = kSteerCool;
   return state;
+}
+
+// In a single-direction mode, the other direction must not replace the
+// parked pair even if its mirrored room threshold is crossed.
+inline int steer_state_for_mode(int state, int mode) {
+  if ((mode == kModeHeat && state == kSteerCool) || (mode == kModeCool && state == kSteerHeat))
+    return kSteerIdle;
+  return state;
+}
+
+// Recovery completes only from a fresh actual wall row. An armed retry
+// must finish before another write is attempted; partial resets compare
+// only the active setpoint (negative means unchanged).
+enum class SteerRecoveryAction { kWait, kWrite, kSettled };
+inline SteerRecoveryAction steer_recovery_action(bool fresh_reply, bool armed,
+                                                  int served_heat, int served_cool,
+                                                  int heat, int cool) {
+  if (!fresh_reply || served_heat < 0 || served_cool < 0 || armed)
+    return SteerRecoveryAction::kWait;
+  if ((heat < 0 || served_heat == heat) && (cool < 0 || served_cool == cool))
+    return SteerRecoveryAction::kSettled;
+  return SteerRecoveryAction::kWrite;
 }
 
 // Switch-off reset (owner, 2026-12-10; build 54 shape,

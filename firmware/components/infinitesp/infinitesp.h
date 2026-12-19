@@ -864,6 +864,9 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   bool write_activity_cool(uint8_t activity, uint8_t fahrenheit, bool deadband_exempt = false);
   bool write_activity_pair(uint8_t activity, uint8_t heat_f, uint8_t cool_f);
   bool write_activity_fan(uint8_t activity, uint8_t fan_mode);
+  bool write_steering_setpoints(int heat_f, int cool_f, bool deadband_exempt = false, bool force = false);
+  void cancel_steering_writes();
+  bool steering_write_armed(int heat_f, int cool_f) const;
   // R2 read-back gates for the YAML adapters (thermostat.yaml).
   // A write that only queued is NOT proof the wall serves the
   // bytes — these answer only from a completed verification, and
@@ -1373,7 +1376,7 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // stamp + arm the post-write verification (next real 400A reply
   // is compared against the queued row in handle_reply_()).
   bool write_comfort_bytes_(uint8_t activity, int heat_f, int cool_f, int fan_mode,
-                            bool deadband_exempt = false);
+                            bool deadband_exempt = false, bool steering_owned = false, bool force = false);
   static constexpr uint32_t COMFORT_WRITE_MIN_INTERVAL_MS = 10000;   // global, all 400A writes
   static constexpr uint32_t BUS_HEALTH_MAX_REPLY_AGE_MS = 60000;     // thermostat must have answered a poll this recently
   static constexpr uint32_t EQUIP_STATE_MAX_AGE_MS = 120000;         // staleness ceiling for the passive equipment getters
@@ -1414,6 +1417,8 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   bool comfort_verify_deadband_exempt_{false};  // PR #50 (issue 2): the armed write's
   // deadband_exempt flag, so the R2 repeat re-applies the same deadband rule the
   // normal path applied at enqueue (off-reset in Heat/Cool is exempt).
+  bool comfort_verify_steering_owned_{false};
+  bool steering_outstanding_{false};
   bool comfort_verify_pending_{false};
   bool comfort_verify_sent_{false};  // PR #50 (issue 1): the armed row was transmitted
   uint32_t comfort_verify_tx_seq_{};
@@ -2033,6 +2038,10 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
     uint64_t queued_ms = 0;  // now64_() at enqueue, for the TX-time verdict
     uint32_t base_revision = 0;
     int8_t deferred_setpoint_offset = -1;
+    bool steering_owned = false;
+    int comfort_activity = -1;
+    uint8_t comfort_mask = 0;
+    bool comfort_deadband_exempt = false;
   };
   std::deque<PendingRetransmit> pending_retransmits_;
   std::map<uint16_t, infinitesp_core::WriteRowBase> guarded_write_bases_;

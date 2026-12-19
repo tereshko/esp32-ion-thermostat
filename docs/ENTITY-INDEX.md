@@ -129,6 +129,7 @@ Entity ids the package expects on the node side (check at install):
 - Nursery Target °F (60–80, default 72), Nursery Room Heat On °F
   (default 71.4) and Nursery Room Heat Off °F (default 71.6).
   The room thresholds control when the BLE steering state starts/stops heat.
+- Ion Cool Off °F (default 73) and Ion Cool On °F (default 81) set the idle and heating cool bytes.
 - Ion Heat On °F (51–96, default 76) and Ion Heat Off °F (50–95,
   default 68) are independent whole-degree wall heat setpoints.
   Expected live IDs: `number.korridor_diy_thermostat_ion_heat_on_degf`,

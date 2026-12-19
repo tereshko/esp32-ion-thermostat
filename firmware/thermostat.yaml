@@ -123,17 +123,25 @@ esphome:
         - lambda: |-
             float on = id(ion_heat_on_f).state;
             float off = id(ion_heat_off_f).state;
-            if (!infinitesp_core::steer_ion_heat_valid(on, off)) {
-              ESP_LOGW("steering", "restored Ion heat settings invalid %.2f / %.2f - repair to 76 / 68", on, off);
-              float ron = 76.0f, roff = 68.0f;
+            float idle = id(ion_idle_cool_f).state;
+            float call_cool = id(ion_call_cool_f).state;
+            if (!infinitesp_core::steer_ion_settings_valid(on, off, idle, call_cool)) {
+              ESP_LOGW("steering", "restored Ion heat settings invalid %.2f / %.2f - repair to 76 / 68, idle cool 73, call cool 81", on, off);
+              float ron = 76.0f, roff = 68.0f, ridle = 73.0f, rcall = 81.0f;
               auto on_pref = id(ion_heat_on_f).make_entity_preference<float>();
               auto off_pref = id(ion_heat_off_f).make_entity_preference<float>();
               bool saved_on = on_pref.save(&ron);
               bool saved_off = off_pref.save(&roff);
-              if (!saved_on || !saved_off)
+              auto idle_pref = id(ion_idle_cool_f).make_entity_preference<float>();
+              auto call_pref = id(ion_call_cool_f).make_entity_preference<float>();
+              bool saved_idle = idle_pref.save(&ridle);
+              bool saved_call = call_pref.save(&rcall);
+              if (!saved_on || !saved_off || !saved_idle || !saved_call)
                 ESP_LOGE("steering", "Ion heat repair: preference save failed");
               id(ion_heat_on_f).publish_state(ron);
               id(ion_heat_off_f).publish_state(roff);
+              id(ion_idle_cool_f).publish_state(ridle);
+              id(ion_call_cool_f).publish_state(rcall);
             }
     # A restored manual pair that is invalid or NaN (a
     # rejected set used to reach flash, see the manual
@@ -323,6 +331,27 @@ globals:
     type: int
     restore_value: false
     initial_value: '-1'
+  # Recovery is armed only after the law has controlled a valid room.
+  - id: steer_managed
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  - id: steer_recovery_pending
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  - id: steer_recovery_heat
+    type: int
+    restore_value: false
+    initial_value: '-1'
+  - id: steer_recovery_cool
+    type: int
+    restore_value: false
+    initial_value: '-1'
+  - id: steer_recovery_reply
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
   # --- Dead-man state (RAM only) ---
   - id: ha_heartbeat_received_ms
     type: uint64_t
@@ -582,6 +611,7 @@ text_sensor:
     id: steering_status
     entity_category: diagnostic
     lambda: |-
+      if (id(steer_recovery_pending)) return std::string("Recovery pending");
       return infinitesp_core::steer_status_text(
           (infinitesp_core::SteerSensorReason) id(steer_sensor_reason),
           infinitesp_core::ble_sample_age_seconds(id(infinitesp_hub).monotonic_ms(), id(ble_last_seen_ms)));
@@ -939,14 +969,14 @@ number:
     set_action:
       - if:
           condition:
-            lambda: 'return !infinitesp_core::steer_ion_heat_valid(x, id(ion_heat_off_f).state);'
+            lambda: 'return !infinitesp_core::steer_ion_settings_valid(x, id(ion_heat_off_f).state, id(ion_idle_cool_f).state, id(ion_call_cool_f).state);'
           then:
             - lambda: |-
                 ESP_LOGW("steering", "ion_heat_on_f %.2f rejected: invalid range or hysteresis", x);
                 id(ion_heat_on_f).publish_state(id(ion_heat_on_f).state);
             - if:
                 condition:
-                  lambda: 'return infinitesp_core::steer_ion_heat_valid(id(ion_heat_on_f).state, id(ion_heat_off_f).state);'
+                  lambda: 'return infinitesp_core::steer_ion_settings_valid(id(ion_heat_on_f).state, id(ion_heat_off_f).state, id(ion_idle_cool_f).state, id(ion_call_cool_f).state);'
                 then:
                   - delay: 50ms
                   - number.set:
@@ -969,14 +999,14 @@ number:
     set_action:
       - if:
           condition:
-            lambda: 'return !infinitesp_core::steer_ion_heat_valid(id(ion_heat_on_f).state, x);'
+            lambda: 'return !infinitesp_core::steer_ion_settings_valid(id(ion_heat_on_f).state, x, id(ion_idle_cool_f).state, id(ion_call_cool_f).state);'
           then:
             - lambda: |-
                 ESP_LOGW("steering", "ion_heat_off_f %.2f rejected: invalid range or hysteresis", x);
                 id(ion_heat_off_f).publish_state(id(ion_heat_off_f).state);
             - if:
                 condition:
-                  lambda: 'return infinitesp_core::steer_ion_heat_valid(id(ion_heat_on_f).state, id(ion_heat_off_f).state);'
+                  lambda: 'return infinitesp_core::steer_ion_settings_valid(id(ion_heat_on_f).state, id(ion_heat_off_f).state, id(ion_idle_cool_f).state, id(ion_call_cool_f).state);'
                 then:
                   - delay: 50ms
                   - number.set:
@@ -984,6 +1014,66 @@ number:
                       value: !lambda 'return id(ion_heat_off_f).state;'
           else:
             - lambda: id(ion_heat_off_f).publish_state(x);
+
+  - platform: template
+    name: "Ion Cool Off °F"
+    id: ion_idle_cool_f
+    min_value: 55
+    max_value: 99
+    step: 1
+    initial_value: 73
+    optimistic: false
+    restore_value: true
+    mode: box
+    unit_of_measurement: "°F"
+    set_action:
+      - if:
+          condition:
+            lambda: 'return !infinitesp_core::steer_ion_settings_valid(id(ion_heat_on_f).state, id(ion_heat_off_f).state, x, id(ion_call_cool_f).state);'
+          then:
+            - lambda: |-
+                ESP_LOGW("steering", "ion_idle_cool_f %.2f rejected: invalid Ion settings", x);
+                id(ion_idle_cool_f).publish_state(id(ion_idle_cool_f).state);
+            - if:
+                condition:
+                  lambda: 'return infinitesp_core::steer_ion_settings_valid(id(ion_heat_on_f).state, id(ion_heat_off_f).state, id(ion_idle_cool_f).state, id(ion_call_cool_f).state);'
+                then:
+                  - delay: 50ms
+                  - number.set:
+                      id: ion_idle_cool_f
+                      value: !lambda 'return id(ion_idle_cool_f).state;'
+          else:
+            - lambda: id(ion_idle_cool_f).publish_state(x);
+
+  - platform: template
+    name: "Ion Cool On °F"
+    id: ion_call_cool_f
+    min_value: 56
+    max_value: 99
+    step: 1
+    initial_value: 81
+    optimistic: false
+    restore_value: true
+    mode: box
+    unit_of_measurement: "°F"
+    set_action:
+      - if:
+          condition:
+            lambda: 'return !infinitesp_core::steer_ion_settings_valid(id(ion_heat_on_f).state, id(ion_heat_off_f).state, id(ion_idle_cool_f).state, x);'
+          then:
+            - lambda: |-
+                ESP_LOGW("steering", "ion_call_cool_f %.2f rejected: invalid Ion settings", x);
+                id(ion_call_cool_f).publish_state(id(ion_call_cool_f).state);
+            - if:
+                condition:
+                  lambda: 'return infinitesp_core::steer_ion_settings_valid(id(ion_heat_on_f).state, id(ion_heat_off_f).state, id(ion_idle_cool_f).state, id(ion_call_cool_f).state);'
+                then:
+                  - delay: 50ms
+                  - number.set:
+                      id: ion_call_cool_f
+                      value: !lambda 'return id(ion_call_cool_f).state;'
+          else:
+            - lambda: id(ion_call_cool_f).publish_state(x);
 
   - platform: template
     name: "Fan Minutes Per Hour"
@@ -1101,57 +1191,38 @@ switch:
     optimistic: true
     restore_mode: RESTORE_DEFAULT_OFF
     turn_on_action:
-      - lambda: id(steering_switch).publish_state(true);
+      - lambda: |-
+          if (id(steering_switch).state && id(steer_managed)) return;
+          id(infinitesp_hub).cancel_steering_writes();
+          id(steer_recovery_pending) = false;
+          id(steer_managed) = false;
+          id(steer_state) = infinitesp_core::kSteerIdle;
+          id(steer_prev_state) = -1;
+          id(steer_written_heat) = -1;
+          id(steer_written_cool) = -1;
+          id(steer_write_pending) = false;
+          id(steering_switch).publish_state(true);
     turn_off_action:
       - lambda: |-
           id(steering_switch).publish_state(false);
-          // No wall row at boot; a restored switch must not issue a reset.
-          if (id(infinitesp_hub).get_activity_heat_f(4) < 0)
+          auto *hub = id(infinitesp_hub);
+          // Restoring OFF at boot must not initiate a write.
+          if (hub->comfort_readback().heat(4) < 0 || std::isnan(id(room_target).state))
             return;
-          // Boot: RESTORE_DEFAULT_OFF fires this action before the
-          // Nursery Target is restored, so there is nothing to
-          // reset from — a write now would only be refused and
-          // logged.
-          if (std::isnan(id(room_target).state))
-            return;
-          // A deliberate switch-off restores the target (Heat:
-          // heat only, Cool: cool only, anything else: the pair
-          // target / target + 3) so no stale value survives
-          // switch-off (target 72 with heat standing at 74
-          // heated the house to 74; the mirror image over-cools
-          // in summer). The pair gap is an Auto-mode concept, so
-          // the reset is mode-aware (steer_off_reset in the pure
-          // core), using the polled 4605 mode. An unknown mode,
-          // or a mode cache older than 120 s, falls back to the
-          // pair.
-          int mode = id(infinitesp_hub).get_system_mode();
-          if (id(infinitesp_hub).get_sysctrl_cache_age_ms() > 120000)
-            mode = -1;  // stale mode: pair fallback
-          auto rst = id(infinitesp_hub).steer_off_reset(mode, id(room_target).state);
-          bool ok;
-          if (rst.write_heat && rst.write_cool)
-            ok = id(infinitesp_hub).write_activity_pair(4, (uint8_t) rst.heat_f,
-                                                        (uint8_t) rst.cool_f);
-          else if (rst.write_heat)
-            ok = id(infinitesp_hub).write_activity_heat(4, (uint8_t) rst.heat_f, true);
-          else
-            ok = id(infinitesp_hub).write_activity_cool(4, (uint8_t) rst.cool_f, true);
-          // The reset moved the wall pair: the law's
-          // "written" tracker is stale, so the next live tick
-          // re-asserts the law's pair instead of adopting the
-          // reset pair as a manual edit (build 57).
+          hub->cancel_steering_writes();
+          int mode = hub->get_system_mode();
+          if (hub->get_sysctrl_cache_age_ms() > 120000)
+            mode = -1;
+          const auto rst = hub->steer_off_reset(mode, id(room_target).state);
+          id(steer_recovery_heat) = rst.write_heat ? rst.heat_f : -1;
+          id(steer_recovery_cool) = rst.write_cool ? rst.cool_f : -1;
+          id(steer_recovery_reply) = hub->comfort_readback().reply_generation();
+          id(steer_recovery_pending) = true;
+          id(steer_managed) = false;
           id(steer_written_heat) = -1;
           id(steer_written_cool) = -1;
-          if (ok) {
-            ESP_LOGI("steering",
-                     "nursery control off (mode %d): manual reset heat %s%d cool %s%d",
-                     mode, rst.write_heat ? "" : "(kept) ", rst.heat_f,
-                     rst.write_cool ? "" : "(kept) ", rst.cool_f);
-          } else {
-            ESP_LOGW("steering",
-                     "nursery control off (mode %d): reset write refused by a hub guard",
-                     mode);
-          }
+          id(steer_write_pending) = false;
+          ESP_LOGI("steering", "nursery control off: reset requested (mode %d)", mode);
   - platform: template
     name: "Fan Circulation"
     id: fan_circ_switch
@@ -1253,6 +1324,32 @@ interval:
             }
           }
 
+# A recovery request survives queue drops, rate limits and refused writes.
+# Check more frequently than the room law while keeping its bus guards.
+  - interval: 5s
+    then:
+      - lambda: |-
+          if (!id(steer_recovery_pending)) return;
+          const char *TAG = "steering";
+          auto *hub = id(infinitesp_hub);
+          const auto &readback = hub->comfort_readback();
+          const int heat = id(steer_recovery_heat), cool = id(steer_recovery_cool);
+          const bool fresh = readback.reply_generation() != id(steer_recovery_reply) &&
+              hub->get_comfort_cache_age_ms() <= hub->MANUAL_WRITE_MAX_CACHE_AGE_MS;
+          const auto action = infinitesp_core::steer_recovery_action(fresh,
+              hub->steering_write_armed(heat, cool), readback.heat(4), readback.cool(4), heat, cool);
+          if (action == infinitesp_core::SteerRecoveryAction::kSettled) {
+            id(steer_recovery_pending) = false;
+            ESP_LOGI(TAG, "recovery confirmed: heat %d cool %d", heat, cool);
+          } else if (action == infinitesp_core::SteerRecoveryAction::kWrite) {
+            const auto sequence = hub->comfort_write_sequence();
+            if (hub->write_steering_setpoints(heat, cool, heat < 0 || cool < 0) &&
+                hub->comfort_write_sequence() != sequence)
+              id(steer_recovery_reply) = readback.reply_generation();
+          }
+          id(steering_status).publish_state(id(steer_recovery_pending) ?
+              std::string("Recovery pending") : std::string("Recovery confirmed"));
+
 # ============================================================
 # NURSERY TEMPERATURE CONTROL (30 s tick). Absolute room heat-on/off
 # thresholds drive hysteresis; the independent Ion heat-on/off settings
@@ -1274,6 +1371,10 @@ interval:
           // so the entity never shows a reason from a previous
           // tick while the law is doing something else.
           auto publish_status = [&]() {
+            if (id(steer_recovery_pending)) {
+              id(steering_status).publish_state("Recovery pending");
+              return;
+            }
             int age = infinitesp_core::ble_sample_age_seconds(
                 id(infinitesp_hub).monotonic_ms(), id(ble_last_seen_ms));
             id(steering_status).publish_state(infinitesp_core::steer_status_text(
@@ -1292,7 +1393,12 @@ interval:
             id(steer_last_logged_ms) = t;
             return true;
           };
-          // (1) Switch OFF - forget the call state, stay silent.
+          auto *hub = id(infinitesp_hub);
+          if (id(steer_recovery_pending)) {
+            publish_status();
+            return;
+          }
+          // (1) Switch OFF - any requested reset has settled.
           if (!id(steering_switch).state) {
             id(steer_state) = 0;
             id(steer_last_logged_reason) = -1;
@@ -1314,9 +1420,36 @@ interval:
           id(steer_sensor_reason) = (int) sensor_reason;
           if (sensor_reason != infinitesp_core::SteerSensorReason::kOk) {
             if (warn_due(sensor_reason)) {
-              ESP_LOGW(TAG, "sensor invalid (state=%.2f C, ble age %d s, now %d, reason=%s) - no steering",
+              ESP_LOGW(TAG, "sensor invalid (state=%.2f C, ble age %d s, now %d, reason=%s) - no room call",
                        t_s, ble_age, now_ts,
                        infinitesp_core::steer_sensor_reason_name(sensor_reason));
+            }
+            // After a reboot, recognise a previously stranded heating call
+            // from the actual wall pair, even before the first BLE sample.
+            const auto previous_call = infinitesp_core::steer_configured_pair(infinitesp_core::kSteerHeat,
+                id(room_target).state, id(ion_heat_on_f).state, id(ion_heat_off_f).state,
+                id(ion_idle_cool_f).state, id(ion_call_cool_f).state);
+            const auto &readback = hub->comfort_readback();
+            const bool stranded = previous_call.first >= 0 && previous_call.second >= 0 &&
+                readback.heat(4) == previous_call.first && readback.cool(4) == previous_call.second &&
+                hub->get_comfort_cache_age_ms() <= hub->MANUAL_WRITE_MAX_CACHE_AGE_MS;
+            if (id(steer_managed) || stranded) {
+              hub->cancel_steering_writes();
+              const auto park = infinitesp_core::steer_configured_pair(infinitesp_core::kSteerIdle,
+                  id(room_target).state, id(ion_heat_on_f).state, id(ion_heat_off_f).state,
+                  id(ion_idle_cool_f).state, id(ion_call_cool_f).state);
+              if (park.first >= 0 && park.second >= 0) {
+                id(steer_recovery_heat) = park.first;
+                id(steer_recovery_cool) = park.second;
+                id(steer_recovery_reply) = hub->comfort_readback().reply_generation();
+                id(steer_recovery_pending) = true;
+                id(steer_managed) = false;
+              }
+              id(steer_state) = infinitesp_core::kSteerIdle;
+              id(steer_prev_state) = infinitesp_core::kSteerIdle;
+              id(steer_written_heat) = -1;
+              id(steer_written_cool) = -1;
+              id(steer_write_pending) = false;
             }
             publish_status();
             return;
@@ -1334,14 +1467,15 @@ interval:
             publish_status();
             return;
           }
-          if (!infinitesp_core::steer_ion_heat_valid(ion_on, ion_off)) {
+          float idle_cool = id(ion_idle_cool_f).state;
+          float call_cool = id(ion_call_cool_f).state;
+          if (!infinitesp_core::steer_ion_settings_valid(ion_on, ion_off, idle_cool, call_cool)) {
             id(steer_sensor_reason) = (int) infinitesp_core::SteerSensorReason::kInvalidIonHeatSettings;
             if (warn_due(infinitesp_core::SteerSensorReason::kInvalidIonHeatSettings))
               ESP_LOGW(TAG, "invalid Ion heat settings on %.1f off %.1f - no steering", ion_on, ion_off);
             publish_status();
             return;
           }
-          auto *hub = id(infinitesp_hub);
           int stored_heat = hub->comfort_readback().heat(4);
           int stored_cool = hub->comfort_readback().cool(4);
           // The law writes the 400A manual pair as a full-row
@@ -1372,6 +1506,7 @@ interval:
             publish_status();
             return;
           }
+          id(steer_managed) = true;
           // (3) STATE - adopt a call the equipment is already
           // running, then apply the owner's thresholds. Adoption
           // requires the sensor to be on the calling side of the
@@ -1390,7 +1525,7 @@ interval:
           // not be mistaken for a new blower-driven call inside hysteresis.
           // The ordinary room start thresholds remain unconditional.
           const auto parked = infinitesp_core::steer_configured_pair(infinitesp_core::kSteerIdle,
-                                                                     target, ion_on, ion_off);
+                                                                     target, ion_on, ion_off, idle_cool, call_cool);
           const std::pair<int, int> served_pair{stored_heat, stored_cool};
           const std::pair<int, int> previous_intent{id(steer_written_heat), id(steer_written_cool)};
           const bool awaiting_park = id(steer_state) == infinitesp_core::kSteerIdle &&
@@ -1398,7 +1533,9 @@ interval:
               (previous_intent != parked || id(steer_write_pending));
           int state = infinitesp_core::steer_next_state(id(steer_state), t_s_f, target, on, off,
                                             comp, rpm, stored_heat, (int) ion_on, (int) ion_off, !awaiting_park);
-          const auto desired = infinitesp_core::steer_configured_pair(state, target, ion_on, ion_off);
+          if (hub->get_sysctrl_cache_age_ms() <= 120000)
+            state = infinitesp_core::steer_state_for_mode(state, hub->get_system_mode());
+          const auto desired = infinitesp_core::steer_configured_pair(state, target, ion_on, ion_off, idle_cool, call_cool);
           if (desired.first < 0 || desired.second < 0) {
             id(steer_sensor_reason) = (int) infinitesp_core::SteerSensorReason::kInvalidThresholds;
             publish_status();
@@ -1411,7 +1548,7 @@ interval:
             if (written.first < 0 || written.second < 0) {
               // Switch-off reset or dead-man took ownership.
               id(steer_write_pending) = false;
-            } else if (hub->comfort_verify_armed_for(4, written.first, written.second)) {
+            } else if (hub->steering_write_armed(written.first, written.second)) {
               if (desired == written) {
                 // The hub owns the retry until it settles or disarms.
                 id(steer_state) = state;
@@ -1420,6 +1557,10 @@ interval:
               }
               // The law changed its mind while an older write is queued.
               // Supersede it even if the current wall pair equals the new intent.
+              hub->cancel_steering_writes();
+              id(steer_write_pending) = false;
+              id(steer_written_heat) = -1;
+              id(steer_written_cool) = -1;
               supersede = true;
             } else {
               id(steer_write_pending) = false;
@@ -1484,7 +1625,7 @@ interval:
           }
           // kWrite.
           const uint32_t sequence = hub->comfort_write_sequence();
-          if (hub->write_activity_pair(4, (uint8_t) decision.heat_f, (uint8_t) decision.cool_f) &&
+          if (hub->write_steering_setpoints(decision.heat_f, decision.cool_f, false, supersede) &&
               hub->comfort_write_sequence() != sequence) {
             id(steer_write_pending) = true;
             id(steer_written_heat) = decision.heat_f;
@@ -1723,9 +1864,10 @@ interval:
             id(deadman_requested) = false;
             return;
           }
-          if (id(deadman_fired)) return;  // once per outage
+          if (id(deadman_fired) || id(steer_recovery_pending)) return;  // once per outage
           const auto parked = infinitesp_core::steer_configured_pair(infinitesp_core::kSteerIdle,
-              id(room_target).state, id(ion_heat_on_f).state, id(ion_heat_off_f).state);
+              id(room_target).state, id(ion_heat_on_f).state, id(ion_heat_off_f).state,
+                  id(ion_idle_cool_f).state, id(ion_call_cool_f).state);
           if (parked.first < 0 || parked.second < 0) {
             ESP_LOGW(TAG, "invalid nursery target %.1f - no dead-man write",
                      id(room_target).state);

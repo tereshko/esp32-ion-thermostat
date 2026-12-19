@@ -16,7 +16,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 NAME = "infinitesp-threshold-test"
 ROOM_IDS = {"room_target", "room_heat_on_f", "room_heat_off_f"}
-ION_IDS = {"ion_heat_on_f", "ion_heat_off_f"}
+ION_IDS = {"ion_heat_on_f", "ion_heat_off_f", "ion_idle_cool_f", "ion_call_cool_f"}
 THRESHOLD_IDS = ROOM_IDS | ION_IDS
 DEFAULTS = (72, 71.4, 71.6, 76, 68)
 
@@ -56,7 +56,8 @@ esphome:
                 auto *number = entity == 't' ? id(room_target)
                                : entity == 'n' ? id(room_heat_on_f)
                                : entity == 'f' ? id(room_heat_off_f)
-                               : entity == 'i' ? id(ion_heat_on_f) : id(ion_heat_off_f);
+                               : entity == 'i' ? id(ion_heat_on_f) : entity == 'j' ? id(ion_heat_off_f)
+                               : entity == 'c' ? id(ion_idle_cool_f) : id(ion_call_cool_f);
                 auto call = number->make_call();
                 call.set_value(value);
                 call.perform();
@@ -69,6 +70,7 @@ esphome:
             ESP_LOGI("ThresholdTest", "AFTER %.3f %.3f %.3f %.3f %.3f",
                      id(room_target).state, id(room_heat_on_f).state, id(room_heat_off_f).state,
                      id(ion_heat_on_f).state, id(ion_heat_off_f).state);
+            ESP_LOGI("ThresholdTest", "EXTRA %.3f %.3f", id(ion_idle_cool_f).state, id(ion_call_cool_f).state);
 host:
   mac_address: "00:11:22:33:44:57"
 logger:
@@ -88,7 +90,7 @@ def config_text():
         if "id" in mapping(node) and mapping(node)["id"].value in THRESHOLD_IDS
     ]
     if len(numbers) != len(THRESHOLD_IDS):
-        raise ValueError("Expected five production steering entities")
+        raise ValueError("Expected seven production steering entities")
     repairs = [
         node for node in mapping(source["esphome"])["on_boot"].value
         if any(all(i in yaml.serialize(node) for i in ids) for ids in (ROOM_IDS, ION_IDS))
@@ -105,7 +107,7 @@ def config_text():
     return yaml.serialize(host)
 
 
-def boot(program, prefdir, *, seed=None, command=None):
+def boot(program, prefdir, *, seed=None, command=None, extra=None):
     env = os.environ.copy()
     env["ESPHOME_PREFDIR"] = str(prefdir)
     for key, value in (("THERMOSTAT_TEST_SEED", seed), ("THERMOSTAT_TEST_SET", command)):
@@ -116,11 +118,14 @@ def boot(program, prefdir, *, seed=None, command=None):
         log = LogCollector(proc.stdout)
         log.start()
         try:
-            if not wait_for(lambda: log.has("AFTER ") or proc.poll() is not None, 10, "threshold boot"):
+            if not wait_for(lambda: log.has("EXTRA ") or proc.poll() is not None, 10, "threshold boot"):
                 raise TimeoutError("Threshold boot did not complete")
             output = "\n".join(log.snapshot())
             before, = re.findall(r"BEFORE (\S+) (\S+) (\S+) (\S+) (\S+)", output)
             after, = re.findall(r"AFTER (\S+) (\S+) (\S+) (\S+) (\S+)", output)
+            if extra is not None:
+                values, = re.findall(r"EXTRA (\S+) (\S+)", output)
+                assert tuple(map(float, values)) == extra, output
             if "seed save failed" in output or "preferences sync failed" in output:
                 raise AssertionError(output)
             return before, tuple(map(float, after)), ("restored thresholds" in output or "restored Ion heat settings" in output)
@@ -142,7 +147,7 @@ def check_recovery(program, root):
         ("NaN on", "72 nan 71.6 76 68", DEFAULTS),
         ("NaN off", "72 71.4 nan 76 68", DEFAULTS),
         ("all NaN", "nan nan nan nan nan", DEFAULTS),
-        ("preserve target", "70 71.4 71.6 78 67", (70, 69.4, 69.6, 78, 67)),
+        ("preserve target", "70 71.4 71.6 75 67", (70, 69.4, 69.6, 75, 67)),
         ("Ion inverted", "72 71.4 71.6 68 76", DEFAULTS),
         ("Ion equal", "72 71.4 71.6 76 76", DEFAULTS),
         ("Ion noninteger", "72 71.4 71.6 76.5 68", DEFAULTS),
@@ -179,7 +184,7 @@ def check_controls(program, root):
         ("reject Ion on == off", "i 68", DEFAULTS),
         ("reject Ion off == on", "j 76", DEFAULTS),
         ("reject fractional Ion heat", "i 76.5", DEFAULTS),
-        ("accept Ion on", "i 78", (72, 71.4, 71.6, 78, 68)),
+        ("accept Ion on", "i 75", (72, 71.4, 71.6, 75, 68)),
         ("accept Ion off", "j 66", (72, 71.4, 71.6, 76, 66)),
     ):
         prefs = root / label
@@ -191,6 +196,20 @@ def check_controls(program, root):
         print(f"PASS {label}: display and saved preferences agree")
 
 
+def check_extra_controls(program, root):
+    for label, command, expected in (
+        ("idle default", None, (73, 81)),
+        ("idle rejects small gap", "c 70", (73, 81)),
+        ("idle accepts", "c 82", (82, 81)),
+        ("call cool accepts", "g 83", (73, 83)),
+        ("call cool rejects fractional", "g 81.5", (73, 81)),
+    ):
+        prefs = root / label
+        boot(program, prefs, command=command, extra=expected)
+        boot(program, prefs, extra=expected)
+        print(f"PASS {label}: display and saved preferences agree")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="infinitesp-threshold-") as directory:
         root = Path(directory)
@@ -199,6 +218,7 @@ def main():
         shutil.copyfile(ROOT / "firmware/components/infinitesp/infinitesp_core.h", root / "infinitesp_core.h")
         subprocess.run([ESPHOME, "compile", str(config)], check=True)
         program = root / ".esphome" / "build" / NAME / ".pioenvs" / NAME / "program"
+        check_extra_controls(program, root / "extra")
         check_recovery(program, root / "recovery")
         check_controls(program, root / "controls")
 

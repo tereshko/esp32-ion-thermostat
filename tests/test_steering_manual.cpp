@@ -397,7 +397,7 @@ TEST(configured_heat_uses_room_thresholds_and_ion_setpoints_independently) {
                            0, 0, ion_off, ion_on, ion_off);
   CHECK_EQ(state, kSteerHeat);
   auto call = steer_configured_pair(state, target, ion_on, ion_off);
-  CHECK(call == std::make_pair(76, 79));
+  CHECK(call == std::make_pair(76, 81));
   CHECK(call.first > corridor);
   state = steer_next_state(state, 71.5f, target, room_on, room_off,
                            0, 800, ion_on, ion_on, ion_off);
@@ -406,7 +406,7 @@ TEST(configured_heat_uses_room_thresholds_and_ion_setpoints_independently) {
                            0, 800, ion_on, ion_on, ion_off);
   CHECK_EQ(state, kSteerIdle);
   auto park = steer_configured_pair(state, target, ion_on, ion_off);
-  CHECK(park == std::make_pair(68, 76));
+  CHECK(park == std::make_pair(68, 73));
   CHECK(park.first < corridor);
   CHECK_EQ(steer_next_state(state, 71.5f, target, room_on, room_off,
                             0, 800, ion_off, ion_on, ion_off), kSteerIdle);
@@ -435,10 +435,12 @@ TEST(configured_ion_heat_guard_and_pair_bounds) {
   CHECK(!steer_ion_heat_valid(76, INFINITY));
   CHECK(steer_configured_pair(kSteerHeat, 72, 97, 68) == std::make_pair(-1, -1));
   CHECK(steer_configured_pair(kSteerIdle, NAN, 76, 68) == std::make_pair(-1, -1));
-  for (int on = 51; on <= 96; ++on) {
+  for (int on = 51; on <= 94; ++on) {
     for (int off = 50; off < on; ++off) {
-      const auto call = steer_configured_pair(kSteerHeat, 72, on, off);
-      const auto park = steer_configured_pair(kSteerIdle, 72, on, off);
+      const int call_cool = on + 5;
+      const int idle_cool = off + 5;
+      const auto call = steer_configured_pair(kSteerHeat, 72, on, off, idle_cool, call_cool);
+      const auto park = steer_configured_pair(kSteerIdle, 72, on, off, idle_cool, call_cool);
       CHECK_EQ(call.first, on);
       CHECK_EQ(park.first, off);
       CHECK(comfort_pair_ok(call.first, call.second));
@@ -447,4 +449,62 @@ TEST(configured_ion_heat_guard_and_pair_bounds) {
       CHECK(park.second <= 99);
     }
   }
+}
+
+TEST(steering_heat_pairs_independent_of_room_target) {
+  for (float target : {65.0f, 72.0f, 80.0f}) {
+    CHECK(steer_configured_pair(kSteerIdle, target, 76, 68) == std::make_pair(68, 73));
+    CHECK(steer_configured_pair(kSteerHeat, target, 76, 68) == std::make_pair(76, 81));
+    CHECK(steer_configured_pair(kSteerIdle, target, 77, 67, 82, 83) == std::make_pair(67, 82));
+    CHECK(steer_configured_pair(kSteerHeat, target, 77, 67, 82, 83) == std::make_pair(77, 83));
+  }
+  CHECK(!steer_ion_settings_valid(96, 68, 78, 99));
+  CHECK(!steer_ion_settings_valid(76, 68, 70, 81));
+  CHECK(!steer_ion_settings_valid(76, 68, 78, 78));
+  CHECK(!steer_ion_settings_valid(76, 68, 78, 81.5f));
+  CHECK(!steer_ion_settings_valid(76, 68, NAN, 81));
+  CHECK(steer_ion_settings_valid(94, 68, 78, 99));
+  CHECK(steer_configured_pair(kSteerHeat, 72, 94, 68, 73, 99) == std::make_pair(94, 99));
+}
+
+TEST(steering_recovery_requires_new_actual_reply_and_retries_refusal) {
+  using Action = SteerRecoveryAction;
+  CHECK(steer_recovery_action(false, false, 68, 78, 68, 78) == Action::kWait);
+  CHECK(steer_recovery_action(true, true, 76, 81, 68, 78) == Action::kWait);
+  CHECK(steer_recovery_action(true, false, -1, -1, 68, 78) == Action::kWait);
+  CHECK(steer_recovery_action(true, false, 76, 81, 68, 78) == Action::kWrite);
+  CHECK(steer_recovery_action(true, false, 76, 81, 68, 78) == Action::kWrite);
+  CHECK(steer_recovery_action(true, false, 68, 78, 68, 78) == Action::kSettled);
+  CHECK(steer_recovery_action(true, false, 76, 81, 72, -1) == Action::kWrite);
+  CHECK(steer_recovery_action(true, false, 72, 81, 72, -1) == Action::kSettled);
+  CHECK(steer_recovery_action(true, false, 68, 81, -1, 72) == Action::kWrite);
+  CHECK(steer_recovery_action(true, false, 68, 72, -1, 72) == Action::kSettled);
+}
+
+TEST(steering_recovery_reply_generation_excludes_queue_intents) {
+  ComfortReadback readback;
+  const auto initial = readback.reply_generation();
+  readback.begin_write();
+  CHECK_EQ(readback.reply_generation(), initial);
+  std::vector<uint8_t> row;
+  for (int i = 0; i < 5; ++i) row.insert(row.end(), {68, 78, 0, 0, 0, 0, 0});
+  readback.observe(row, false, false);
+  CHECK(readback.reply_generation() != initial);
+  const auto received = readback.reply_generation();
+  readback.observe({1}, false, false);
+  CHECK_EQ(readback.reply_generation(), received);
+  readback.begin_write();
+  CHECK_EQ(readback.reply_generation(), received);
+}
+
+TEST(steering_heat_mode_keeps_parked_pair_above_cooling_threshold) {
+  int state = steer_next_state(kSteerIdle, 74, 72, 71.4f, 71.6f, 0, 0, 68, 76, 68);
+  CHECK_EQ(state, kSteerCool);
+  state = steer_state_for_mode(state, kModeHeat);
+  CHECK_EQ(state, kSteerIdle);
+  CHECK(steer_configured_pair(state, 72, 76, 68) == std::make_pair(68, 73));
+  CHECK_EQ(steer_state_for_mode(kSteerHeat, kModeHeat), kSteerHeat);
+  CHECK_EQ(steer_state_for_mode(kSteerCool, kModeCool), kSteerCool);
+  CHECK_EQ(steer_state_for_mode(kSteerHeat, kModeCool), kSteerIdle);
+  CHECK_EQ(steer_state_for_mode(kSteerCool, kModeAuto), kSteerCool);
 }

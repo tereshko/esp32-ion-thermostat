@@ -83,6 +83,8 @@ stored bytes, not a live bus re-read on demand.
 | `number.diy_thermostat_nursery_room_heat_off_f` | 50–90 °F, default 71.6, step 0.1 | Room temperature at or above which heat stops; must exceed the on threshold and be at or below target. |
 | `number.diy_thermostat_ion_heat_on_f` | 51–96 °F, default 76, step 1 | Ion heat setpoint during the room heat call. |
 | `number.diy_thermostat_ion_heat_off_f` | 50–95 °F, default 68, step 1 | Ion parked heat setpoint; must be below Ion Heat On. |
+| `number.diy_thermostat_ion_cool_off_f` | Default 73 °F | Idle cooling setpoint. |
+| `number.diy_thermostat_ion_cool_on_f` | Default 81 °F | Heat-call cooling setpoint. |
 | `number.diy_thermostat_fan_minutes_per_hour` | 5–60, default 15 | Circulation budget, minutes per hour (call minutes credited). Hidden while automations are off. |
 | `number.diy_thermostat_ha_heartbeat` | 0–2,000,000,000, step 1 | HA writes the current epoch every 5 min. The node measures elapsed time from local receipt using its monotonic clock. Zero clears the heartbeat, and every reboot starts unarmed. Never hidden: the HA heartbeat automation must be able to write it even while automations are off. |
 | `number.diy_thermostat_deadman_hours` | 1–24 h, default 6 | Dead-man limit. Hidden while automations are off. |

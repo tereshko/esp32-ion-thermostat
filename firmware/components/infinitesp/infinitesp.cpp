@@ -1620,6 +1620,7 @@ void InfinitESPComponent::handle_reply_(bool own_poll_matched, uint32_t poll_tx_
       comfort_verify_last_row_ = data;
       uint8_t vbase = comfort_verify_activity_ * COMFORT_ENTRY_SIZE;
       if (confirms_comfort_write) {
+        if (comfort_verify_steering_owned_) steering_outstanding_ = false;
         comfort_verify_last_ok_ = true;
         ESP_LOGI("InfinitESP", "400A write verified: thermostat serves the queued row");
       } else {
@@ -3179,7 +3180,7 @@ void InfinitESPComponent::defer_manual_row_write_(uint16_t reg, const std::vecto
 //      the dead-man on the verification, not on the queue).
 // ============================================================
 bool InfinitESPComponent::write_comfort_bytes_(uint8_t activity, int heat_f, int cool_f, int fan_mode,
-                                                bool deadband_exempt) {
+                                                bool deadband_exempt, bool steering_owned, bool force) {
   static const char *const ACTIVITY_NAMES[COMFORT_ACTIVITY_COUNT] = {"home", "away", "sleep", "wake", "manual"};
   if (!sam_enabled()) {
     ESP_LOGW("InfinitESP", "400A write refused: SAM emulation disabled");
@@ -3244,7 +3245,12 @@ bool InfinitESPComponent::write_comfort_bytes_(uint8_t activity, int heat_f, int
   // with new_row — after the store the two are identical and the
   // mask would come out empty.
   uint8_t verify_mask = infinitesp_core::comfort_verify_mask(*row, new_row, activity);
-  if (!changed) {
+  if (force) {
+    if (heat_f >= 0) verify_mask |= infinitesp_core::kVerifyMaskHeat;
+    if (cool_f >= 0) verify_mask |= infinitesp_core::kVerifyMaskCool;
+    pair_changed = true;
+  }
+  if (!changed && !force) {
     ESP_LOGI("InfinitESP", "400A %s entry already holds the requested bytes — no write", ACTIVITY_NAMES[activity]);
     return true;
   }
@@ -3281,6 +3287,13 @@ bool InfinitESPComponent::write_comfort_bytes_(uint8_t activity, int heat_f, int
                                   (uint8_t) (comfort_reg_for_zone(1) & 0xFF)};
   payload.insert(payload.end(), new_row.begin(), new_row.end());
   send_write_frame_(ADDR_THERMOSTAT, 0x01, payload);
+  auto &queued = pending_retransmits_.back();
+  queued.steering_owned = steering_owned;
+  queued.comfort_activity = activity;
+  queued.comfort_mask = verify_mask;
+  queued.comfort_deadband_exempt = deadband_exempt;
+  comfort_verify_steering_owned_ = steering_owned;
+  steering_outstanding_ = steering_outstanding_ || steering_owned;
   // Write-through: refresh the row data, not its freshness stamp — the
   // wall's next real reply (which the verify step below consumes) is the
   // only store allowed to prove freshness.
@@ -3444,6 +3457,71 @@ bool InfinitESPComponent::write_activity_fan(uint8_t activity, uint8_t fan_mode)
   return write_comfort_bytes_(activity, -1, -1, (int) fan_mode);
 }
 
+// The nursery law owns only its own writes, including read-back repeats.
+// Revoking ownership drops unsent frames and disarms already-sent retries.
+// Restore the real row if a removed frame populated the optimistic cache.
+bool InfinitESPComponent::write_steering_setpoints(int heat_f, int cool_f, bool deadband_exempt, bool force) {
+  return write_comfort_bytes_(4, heat_f, cool_f, -1, deadband_exempt, true, force);
+}
+
+bool InfinitESPComponent::steering_write_armed(int heat_f, int cool_f) const {
+  return comfort_verify_pending_ && comfort_verify_steering_owned_ &&
+         (heat_f < 0 || infinitesp_core::comfort_heat_f(comfort_verify_row_, 4) == heat_f) &&
+         (cool_f < 0 || infinitesp_core::comfort_cool_f(comfort_verify_row_, 4) == cool_f);
+}
+
+void InfinitESPComponent::cancel_steering_writes() {
+  const uint16_t reg = comfort_reg_for_zone(1);
+  const auto base = guarded_write_bases_.find(reg);
+  const bool abandoned = steering_outstanding_;
+  steering_outstanding_ = false;
+  for (auto it = pending_retransmits_.begin(); it != pending_retransmits_.end();) {
+    if (!it->steering_owned) {
+      // A fan/profile write may have copied the cancelled steering pair
+      // from the optimistic cache. Rebuild just its intentional bytes
+      // against the real row, without reviving the abandoned call.
+      if (abandoned && it->comfort_activity >= 0 && base != guarded_write_bases_.end() &&
+          it->base_revision == base->second.revision) {
+        const std::vector<uint8_t> original(it->payload.begin() + 3, it->payload.end());
+        std::vector<uint8_t> rebased;
+        const auto valid = infinitesp_core::build_comfort_repeat(base->second.row, original,
+            it->comfort_activity, it->comfort_mask, it->comfort_deadband_exempt, rebased);
+        if (valid != infinitesp_core::RowValidation::kOk) {
+          disarm_verify_for_dropped_(reg, it->payload);
+          const auto *cached = get_register(ADDR_THERMOSTAT, reg);
+          if (cached != nullptr && *cached == original)
+            store_register_(ADDR_THERMOSTAT, reg, base->second.row, false);
+          it = pending_retransmits_.erase(it);
+          continue;
+        }
+        if (comfort_verify_pending_ && comfort_verify_row_ == original)
+          comfort_verify_row_ = rebased;
+        const auto *cached = get_register(ADDR_THERMOSTAT, reg);
+        if (cached != nullptr && *cached == original)
+          store_register_(ADDR_THERMOSTAT, reg, rebased, false);
+        it->payload.resize(3);
+        it->payload.insert(it->payload.end(), rebased.begin(), rebased.end());
+      }
+      ++it;
+      continue;
+    }
+    const auto *cached = get_register(ADDR_THERMOSTAT, reg);
+    if (base != guarded_write_bases_.end() && cached != nullptr &&
+        it->payload.size() == cached->size() + 3 &&
+        std::equal(cached->begin(), cached->end(), it->payload.begin() + 3))
+      store_register_(ADDR_THERMOSTAT, reg, base->second.row, false);
+    it = pending_retransmits_.erase(it);
+  }
+  if (comfort_verify_pending_ && comfort_verify_steering_owned_) {
+    const auto *cached = get_register(ADDR_THERMOSTAT, reg);
+    if (base != guarded_write_bases_.end() && cached != nullptr && *cached == comfort_verify_row_)
+      store_register_(ADDR_THERMOSTAT, reg, base->second.row, false);
+    comfort_verify_pending_ = false;
+    comfort_verify_sent_ = false;
+    comfort_verify_last_ok_ = false;
+  }
+}
+
 // PR #50 (issue 1): the sent flag is the drain's word that the armed
 // row actually left the node. Only the frame whose bytes ARE the armed
 // row may set it — a superseded write still in the queue (an older row
@@ -3502,6 +3580,13 @@ bool InfinitESPComponent::queue_verify_repeat_(uint16_t reg_key, const std::vect
   std::vector<uint8_t> payload = {0x00, (uint8_t) (reg_key >> 8), (uint8_t) (reg_key & 0xFF)};
   payload.insert(payload.end(), row.begin(), row.end());
   send_write_frame_(ADDR_THERMOSTAT, 0x01, payload);
+  if (reg_key == comfort_reg_for_zone(1)) {
+    auto &queued = pending_retransmits_.back();
+    queued.steering_owned = comfort_verify_steering_owned_;
+    queued.comfort_activity = comfort_verify_activity_;
+    queued.comfort_mask = comfort_verify_mask_;
+    queued.comfort_deadband_exempt = comfort_verify_deadband_exempt_;
+  }
   last_repeat_ms = now;
   return true;
 }

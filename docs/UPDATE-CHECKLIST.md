@@ -34,16 +34,18 @@ below are unchanged except the version number in §4.1.
 
 ## 2. What HA discovers on its own
 
-Build 61 replaces relative offsets with absolute room thresholds and
+Build 61 replaced relative offsets with absolute room thresholds and
 separate Ion heat-on/off settings. Replace obsolete offset cards and
-refresh the ESPHome device. Verify these five settings after discovery:
+refresh the ESPHome device. Verify these seven settings after discovery. Build 62 confirms the wall reset after steering is disabled, parks after loss of an owned BLE reading, and cancels obsolete steering writes.
 
 - `number.korridor_diy_thermostat_nursery_target_degf` (72),
   `number.korridor_diy_thermostat_nursery_room_heat_on_degf` (71.4),
   `number.korridor_diy_thermostat_nursery_room_heat_off_degf` (71.6).
 - `number.korridor_diy_thermostat_ion_heat_on_degf` (76),
   `number.korridor_diy_thermostat_ion_heat_off_degf` (68).
-- `text_sensor.korridor_diy_thermostat_node_firmware_version`
+- `number.korridor_diy_thermostat_ion_cool_off_degf` (73),
+  `number.korridor_diy_thermostat_ion_cool_on_degf` (81).
+- `sensor.korridor_diy_thermostat_node_firmware_version`
   (PR #31)
 - `binary_sensor.korridor_diy_thermostat_burner_active`,
   `sensor.korridor_diy_thermostat_idu_heat_stage`,
@@ -82,12 +84,12 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
 
 ## 4. Verify after flashing
 
-1. **Version:** `text_sensor.korridor_diy_thermostat_node_firmware_version`
-   reads `node-fw build 61`. If it reads an older build, the flash
+1. **Version:** `sensor.korridor_diy_thermostat_node_firmware_version`
+   reads `node-fw build 62`. If it reads an older build, the flash
    did not land — do not trust the new entities yet.
 2. **Independent heat settings:** set Target 72, Room Heat On 71.4,
    Room Heat Off 71.6, Ion Heat On 76 and Ion Heat Off 68. The room
-   heat call starts at 71.4 and stops at 71.6; wall pair 76/79 then 68/76.
+   heat call starts at 71.4 and stops at 71.6; wall pair 76/81 then 68/73.
 3. **Burner:** during a heat call, "Горелка" flips on. Expect a
    delay: the stage shows 1/2 during the ~61–83 s ignition window
    while the burner is still off; the burner flips when the furnace
@@ -128,7 +130,7 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
    paths; they are covered by the host scenario (scenario 5).
 
 10. **Thresholds:** target 72, room on/off 71.4/71.6, Ion on/off
-    76/68 gives idle 68/76, heat 76/79, and returns to idle at 71.6.
+    76/68, idle cool 73, call cool 81 gives idle 68/73, heat 76/81, and returns to idle at 71.6.
     Change Ion Heat On while calling and verify the new heat byte plus a
     valid cool gap. A refused/dropped command retries; observe actual
     Wall Manual Heat/Cool Setpoint and burner status before judging success.
