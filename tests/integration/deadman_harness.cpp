@@ -78,6 +78,9 @@ struct Controller {
   // uses, as the manual-steering harness does for the tick.
   Number manual_heat_setpoint{75}, manual_cool_setpoint{79};
   int steer_written_heat = -1, steer_written_cool = -1;
+  // Build 60 (A2): the dead-man lambda reads the law state to
+  // decide whether an outstanding rescue may be re-issued.
+  int steer_state = kSteerIdle;
   Switch deadman_switch{true}, steering_switch{false};
   bool automations_enabled = true;
   bool deadman_requested = false;
@@ -263,6 +266,32 @@ TEST(deadman_yaml_disabling_clears_pending_ownership) {
   env.automations_enabled = true;
   env.tick();
   CHECK(!env.deadman_fired);
+}
+TEST(deadman_yaml_outstanding_rescue_survives_sensor_revival) {
+  // BUILD 60 (A2, four-agent review): a rescue already queued
+  // (requested, not confirmed, not in flight) must be re-issued
+  // even if the sensor revived meanwhile — the may_write gate
+  // starts a NEW rescue only. While the law calls, the rescue
+  // waits for the law to own the pair.
+  Controller env;
+  env.expire_with_unsafe_pair();
+  env.tick();
+  CHECK_EQ(env.hub.requests.size(), 1);
+  CHECK(env.deadman_requested && !env.deadman_fired);
+  // The sensor revives (fresh BLE, steering on) and the law is
+  // idle: the outstanding rescue is re-issued, not abandoned.
+  env.steering_switch.state = true;
+  env.ble_last_seen_ms = env.hub.clock_ms;
+  env.hub.armed = false;  // retry budget expired / TX guard dropped the write
+  env.tick();
+  CHECK_EQ(env.hub.requests.size(), 2);
+  CHECK(env.deadman_requested && !env.deadman_fired);
+  // While the law calls, the outstanding rescue waits.
+  env.hub.armed = false;
+  env.steer_state = kSteerHeat;
+  env.tick();
+  CHECK_EQ(env.hub.requests.size(), 2);
+  CHECK(env.deadman_requested && !env.deadman_fired);
 }
 TEST(deadman_yaml_park_uses_manual_pair) {
   // Was deadman_yaml_park_uses_target: the parked pair used

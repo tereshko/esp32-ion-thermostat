@@ -81,3 +81,24 @@ TEST(deadman_steer_reason_agrees_with_sensor_inputs) {
   CHECK(deadman_may_write(true, steer_sensor_reason(21.0f, 0, 1699999999)));
   CHECK(deadman_may_write(false, steer_sensor_reason(21.0f, 100, now)));
 }
+
+TEST(deadman_outstanding_rescue_survives_sensor_revival) {
+  // BUILD 60 (A2, four-agent review): the may_write gate starts
+  // a NEW rescue only. A rescue already queued (requested) must
+  // be completed even if the sensor revived before the
+  // confirmation — the gate used to be re-checked every tick, so
+  // the revival abandoned the rescue and no tick ever re-issued
+  // the parked write. While the law calls, the law owns the pair
+  // and the outstanding rescue waits.
+  // New rescue: the old gate, unchanged.
+  CHECK(!deadman_rescue_may_write(false, true, SteerSensorReason::kOk, kSteerIdle));
+  CHECK(deadman_rescue_may_write(false, true, SteerSensorReason::kStale, kSteerIdle));
+  CHECK(deadman_rescue_may_write(false, false, SteerSensorReason::kOk, kSteerIdle));
+  // Outstanding rescue, sensor revived, law idle: re-issue.
+  CHECK(deadman_rescue_may_write(true, true, SteerSensorReason::kOk, kSteerIdle));
+  // Outstanding rescue, sensor revived, law calling: wait.
+  CHECK(!deadman_rescue_may_write(true, true, SteerSensorReason::kOk, kSteerHeat));
+  CHECK(!deadman_rescue_may_write(true, true, SteerSensorReason::kOk, kSteerCool));
+  // Outstanding rescue, steering off: re-issue whatever the sensor says.
+  CHECK(deadman_rescue_may_write(true, false, SteerSensorReason::kOk, kSteerHeat));
+}

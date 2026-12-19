@@ -1622,6 +1622,9 @@ void InfinitESPComponent::handle_reply_(bool own_poll_matched, uint32_t poll_tx_
       if (confirms_comfort_write) {
         comfort_verify_last_ok_ = true;
         ESP_LOGI("InfinitESP", "400A write verified: thermostat serves the queued row");
+        // Build 60 (C1): the armed write settled — the deferred
+        // write's verification (if any) takes the slot.
+        activate_deferred_verify_();
       } else {
         comfort_verify_last_ok_ = false;
         std::vector<uint8_t> repeat_row;
@@ -1635,41 +1638,71 @@ void InfinitESPComponent::handle_reply_(bool own_poll_matched, uint32_t poll_tx_
           ESP_LOGW("InfinitESP", "400A write VERIFY MISMATCH (activity %u): reply row too short (%u bytes)",
                    comfort_verify_activity_, (unsigned) data.size());
         }
-        // PR #50 (issue 2): the repeat goes back to the wall whole,
-        // so it must pass the same invariants the normal path
-        // enforces — R4 row validation and the 3 F deadband on the
-        // pair it creates. A repeat that fails here is refused and
-        // the verification disarmed (no resurrection loop). The
-        // steering tick waits while verification is armed. If the
-        // repeat is refused and disarmed, the tick can retry the
-        // current law intent after the row and write guards recover.
-        infinitesp_core::RowValidation repeat_valid = infinitesp_core::build_comfort_repeat(
-            data, comfort_verify_row_, comfort_verify_activity_, comfort_verify_mask_,
-            comfort_verify_deadband_exempt_, repeat_row);
-        if (repeat_valid != infinitesp_core::RowValidation::kOk) {
+        // Build 60 (C1): if the deferred write already went out
+        // and overwrote bytes this write was verifying (same
+        // activity, overlapping mask), the armed write is
+        // superseded — re-asserting it would overwrite the newer
+        // write. Disarm without a repeat and arm the deferred
+        // verification instead. "Went out" is not enough: a
+        // deferred write the wall REFUSED overwrote nothing — the
+        // mismatch reply itself proves the wall serves neither
+        // write's bytes — so the supersede also requires the
+        // served row to match the deferred row on the deferred
+        // mask. Without that proof the repeat below stands (the
+        // C1 host scenario: the wall refuses A, A's repeat must
+        // still happen) and the deferred verification waits for
+        // the repeat to settle.
+        const bool superseded = comfort_verify_deferred_ && comfort_verify_deferred_sent_ &&
+            comfort_verify_deferred_activity_ == comfort_verify_activity_ &&
+            (comfort_verify_mask_ & comfort_verify_deferred_mask_) != 0 &&
+            infinitesp_core::comfort_entry_matches(data, comfort_verify_deferred_row_,
+                                                   comfort_verify_deferred_activity_,
+                                                   comfort_verify_deferred_mask_);
+        if (superseded) {
           ESP_LOGW("InfinitESP",
-                   "400A write repeat REFUSED after VERIFY MISMATCH (activity %u): %s — verification disarmed",
-                   comfort_verify_activity_, infinitesp_core::row_validation_reason(repeat_valid));
-          comfort_verify_pending_ = false;
-          comfort_verify_sent_ = false;
-        } else if (queue_verify_repeat_(comfort_reg_for_zone(1), repeat_row, last_comfort_repeat_ms_)) {
-          store_register_(ADDR_THERMOSTAT, comfort_reg_for_zone(1), repeat_row, false);
-          last_comfort_write_ms_ = millis();
-          comfort_verify_row_ = repeat_row;
-          comfort_verify_pending_ = true;
-          // The repeat is queued, not yet sent — the drain marks it
-          // sent (PR #50, issue 1) when it actually leaves.
-          comfort_verify_sent_ = false;
-          comfort_verify_armed_seq_++;
-          ESP_LOGI("InfinitESP", "400A write repeat queued after VERIFY MISMATCH (activity %u)",
+                   "400A write VERIFY MISMATCH (activity %u): superseded by a newer write — no repeat, deferred verification armed",
                    comfort_verify_activity_);
+          activate_deferred_verify_();
         } else {
-          // Throttled: keep the verify armed so the next 400A reply
-          // retries the repeat instead of dropping it — the wall may
-          // still adopt the row late. The original write WAS sent,
-          // so the next reply may still judge it (sent stays set).
-          comfort_verify_pending_ = true;
-          comfort_verify_sent_ = true;
+          // PR #50 (issue 2): the repeat goes back to the wall whole,
+          // so it must pass the same invariants the normal path
+          // enforces — R4 row validation and the 3 F deadband on the
+          // pair it creates. A repeat that fails here is refused and
+          // the verification disarmed (no resurrection loop). The
+          // steering tick waits while verification is armed. If the
+          // repeat is refused and disarmed, the tick can retry the
+          // current law intent after the row and write guards recover.
+          infinitesp_core::RowValidation repeat_valid = infinitesp_core::build_comfort_repeat(
+              data, comfort_verify_row_, comfort_verify_activity_, comfort_verify_mask_,
+              comfort_verify_deadband_exempt_, repeat_row);
+          if (repeat_valid != infinitesp_core::RowValidation::kOk) {
+            ESP_LOGW("InfinitESP",
+                     "400A write repeat REFUSED after VERIFY MISMATCH (activity %u): %s — verification disarmed",
+                     comfort_verify_activity_, infinitesp_core::row_validation_reason(repeat_valid));
+            comfort_verify_pending_ = false;
+            comfort_verify_sent_ = false;
+            // Build 60 (C1): the armed write is done — the deferred
+            // write's verification (if any) takes the slot.
+            activate_deferred_verify_();
+          } else if (queue_verify_repeat_(comfort_reg_for_zone(1), repeat_row, last_comfort_repeat_ms_)) {
+            store_register_(ADDR_THERMOSTAT, comfort_reg_for_zone(1), repeat_row, false);
+            last_comfort_write_ms_ = millis();
+            comfort_verify_row_ = repeat_row;
+            comfort_verify_pending_ = true;
+            // The repeat is queued, not yet sent — the drain marks it
+            // sent (PR #50, issue 1) when it actually leaves.
+            comfort_verify_sent_ = false;
+            comfort_verify_armed_seq_++;
+            ESP_LOGI("InfinitESP", "400A write repeat queued after VERIFY MISMATCH (activity %u)",
+                     comfort_verify_activity_);
+          } else {
+            // Throttled: keep the verify armed so the next 400A reply
+            // retries the repeat instead of dropping it — the wall may
+            // still adopt the row late. The original write WAS sent,
+            // so the next reply may still judge it (sent stays set).
+            comfort_verify_pending_ = true;
+            comfort_verify_sent_ = true;
+          }
         }
       }
     }
@@ -3286,24 +3319,43 @@ bool InfinitESPComponent::write_comfort_bytes_(uint8_t activity, int heat_f, int
   // only store allowed to prove freshness.
   store_register_(ADDR_THERMOSTAT, comfort_reg_for_zone(1), new_row, false);
   last_comfort_write_ms_ = now;
-  comfort_verify_row_ = new_row;
-  comfort_verify_activity_ = activity;
-  // The verification compares only the bytes this write actually
-  // changed (mask over the activity entry): the other bytes of the
-  // entry are live — a manual setpoint the wall moved after our
-  // RMW base was read must not read as our write failing.
-  comfort_verify_mask_ = verify_mask;
-  // PR #50 (issue 2): the R2 repeat re-applies the deadband rule
-  // this write was judged by — keep the flag with the arming.
-  comfort_verify_deadband_exempt_ = deadband_exempt;
-  comfort_verify_pending_ = true;
-  // PR #50 (issue 1): armed at enqueue, not yet sent — the drain
-  // sets this when the frame actually leaves (mark_verify_sent_).
-  comfort_verify_sent_ = false;
-  comfort_verify_armed_seq_++;  // this arming owns the next completion; a stale OK never counts
+  if (comfort_verify_pending_) {
+    // Build 60 (C1, four-agent review): a verification is already
+    // armed — re-arming the slot here would silently cancel the
+    // first write's R2 repeat. Park this write's verification in
+    // the deferred slot until the armed one settles; the frame is
+    // still queued and the write-through store above already
+    // updated the cache. One deferred slot only: a third write
+    // overwrites it and its verification is lost — but the armed
+    // write's repeat is never cancelled by a later write.
+    comfort_verify_deferred_row_ = new_row;
+    comfort_verify_deferred_activity_ = activity;
+    comfort_verify_deferred_mask_ = verify_mask;
+    comfort_verify_deferred_deadband_exempt_ = deadband_exempt;
+    comfort_verify_deferred_ = true;
+    comfort_verify_deferred_sent_ = false;
+    ESP_LOGI("InfinitESP", "400A %s entry write queued (heat %u, cool %u, fan %u) — verification deferred, another write pending",
+             ACTIVITY_NAMES[activity], new_row[base + 0], new_row[base + 1], new_row[base + 2]);
+  } else {
+    comfort_verify_row_ = new_row;
+    comfort_verify_activity_ = activity;
+    // The verification compares only the bytes this write actually
+    // changed (mask over the activity entry): the other bytes of the
+    // entry are live — a manual setpoint the wall moved after our
+    // RMW base was read must not read as our write failing.
+    comfort_verify_mask_ = verify_mask;
+    // PR #50 (issue 2): the R2 repeat re-applies the deadband rule
+    // this write was judged by — keep the flag with the arming.
+    comfort_verify_deadband_exempt_ = deadband_exempt;
+    comfort_verify_pending_ = true;
+    // PR #50 (issue 1): armed at enqueue, not yet sent — the drain
+    // sets this when the frame actually leaves (mark_verify_sent_).
+    comfort_verify_sent_ = false;
+    comfort_verify_armed_seq_++;  // this arming owns the next completion; a stale OK never counts
+    ESP_LOGI("InfinitESP", "400A %s entry write queued (heat %u, cool %u, fan %u)", ACTIVITY_NAMES[activity],
+             new_row[base + 0], new_row[base + 1], new_row[base + 2]);
+  }
   comfort_readback_.begin_write();
-  ESP_LOGI("InfinitESP", "400A %s entry write queued (heat %u, cool %u, fan %u)", ACTIVITY_NAMES[activity],
-           new_row[base + 0], new_row[base + 1], new_row[base + 2]);
   return true;
 }
 
@@ -3457,6 +3509,13 @@ void InfinitESPComponent::mark_verify_sent_(uint16_t reg_key, const std::vector<
     comfort_verify_sent_ = true;
     comfort_verify_tx_seq_ = diag_tx_seq_;
   }
+  // Build 60 (C1): the deferred write's frame leaving marks it
+  // sent, so a later mismatch can judge it superseded (its bytes
+  // are already on the wall) instead of repeating the armed write
+  // over it.
+  if (reg_key == comfort_reg_for_zone(1) && comfort_verify_deferred_ && row == comfort_verify_deferred_row_) {
+    comfort_verify_deferred_sent_ = true;
+  }
   if (reg_key == REG_TSTAT_SYSCTRL && sysctrl_verify_pending_ && row == sysctrl_verify_row_) {
     sysctrl_verify_sent_ = true;
     sysctrl_verify_tx_seq_ = diag_tx_seq_;
@@ -3478,12 +3537,44 @@ void InfinitESPComponent::disarm_verify_for_dropped_(uint16_t reg_key,
     comfort_verify_pending_ = false;
     comfort_verify_sent_ = false;
     ESP_LOGW("InfinitESP", "400A verification disarmed: the queued write was dropped before TX");
+    // Build 60 (C1): the armed write never went out — the
+    // deferred write's verification takes the slot.
+    activate_deferred_verify_();
+  }
+  // Build 60 (C1): a dropped DEFERRED frame clears the deferred
+  // slot — it never went out, so there is nothing to verify, and
+  // it must not be armed later and "verified" by a stale reply.
+  if (reg_key == comfort_reg_for_zone(1) && comfort_verify_deferred_ && row == comfort_verify_deferred_row_) {
+    comfort_verify_deferred_ = false;
+    comfort_verify_deferred_sent_ = false;
+    ESP_LOGW("InfinitESP", "400A deferred verification cleared: the queued write was dropped before TX");
   }
   if (reg_key == REG_TSTAT_SYSCTRL && sysctrl_verify_pending_ && row == sysctrl_verify_row_) {
     sysctrl_verify_pending_ = false;
     sysctrl_verify_sent_ = false;
     ESP_LOGW("InfinitESP", "4605 verification disarmed: the queued write was dropped before TX");
   }
+}
+
+// Build 60 (C1, four-agent review): move the deferred 400A
+// verification into the armed slot once the armed verification
+// settles (match, refused repeat, drop-disarm) or is superseded
+// (mismatch on bytes the deferred write already overwrote). The
+// arming counter bumps so a stale OK from the previous arming
+// never counts for the new one. No deferred write: no-op.
+void InfinitESPComponent::activate_deferred_verify_() {
+  if (!comfort_verify_deferred_)
+    return;
+  comfort_verify_row_ = comfort_verify_deferred_row_;
+  comfort_verify_activity_ = comfort_verify_deferred_activity_;
+  comfort_verify_mask_ = comfort_verify_deferred_mask_;
+  comfort_verify_deadband_exempt_ = comfort_verify_deferred_deadband_exempt_;
+  comfort_verify_pending_ = true;
+  comfort_verify_sent_ = comfort_verify_deferred_sent_;
+  comfort_verify_armed_seq_++;
+  comfort_verify_deferred_ = false;
+  comfort_verify_deferred_sent_ = false;
+  ESP_LOGI("InfinitESP", "400A deferred verification armed (activity %u)", comfort_verify_activity_);
 }
 
 // R2: (re-)queue an armed 400A/4605 row after its read-back

@@ -1023,6 +1023,24 @@ inline bool deadman_may_write(bool steering_on, SteerSensorReason sensor_reason)
   return !(steering_on && sensor_reason == SteerSensorReason::kOk);
 }
 
+// Build 60 (A2, four-agent review): the may_write gate above
+// starts a NEW rescue only. A rescue already queued
+// (requested, not yet verified on the wall) must be COMPLETED
+// even if the sensor revived meanwhile — a dropped parked frame
+// must not strand the baseline. While the law calls, the law
+// owns the pair and the outstanding rescue waits; while the law
+// is idle, the rescue is re-issued until the wall holds the
+// parked pair. (The bug: the gate was re-checked every tick, so
+// a sensor that revived before the confirmation abandoned the
+// rescue — requested stayed true, but no tick ever re-issued
+// the write.)
+inline bool deadman_rescue_may_write(bool requested, bool steering_on, SteerSensorReason sensor_reason,
+                                     int steer_state) {
+  if (!requested)
+    return deadman_may_write(steering_on, sensor_reason);
+  return !steering_on || steer_state == kSteerIdle;
+}
+
 // The wall pair is a pure function of (state, target, manual
 // heat, manual cool) — build 57 (owner, 2026-12-18): the CALL
 // pair is exactly the owner's manual pair (H, C), as he set it

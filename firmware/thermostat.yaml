@@ -349,6 +349,18 @@ globals:
     type: uint32_t
     restore_value: false
     initial_value: '0'
+  # --- Direct-write refusal flags (E1, build 60; RAM only) ---
+  # Set by the manual-number set_action when steering is off and
+  # the hub refuses the direct write; the YAML re-set below
+  # restores the kept value after 50 ms and clears the flag.
+  - id: manual_heat_write_refused
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  - id: manual_cool_write_refused
+    type: bool
+    restore_value: false
+    initial_value: 'false'
   - id: circ_credit_min
     type: int
     restore_value: false
@@ -798,9 +810,39 @@ number:
                       value: !lambda 'return id(manual_heat_setpoint).state;'
           else:
             - lambda: |-
-                if (!id(steering_switch).state)
-                  id(infinitesp_hub).write_activity_heat(4, (uint8_t) x);
-                id(manual_heat_setpoint).publish_state(x);
+                // Build 60 (E1, four-agent review): when steering
+                // is off the number IS the write — a refused write
+                // must not publish x as if it landed. On refusal,
+                // warn, publish the kept (wall) value instead, and
+                // flag the re-set below. Steering on: no write,
+                // publish x as now.
+                if (!id(steering_switch).state) {
+                  if (id(infinitesp_hub).write_activity_heat(4, (uint8_t) x)) {
+                    id(manual_heat_setpoint).publish_state(x);
+                    id(manual_heat_write_refused) = false;
+                  } else {
+                    ESP_LOGW("steering", "manual heat %.1f refused by a hub guard - keeping %.1f",
+                             x, id(manual_heat_setpoint).state);
+                    id(manual_heat_setpoint).publish_state(id(manual_heat_setpoint).state);
+                    id(manual_heat_write_refused) = true;
+                  }
+                } else {
+                  id(manual_heat_setpoint).publish_state(x);
+                  id(manual_heat_write_refused) = false;
+                }
+            # Mirror the reject branch: a refused direct write
+            # re-sets the number to the kept value after 50 ms.
+            # Only when the kept pair is itself valid, so the
+            # re-set cannot loop.
+            - if:
+                condition:
+                  lambda: 'return id(manual_heat_write_refused) && infinitesp_core::steer_manual_pair_valid(id(manual_heat_setpoint).state, id(manual_cool_setpoint).state);'
+                then:
+                  - delay: 50ms
+                  - number.set:
+                      id: manual_heat_setpoint
+                      value: !lambda 'return id(manual_heat_setpoint).state;'
+                  - lambda: 'id(manual_heat_write_refused) = false;'
 
   - platform: template
     name: "Manual Cool Setpoint"
@@ -833,9 +875,39 @@ number:
                       value: !lambda 'return id(manual_cool_setpoint).state;'
           else:
             - lambda: |-
-                if (!id(steering_switch).state)
-                  id(infinitesp_hub).write_activity_cool(4, (uint8_t) x);
-                id(manual_cool_setpoint).publish_state(x);
+                // Build 60 (E1, four-agent review): when steering
+                // is off the number IS the write — a refused write
+                // must not publish x as if it landed. On refusal,
+                // warn, publish the kept (wall) value instead, and
+                // flag the re-set below. Steering on: no write,
+                // publish x as now.
+                if (!id(steering_switch).state) {
+                  if (id(infinitesp_hub).write_activity_cool(4, (uint8_t) x)) {
+                    id(manual_cool_setpoint).publish_state(x);
+                    id(manual_cool_write_refused) = false;
+                  } else {
+                    ESP_LOGW("steering", "manual cool %.1f refused by a hub guard - keeping %.1f",
+                             x, id(manual_cool_setpoint).state);
+                    id(manual_cool_setpoint).publish_state(id(manual_cool_setpoint).state);
+                    id(manual_cool_write_refused) = true;
+                  }
+                } else {
+                  id(manual_cool_setpoint).publish_state(x);
+                  id(manual_cool_write_refused) = false;
+                }
+            # Mirror the reject branch: a refused direct write
+            # re-sets the number to the kept value after 50 ms.
+            # Only when the kept pair is itself valid, so the
+            # re-set cannot loop.
+            - if:
+                condition:
+                  lambda: 'return id(manual_cool_write_refused) && infinitesp_core::steer_manual_pair_valid(id(manual_heat_setpoint).state, id(manual_cool_setpoint).state);'
+                then:
+                  - delay: 50ms
+                  - number.set:
+                      id: manual_cool_setpoint
+                      value: !lambda 'return id(manual_cool_setpoint).state;'
+                  - lambda: 'id(manual_cool_write_refused) = false;'
 
 # ============================================================
 # STEERING / CIRCULATION SETTINGS. These numbers
@@ -1821,9 +1893,21 @@ interval:
             int ble_age = infinitesp_core::ble_sample_age_seconds(
                 id(infinitesp_hub).monotonic_ms(), id(ble_last_seen_ms));
             auto reason = id(infinitesp_hub).steer_sensor_reason(t_s, ble_age, now_ts);
-            if (!infinitesp_core::deadman_may_write(steering_on, reason)) {
-              ESP_LOGW(TAG, "steering live (sensor %s) - baseline write skipped, steering owns the pair",
-                       infinitesp_core::steer_sensor_reason_name(reason));
+            // Build 60 (A2): the may_write gate starts a NEW rescue
+            // only — deadman_rescue_may_write() completes an
+            // outstanding rescue even if the sensor revived, and
+            // waits only while the law calls. Without this a sensor
+            // that revived before the confirmation abandoned the
+            // rescue: requested stayed true, but no tick ever
+            // re-issued the parked write.
+            if (!infinitesp_core::deadman_rescue_may_write(id(deadman_requested), steering_on, reason,
+                                                           id(steer_state))) {
+              if (id(deadman_requested))
+                ESP_LOGW(TAG, "steering calling (state %d) - outstanding baseline write waits, steering owns the pair",
+                         id(steer_state));
+              else
+                ESP_LOGW(TAG, "steering live (sensor %s) - baseline write skipped, steering owns the pair",
+                         infinitesp_core::steer_sensor_reason_name(reason));
               return;
             }
           }

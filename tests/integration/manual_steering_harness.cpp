@@ -104,6 +104,9 @@ struct Controller {
   Hub hub;
   Hub *infinitesp_hub = &hub;
   int steer_sensor_reason = 0, steer_state = kSteerIdle, steer_last_logged_reason = -1;
+  // Build 60 (E1): the manual-number set_action flags a refused
+  // direct write so the YAML re-set can restore the kept value.
+  bool manual_heat_write_refused = false, manual_cool_write_refused = false;
   // Pair-ownership trackers (build 57), initial values as in
   // thermostat.yaml globals.
   int steer_written_heat = -1, steer_written_cool = -1, steer_prev_state = -1;
@@ -142,6 +145,27 @@ struct Controller {
   }
 #undef id
 };
+TEST(steering_yaml_manual_write_refusal_keeps_value) {
+  // BUILD 60 (E1, four-agent review): with steering OFF the
+  // manual number IS the write. A write the hub refuses must not
+  // publish the requested value as if it landed: the number keeps
+  // (publishes) the old value, queues nothing, and flags the
+  // re-set. An accepted write publishes the new value.
+  Controller env;
+  env.steering_switch.state = false;
+  env.set_cool(79);  // cool first: the heat set needs x + 3 <= cool
+  CHECK_EQ(env.hub.writes.size(), 1);
+  env.hub.refuse = true;
+  env.set_heat(76);
+  CHECK_EQ(env.manual_heat_setpoint.state, 72);  // kept, not 76
+  CHECK_EQ(env.hub.writes.size(), 1);  // nothing queued
+  CHECK(env.manual_heat_write_refused);
+  env.hub.refuse = false;
+  env.set_heat(76);
+  CHECK_EQ(env.manual_heat_setpoint.state, 76);
+  CHECK_EQ(env.hub.writes.size(), 2);
+  CHECK(!env.manual_heat_write_refused);
+}
 TEST(steering_yaml_manual_values_survive_park_and_readback) {
   Controller env;
   env.set_heat(71);

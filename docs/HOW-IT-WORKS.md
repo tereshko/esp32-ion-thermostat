@@ -447,7 +447,20 @@ node build; `firmware/home-assistant.yaml` is its HA package.
   if the write is dropped or disarmed before settling, the law retries
   under the normal write guards. An adopted wall edit is acknowledged
   against the new computed pair, so steady idle ticks preserve it until
-  the next state transition. Every 30 s:
+  the next state transition. Build 60 gates adoption harder: never
+  adopt while the law's own write is still in flight, and never adopt
+  a row with a parked byte on either side (heat at/below the parked
+  heat byte, or cool at/above the parked cool byte), in ANY state —
+  a hand stop while idle is a stop, not a new manual pair. A wall row
+  parked (by hand, or by the dead-man) while the law calls moves the
+  law to Idle instead of re-asserting the call pair — gated on the law
+  having written the call pair, a fresh row, and no steering write
+  outstanding. Adoption fires only on a row younger than 15 s, and
+  the Heat/Cool entries are gated on the wall mode (Heat/Auto for
+  heat, Cool/Auto for cool; unknown mode fails open; stops are never
+  gated). The compressor branch requires Idle like the blower branch,
+  so Heat → Cool always passes through Idle and the parked-pair write.
+  Every 30 s:
   - Heat starts at sensor ≤ heat on and stops at sensor ≥ heat off.
     The heat pair is the manual pair.
   - Cool starts at sensor ≥ target + (target − heat on) and stops
@@ -457,8 +470,9 @@ node build; `firmware/home-assistant.yaml` is its HA package.
     (build 58: the parked pair is the owner's too, not
     target−4/target+4). A running compressor may adopt
     cool above the cool-off mirror; a running blower with
-    compressor off and stored heat above target−2 AND above the
-    parked heat (71) may adopt heat below heat off. The parked
+    compressor off and stored heat at or above the MANUAL heat
+    (build 60: the reset pair and any hand edit below the manual
+    heat no longer adopt) may adopt heat below heat off. The parked
     byte itself cannot adopt a stopped call merely from the
     blower tail.
   The write-core preserves the 3 °F deadband and the 50–99 °F limit.
@@ -490,7 +504,11 @@ node build; `firmware/home-assistant.yaml` is its HA package.
   if needed and waits for confirmation. A live nursery steering law
   retains ownership while its sensor is usable. A stale/missing reading
   allows the dead-man to park; it never spends the once-per-outage
-  action until a matching post-write poll confirms the pair.
+  action until a matching post-write poll confirms the pair. Build 60:
+  the ownership gate starts a NEW rescue only — a rescue already queued
+  is completed even if the sensor revived meanwhile (re-issued while
+  the wall does not hold the parked pair), and waits only while the law
+  calls, when the law owns the pair.
 - HA side: Day/Evening/Night profiles (10:00 / 17:30 / 00:00), hold
   modes (Schedule / Temporary / Permanent / Vacation with a 55/85 °F
   vacation pair), a 5-minute heartbeat, node-offline alert, and a
@@ -560,6 +578,26 @@ untouched; no new entities. The live node has **not** been flashed
 with this release yet — one OTA flash after the merge, then the
 2026-12-12 no-heat check in `docs/UPDATE-CHECKLIST.md` §4 decides
 C1.
+
+*Update (2026-12-19):* build 60 (PR #69, `kNodeFwVersion` 60) —
+the four-agent hunt on build 57. (1) A second 400A write queued
+while the first is pending no longer re-arms the single
+verification slot and cancels the first write's R2 repeat: the
+second write's verification parks in ONE deferred slot until the
+armed verification settles (match, refused repeat, drop-disarm)
+or is superseded (mismatch on bytes the deferred write already
+overwrote — same activity, overlapping mask, AND the served row
+proving the deferred bytes landed; a sent write the wall refused
+overwrote nothing, so the armed write's repeat still stands).
+A third write overwrites the deferred slot; the SYSCTRL
+(4605) verification keeps the single-slot form. (2) With steering
+off, a manual H/C number the hub refuses no longer publishes the
+requested value as if it landed: it warns, publishes the kept
+(wall) value, and re-sets the number to it after 50 ms (gated on
+the kept pair being valid). (3) The R8 queued-but-lost call is
+closed by build 59's pending-settle, verified by a dropped-call
+harness test; the build-58 reorder covers the reset/boot retry
+variants (reset pair equal to the manual pair included).
 
 ## 12. What is still unknown (data, not code)
 
