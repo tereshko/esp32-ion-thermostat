@@ -1027,24 +1027,32 @@ inline bool deadman_may_write(bool steering_on, SteerSensorReason sensor_reason)
 // heat, manual cool) — build 57 (owner, 2026-12-18): the CALL
 // pair is exactly the owner's manual pair (H, C), as he set it
 // in HA; the law only decides WHEN to call/stop, the pair
-// decides WHAT is written. The idle pair parks the unused
-// bytes 4 F away from the target, as before:
+// decides WHAT is written. Build 58 (owner, 2026-12-19): the
+// IDLE (parked) pair is the owner's too — (manual_heat - 4,
+// manual_cool + 4), D = 4. The owner sets the parked pair in
+// HA with the manual numbers; the target no longer computes
+// any pair, it only sets the thresholds. (Build 57 parked at
+// (target-4, target+4) — carried over from build 56, where
+// there were no manual numbers at all. That was wrong: with
+// H=75/C=79 the parked pair must be (71, 83), not (68, 76).)
 //   heat call: (manual_heat, manual_cool)
-//   idle:      (target-4, target+4)
+//   idle:      (manual_heat-4, manual_cool+4)
 //   cool call: (manual_heat, manual_cool)
-// The target is rounded once (lroundf, halves away from zero).
-// A non-finite target refuses (-1, -1): the pair builder never
-// emits a guess, so the dead-man's "parked first < 0" check and
-// the law's row-cache check both treat it as "no pair". An
-// invalid manual pair (see steer_manual_pair_valid) refuses
-// the CALL states the same way (-1, -1); the idle pair does
-// not depend on the manual numbers and still builds. The
-// clamps pin the idle pair inside the writable 50..99 band and
-// repair the deadband only if the clamp actually narrowed it.
-// The manual pair is NOT clamped: its range (H 40..85, C
-// 60..99) is the owner's, enforced by the yaml guard and by
-// steer_manual_pair_valid — the pair builder never rewrites
-// the owner's numbers.
+// The manual numbers are rounded once (lroundf, halves away
+// from zero). A non-finite target refuses (-1, -1): the pair
+// builder never emits a guess, so the dead-man's "parked first
+// < 0" check and the law's row-cache check both treat it as
+// "no pair". An invalid manual pair (see
+// steer_manual_pair_valid) refuses ALL states the same way
+// (-1, -1), idle included — the law can no longer park
+// without valid manual numbers. In practice the yaml on_boot
+// repair and the number guards keep H/C valid, so this is a
+// guard, not a path. The clamps pin the parked pair inside
+// the writable 50..99 band and repair the deadband only if
+// the clamp actually narrowed it. The manual pair is NOT
+// clamped: its range (H 40..85, C 60..99) is the owner's,
+// enforced by the yaml guard and by steer_manual_pair_valid —
+// the pair builder never rewrites the owner's numbers.
 inline bool steer_manual_pair_valid(float heat_f, float cool_f) {
   return std::isfinite(heat_f) && std::isfinite(cool_f) && heat_f >= 40.0f && heat_f <= 85.0f &&
          cool_f >= 60.0f && cool_f <= 99.0f && cool_f >= heat_f + 3.0f;
@@ -1053,14 +1061,12 @@ inline bool steer_manual_pair_valid(float heat_f, float cool_f) {
 inline std::pair<int, int> steer_pair(int state, float target, float manual_heat, float manual_cool) {
   if (!std::isfinite(target))
     return {-1, -1};
-  int t = (int) lroundf(target);
-  if (state == kSteerHeat || state == kSteerCool) {
-    if (!steer_manual_pair_valid(manual_heat, manual_cool))
-      return {-1, -1};
+  if (!steer_manual_pair_valid(manual_heat, manual_cool))
+    return {-1, -1};
+  if (state == kSteerHeat || state == kSteerCool)
     return {(int) lroundf(manual_heat), (int) lroundf(manual_cool)};
-  }
-  int ph = t - 4;
-  int pc = t + 4;
+  int ph = (int) lroundf(manual_heat) - 4;
+  int pc = (int) lroundf(manual_cool) + 4;
   // Clamp the lower heat rail first, then the upper cool rail.
   // Repair a deadband only if the clamp actually narrowed it.
   if (ph < 50) {
@@ -1094,13 +1100,19 @@ inline std::pair<int, int> steer_pair(int state, float target, float manual_heat
 // divergence where the desired pair was never successfully
 // written (an earlier write was refused) is retried, not
 // adopted: adopting there would bless a pair the law never
-// managed to write. The wall already holding the owner's pair
-// is steady state, not a divergence: nothing to do, whatever
-// the law state — EXCEPT on a state change: entering idle
-// must write the parked pair even when the wall holds the
-// manual pair, or the wall keeps calling heat on its corridor
-// sensor and the stop never lands (D12). So the state change
-// is checked BEFORE the wall-holds-the-manual-pair rule.
+// managed to write — and the retry check MUST come before the
+// wall-holds-the-manual-pair rule below (build 58 stop-stick
+// defect: a refused parked write left the wall on the call
+// pair, the rule returned kNothing forever, and the stop never
+// landed). The wall already holding the owner's pair is steady
+// state, not a divergence: nothing to do, whatever the law
+// state — EXCEPT on a state change, and EXCEPT when the
+// desired pair was never written: entering idle must write
+// the parked pair even when the wall holds the manual pair,
+// or the wall keeps calling heat on its corridor sensor and
+// the stop never lands (D12). So the state change AND the
+// retry are checked BEFORE the wall-holds-the-manual-pair
+// rule.
 // written (-1,-1) means "no pair written yet this boot, or
 // invalidated by a reset/dead-man write". prev_cached (-1,-1)
 // means "no row seen yet this boot".
@@ -1122,16 +1134,26 @@ inline SteerPairDecision steer_pair_decision(int state, int prev_state, bool man
   // owner's manual pair.
   if (state != prev_state)
     return {SteerPairAction::kWrite, desired.first, desired.second};
+  // BUILD 58 BUG NOTE (owner, 2026-12-19 — stop-stick defect):
+  // a single refused write of the parked pair — most often the
+  // 10 s hub rate limit — left written holding the call pair
+  // while the wall held it too (cached == manual), and the
+  // "wall holds the owner's pair" rule below returned kNothing
+  // forever: the stop was never retried, the wall stayed on
+  // the call pair, and the status went back to ok. The retry
+  // check MUST come before that rule: a desired pair that was
+  // never successfully written is retried, not treated as
+  // steady state. This also covers "nothing was ever written"
+  // (boot, or invalidated by a reset/dead-man write), which
+  // used to be a separate rule below.
+  if (written != desired)
+    return {SteerPairAction::kWrite, desired.first, desired.second};
   // The wall already holds the owner's pair (a manual edit the
   // law adopted, or the owner driving the wall by hand): the
   // law writes only on its next state change.
   const int mh = (int) lroundf(manual_heat), mc = (int) lroundf(manual_cool);
   if (cached.first == mh && cached.second == mc)
     return {SteerPairAction::kNothing, -1, -1};
-  // Nothing was ever written (boot, or invalidated by a
-  // reset/dead-man write): re-assert the law's pair.
-  if (written.first < 0 || written.second < 0)
-    return {SteerPairAction::kWrite, desired.first, desired.second};
   // New manual numbers while the law is idle: remembered for
   // the next call, the wall keeps the valid pair it holds.
   if (manual_changed && state == kSteerIdle &&
@@ -1149,14 +1171,12 @@ inline SteerPairDecision steer_pair_decision(int state, int prev_state, bool man
       return {SteerPairAction::kAdopt, cached.first, cached.second};
     return {SteerPairAction::kWrite, desired.first, desired.second};
   }
-  if (written == desired)
-    // The row has not moved since the last tick: a write is in
-    // flight, or the poll cache lags it. Wait — do not write
-    // the same pair twice.
-    return {SteerPairAction::kNothing, -1, -1};
-  // The desired pair was never successfully written (an
-  // earlier write was refused): retry, do not adopt.
-  return {SteerPairAction::kWrite, desired.first, desired.second};
+  // The row has not moved since the last tick: a write is in
+  // flight, or the poll cache lags it. Wait — do not write
+  // the same pair twice. Reached only with written == desired:
+  // the retry above took every written != desired case, and
+  // the adopt rule above took every row-moved case.
+  return {SteerPairAction::kNothing, -1, -1};
 }
 
 // Adoption precedes normal hysteresis. The blower tail alone never adopts a

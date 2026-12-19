@@ -152,9 +152,9 @@ class Hub : public esphome::infinitesp::InfinitESPComponent {
       expect("manual steering pair sent and verified", expected && queued && sent &&
              comfort_readback().pair_since(ticket, 4, expected_heat, expected_cool));
     };
-    step(72.0f, 68, 76);
+    step(72.0f, 71, 83);
     step(70.4f, 75, 79);
-    step(70.8f, 68, 76);
+    step(70.8f, 71, 83);
   }
 };
 

@@ -103,7 +103,9 @@ TEST(steering_yaml_manual_values_survive_park_and_readback) {
   env.set_cool(76);
   CHECK(env.hub.writes.empty());
   env.tick(72);
-  CHECK(env.hub.writes.back() == std::make_pair(68, 76));
+  // Build 58: the parked pair is (H-4, C+4) = (67, 80) with
+  // the manual pair (71, 76) set above.
+  CHECK(env.hub.writes.back() == std::make_pair(67, 80));
   env.sync();
   CHECK_EQ(env.manual_heat_setpoint.state, 71);
   CHECK_EQ(env.manual_cool_setpoint.state, 76);
@@ -115,7 +117,7 @@ TEST(steering_yaml_manual_values_survive_park_and_readback) {
   CHECK(env.hub.writes.back() == std::make_pair(71, 76));
   env.sync();
   env.tick(71.9);
-  CHECK(env.hub.writes.back() == std::make_pair(68, 76));
+  CHECK(env.hub.writes.back() == std::make_pair(67, 80));
   env.tick(77);
   // Same manual pair for the cool call.
   CHECK(env.hub.writes.back() == std::make_pair(71, 76));

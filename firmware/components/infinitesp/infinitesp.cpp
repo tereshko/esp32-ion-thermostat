@@ -1639,9 +1639,13 @@ void InfinitESPComponent::handle_reply_(bool own_poll_matched, uint32_t poll_tx_
         // so it must pass the same invariants the normal path
         // enforces — R4 row validation and the 3 F deadband on the
         // pair it creates. A repeat that fails here is refused and
-        // the verification disarmed (no resurrection loop): the
-        // steering tick re-issues from fresh cache on its next
-        // cycle, and a manual writer can re-issue by hand.
+        // the verification disarmed (no resurrection loop). The
+        // steering tick does NOT re-issue it (build 58: the tick
+        // only re-issues a write the hub REFUSED, written !=
+        // desired — a queued-but-unverified write is this repeat
+        // machinery's job, not the tick's), so if the repeat is
+        // refused nothing re-sends it until the law's next state
+        // change; a manual writer can re-issue by hand.
         infinitesp_core::RowValidation repeat_valid = infinitesp_core::build_comfort_repeat(
             data, comfort_verify_row_, comfort_verify_activity_, comfort_verify_mask_,
             comfort_verify_deadband_exempt_, repeat_row);

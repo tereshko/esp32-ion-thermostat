@@ -9,9 +9,11 @@ monotonic heartbeat), PR #56 (idle pair target±4), PR #57 (reviewed
 core fixes, build 53), PR #58 (integration tests) and PR #59
 (review-regression fixes, build 54), PR #61 (manual-pair law, build 55), PR #63
 (absolute thresholds, build 56) and PR #64 (manual pair is the call pair,
-build 57) have merged. Build 58 is a warnings-only fix (PR in flight):
-no entities change, no behavior change — the checks below are unchanged
-except the version number in §4.1.
+build 57) have merged. Build 58 (PR #65, in flight): the parked pair moves
+from (target−4, target+4) to (H−4, C+4) = (71, 83), a refused stop write is
+retried (stop-stick fix), and the -Wformat warning in the 400A row-cache-age
+log is fixed. No entities change — the checks below are unchanged except the
+version number in §4.1 and the idle pair in §4 check 10.
 The device flash is Anton's job (OTA); this file is the HA side.
 PRs #50–#54 and #56–#59 add no entities and no dashboard changes — the checks
 below are unchanged except the version number in §4.1.
@@ -131,10 +133,10 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
    paths; they are covered by the host scenario (scenario 5).
 
 10. **Thresholds:** at target 72 / on 71.4 / off 71.8, the
-    idle wall pair is 68/76; at 71.4 °F it becomes the manual
+    idle wall pair is (H−4, C+4) = 71/83 with the defaults; at 71.4 °F it becomes the manual
     pair (75/79 with the defaults — the pair the owner set in
     HA, not a pair computed from the target); at 71.8 °F it
-    returns to 68/76. A manual edit at the wall is adopted into
+    returns to 71/83. A manual edit at the wall is adopted into
     H/C instead of being overwritten (build 57). With an
     invalid triple (e.g. target 71.0 below heat off 71.8) the
     status reads `invalid thresholds` and the law issues no
