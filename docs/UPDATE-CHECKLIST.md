@@ -7,8 +7,11 @@ node, R1–R4, R6–R8), PR #50 (verify-record fixes), PRs #51–#52
 (readback evidence), PRs #53–#54 (queue/age/telemetry guards,
 monotonic heartbeat), PR #56 (idle pair target±4), PR #57 (reviewed
 core fixes, build 53), PR #58 (integration tests) and PR #59
-(review-regression fixes, build 54), PR #61 (manual-pair law, build 55) and PR #63
-(absolute thresholds, build 56) have merged.
+(review-regression fixes, build 54), PR #61 (manual-pair law, build 55), PR #63
+(absolute thresholds, build 56) and PR #64 (manual pair is the call pair,
+build 57) have merged. Build 58 is a warnings-only fix (PR in flight):
+no entities change, no behavior change — the checks below are unchanged
+except the version number in §4.1.
 The device flash is Anton's job (OTA); this file is the HA side.
 PRs #50–#54 and #56–#59 add no entities and no dashboard changes — the checks
 below are unchanged except the version number in §4.1.
@@ -82,7 +85,7 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
 ## 4. Verify after flashing
 
 1. **Version:** `text_sensor.korridor_diy_thermostat_node_firmware_version`
-   reads `node-fw build 56`. If it reads an older build, the flash
+   reads `node-fw build 58`. If it reads an older build, the flash
    did not land — do not trust the new entities yet.
 2. **Thresholds move the law:** set Target 72, Heat On 71.4,
    Heat Off 71.8, steering on. Heat must start at 71.4 °F and stop
