@@ -426,28 +426,37 @@ node build; `firmware/home-assistant.yaml` is its HA package.
   bus health).
 - Control: ten setpoint numbers (heat/cool × 5 activities) through the
   single guarded write-core of §6 — no climate component.
-- Sensor steering (D12, build 55) uses the persisted manual heat H and
-  manual cool C numbers as independent nursery thresholds, with a shared
-  On/Off offset (defaults 0.7 / 0.3 °F) and Nursery Stop Drop D
-  (default 4 °F, range 2–8, step 0.5). There is no separate nursery target.
-  Every 30 s:
-  - Heat starts at sensor ≤ H − on and stops at sensor ≥ H − off.
-    The heat pair is (H, C+D).
-  - Cool starts at sensor ≥ C + on and stops at sensor ≤ C + off.
-    The cool pair is (H−D, C).
-  - Idle is (H−D, C+D). A running compressor may adopt cool above
-    C+off; a running blower with compressor off and stored heat above
-    H−2 may adopt heat below H−off. The parked byte cannot adopt a
-    stopped call merely from the blower tail.
+- Sensor steering (D12, build 56) uses three absolute thresholds:
+  Nursery Target (default 72 °F, slider 60–80), Nursery Heat On
+  (71.4 °F) and Nursery Heat Off (71.8 °F). Cool mirrors from the
+  target: cool starts at target + (target − heat on) and stops at
+  target + (target − heat off). The stop drop D is a fixed 4 °F in
+  firmware now — no longer a number — and the on/off offsets are
+  gone. Manual H/C are a mirror of the wall's manual row, not law
+  inputs. Every 30 s:
+  - Heat starts at sensor ≤ heat on and stops at sensor ≥ heat off.
+    The heat pair is (target+1, target+4).
+  - Cool starts at sensor ≥ target + (target − heat on) and stops
+    at sensor ≤ target + (target − heat off). The cool pair is
+    (target−4, target−1).
+  - Idle is (target−4, target+4). A running compressor may adopt
+    cool above the cool-off mirror; a running blower with
+    compressor off and stored heat above target−2 may adopt heat
+    below heat off. The parked byte cannot adopt a stopped call
+    merely from the blower tail.
   The write-core preserves the 3 °F deadband and the 50–99 °F limit.
   The rails change the other byte only when needed to retain the gap.
-  An invalid input pair (C < H+3) reports `write refused: invalid manual pair`
-  and does not write. Stale (>900 s), missing or out-of-range BLE
-  (−10…50 °C) also prevents writes. Manual H/C survive the wall's
-  read-back, which is shown separately as Wall Manual Heat/Cool Setpoint.
-  Switching off restores H only in Heat, C only in Cool, and H/C in
-  Auto, Off, Fan Only or an unknown/stale system mode. The wall remains
-  the controller and must be in Touch-N-Go Manual.
+  An invalid triple (heat on ≥ heat off, or heat off > target)
+  reports `invalid thresholds` and freezes the law — no write —
+  until the triple is valid again. Stale (>900 s), missing or
+  out-of-range BLE (−10…50 °C) also prevents writes. Manual H/C
+  survive the wall's read-back, which is shown separately as Wall
+  Manual Heat/Cool Setpoint. Switching off restores the target
+  only in Heat (heat = target), the target only in Cool
+  (cool = target), and target / target+3 in Auto, Off, Fan Only
+  or an unknown/stale system mode. The dead-man parks at
+  (target−4, target+4). The wall remains the controller and must
+  be in Touch-N-Go Manual.
 - Fan circulation with call credit: real heating/cooling fan minutes
   count toward the hourly circulation target; the node only tops up
   the remainder, and only under its ownership rules. A parked fan

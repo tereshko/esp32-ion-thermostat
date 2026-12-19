@@ -32,10 +32,12 @@ ESPHome 2026.10.0
 5. Соберите: esphome compile thermostat.yaml
 6. Для установки на проверяемый узел используйте ESPHome OTA или USB
    по процедуре firmware/README.md репозитория. На стене выберите Touch-N-Go Manual.
-7. В Home Assistant проверьте сущности Manual Heat Setpoint (H),
-   Manual Cool Setpoint (C), Nursery Stop Drop °F (D).
-   H/C — ваши сохранённые уставки, C должно быть не меньше H+3.
-   D по умолчанию 4 (2–8 °F). Отдельной Nursery Target больше нет.
+7. В Home Assistant проверьте сущности Nursery Target °F,
+   Nursery Heat On °F и Nursery Heat Off °F.
+   Цель по умолчанию 72, включение тепла 71.4, выключение 71.8.
+   Отступ остановки D = 4 зашит в прошивку, отдельного числа
+   больше нет, как и сдвигов on/off. H/C — зеркало строки
+   стены, законом больше не управляются.
    Реальные байты стены видны в Wall Manual Heat/Cool Setpoint.
 8. Для расписания используйте home-assistant.yaml как пакет HA,
    сверив entity_id с фактическими именами. Проверьте версию node-fw build {build}.

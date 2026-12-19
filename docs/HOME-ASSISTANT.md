@@ -29,7 +29,7 @@ The HA package is `firmware/home-assistant.yaml`. The dashboard is
 
 Entity IDs below are the **repo-predicted** ones: device name
 `diy-thermostat` + the ESPHome 2026.10.0 slug of the entity name
-(verified: `slugify("Nursery Stop Drop °F")` → `nursery_stop_drop_f`).
+(verified: `slugify("Nursery Target °F")` → `nursery_target_f`).
 The live installation uses different IDs — see
 [Live-vs-repo ID mismatch](#live-vs-repo-id-mismatch).
 
@@ -78,9 +78,9 @@ stored bytes, not a live bus re-read on demand.
 
 | Entity (repo-predicted) | Range / default | What it is |
 |---|---|---|
-| `number.diy_thermostat_nursery_stop_drop_f` | 2–8 °F, default 4, step 0.5 | Park offset D, persisted by the node. |
-| `number.diy_thermostat_nursery_on_offset_f` | 0.1–1.5 °F, default 0.7 | Heat starts at H − on; cool starts at C + on (PR #29). |
-| `number.diy_thermostat_nursery_off_offset_f` | 0.1–1.0 °F, default 0.3 | Heat stops at H − off; cool stops at C + off (PR #29). On must stay strictly above off: a set that would invert the hysteresis is rejected with a warning and the number keeps its old value. |
+| `number.diy_thermostat_nursery_target_f` | 60–80 °F, default 72, step 0.5 | Nursery target; the heat/idle/cool wall pairs are built from it. |
+| `number.diy_thermostat_nursery_heat_on_f` | 50–90 °F, default 71.4, step 0.1 | Heat starts at or below this; must stay below heat off (PR #63). |
+| `number.diy_thermostat_nursery_heat_off_f` | 50–90 °F, default 71.8, step 0.1 | Heat stops at or above this; must stay at or below target (PR #63). A set that would break the triple (heat on >= heat off, or heat off > target) is rejected with a warning and the number keeps its old value. |
 | `number.diy_thermostat_fan_minutes_per_hour` | 5–60, default 15 | Circulation budget, minutes per hour (call minutes credited). Hidden while automations are off. |
 | `number.diy_thermostat_ha_heartbeat` | 0–2,000,000,000, step 1 | HA writes the current epoch every 5 min. The node measures elapsed time from local receipt using its monotonic clock. Zero clears the heartbeat, and every reboot starts unarmed. Never hidden: the HA heartbeat automation must be able to write it even while automations are off. |
 | `number.diy_thermostat_deadman_hours` | 1–24 h, default 6 | Dead-man limit. Hidden while automations are off. |
@@ -90,7 +90,7 @@ stored bytes, not a live bus re-read on demand.
 | Entity (repo-predicted) | What it is |
 |---|---|
 | `select.diy_thermostat_hvac_mode` | Wall system mode: Off / Heat / Cool / Auto / Fan Only. One guarded 4605 write (byte 8) per choice; the 30 s publisher mirrors the mode the thermostat actually serves, so a wall-side flip lands here within ~45 s. Fan Only was not separately live-tested. |
-| `switch.diy_thermostat_nursery_temperature_control` | Nursery Temperature Control (D12). `RESTORE_DEFAULT_OFF` restores the last saved state from flash — a switch left ON comes back ON — and defaults to OFF only when nothing was ever saved (ESPHome 2026.10.0); it does NOT mean "stays off after every reboot" (correction 2026-12-15, proven from ESPHome source). Turning it **off** writes the mode-aware switch-off reset pair once (Heat: heat = H; Cool: cool = C; otherwise H / C). One-shot, no retry. |
+| `switch.diy_thermostat_nursery_temperature_control` | Nursery Temperature Control (D12). `RESTORE_DEFAULT_OFF` restores the last saved state from flash — a switch left ON comes back ON — and defaults to OFF only when nothing was ever saved (ESPHome 2026.10.0); it does NOT mean "stays off after every reboot" (correction 2026-12-15, proven from ESPHome source). Turning it **off** writes the mode-aware switch-off reset pair once (Heat: heat = target; Cool: cool = target; otherwise target / target+3). One-shot, no retry. |
 | `switch.diy_thermostat_fan_circulation` | Fan circulation gate. Hidden while automations are off. |
 | `switch.diy_thermostat_fan_control_enable` | First-test gate for the 400A fan byte. Hidden while automations are off. |
 | `switch.diy_thermostat_deadman_return` | Arms the dead-man return. Hidden while automations are off. |
@@ -227,14 +227,14 @@ repo names would break the live dashboard.
 | `sensor.diy_thermostat_outdoor_temperature` | same (hub-spawned) | ✓ matches |
 | `sensor.diy_thermostat_heat_source` | same (hub-spawned text sensor) | ✓ matches |
 | `select.korridor_diy_thermostat_hvac_mode` | `select.diy_thermostat_hvac_mode` | ✗ prefix differs — live ID is `korridor_` |
-| `number.korridor_diy_thermostat_nursery_stop_drop_degf` | `number.diy_thermostat_nursery_stop_drop_f` | Expected new build 55 ID; verify after discovery. |
+| `number.korridor_diy_thermostat_nursery_target_degf` | `number.diy_thermostat_nursery_target_f` | Expected new build 56 ID; verify after discovery. |
+| `number.korridor_diy_thermostat_nursery_heat_on_degf` | `number.diy_thermostat_nursery_heat_on_f` | Expected new build 56 ID; verify after discovery. |
+| `number.korridor_diy_thermostat_nursery_heat_off_degf` | `number.diy_thermostat_nursery_heat_off_f` | Expected new build 56 ID; verify after discovery. |
 | `switch.korridor_diy_thermostat_nursery_temperature_control` | `switch.diy_thermostat_nursery_temperature_control` | ✗ prefix differs — live ID is `korridor_` |
 | `number.korridor_diy_thermostat_manual_heat_setpoint` | `number.diy_thermostat_manual_heat_setpoint` | ✗ prefix differs — live ID is `korridor_` |
 | `number.korridor_diy_thermostat_manual_cool_setpoint` | `number.diy_thermostat_manual_cool_setpoint` | ✗ prefix differs — live ID is `korridor_` |
 | `sensor.korridor_diy_thermostat_room_2_temperature` | `sensor.diy_thermostat_room_2_temperature` | ✗ prefix differs — live ID is `korridor_` |
 | `binary_sensor.korridor_diy_thermostat_bus_healthy` | `binary_sensor.diy_thermostat_bus_healthy` | ✗ prefix differs — live ID is `korridor_` |
-| `number.korridor_diy_thermostat_nursery_on_offset_degf` | `number.diy_thermostat_nursery_on_offset_f` | ✗ prefix **and** suffix differ — live ID is `korridor_…_degf` (PR #29, confirmed 2026-12-16) |
-| `number.korridor_diy_thermostat_nursery_off_offset_degf` | `number.diy_thermostat_nursery_off_offset_f` | ✗ prefix **and** suffix differ — live ID is `korridor_…_degf` (PR #29, confirmed 2026-12-16) |
 | `sensor.korridor_diy_thermostat_node_firmware_version` | `text_sensor.diy_thermostat_node_firmware_version` | ✗ domain, prefix differ — live ID is a `sensor`, not a `text_sensor` (PR #31, confirmed 2026-12-16, state `node-fw build 47`) |
 | `binary_sensor.korridor_diy_thermostat_burner_active` | `binary_sensor.diy_thermostat_burner_active` | ✗ prefix differs — live ID is `korridor_` (PR #35, confirmed 2026-12-16, state `off`) |
 | `sensor.diy_thermostat_idu_heat_stage` | `sensor.diy_thermostat_idu_heat_stage` | ✓ same — hub-spawned sensors keep the `diy_` prefix live (PR #35, confirmed 2026-12-16) |
