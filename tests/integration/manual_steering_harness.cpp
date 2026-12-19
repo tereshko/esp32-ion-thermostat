@@ -180,6 +180,45 @@ TEST(steering_yaml_invalid_thresholds_and_stale_sensor_write_nothing) {
   env.tick(60);
   CHECK(env.hub.writes.empty());
 }
+TEST(steering_yaml_dropped_call_retries_after_real_poll) {
+  // BUILD 60 (block 4.1 — R8, four-agent review): a queued
+  // heat CALL the drain dropped must be re-issued, not waited
+  // on forever. Build 59 (Codex) closes it in the tick's
+  // pending-settle — this test proves the retry for a CALL
+  // (Codex's test covers the STOP direction only). It also
+  // pins block 3's write_settled gate: on the drop tick the
+  // wall still shows the parked pair while the law calls Heat,
+  // and without the gate the parked-row rule would kill the
+  // call on that byte instead of retrying it.
+  // (The cool set must come first: the heat set_action
+  // rejects x when x + 3 > the cool number, and cool is
+  // still 76 until it is set to 79.)
+  Controller env;
+  env.set_cool(79);
+  env.set_heat(75);
+  env.tick(72);
+  CHECK(env.hub.writes.back() == std::make_pair(71, 83));
+  env.hub.defer = true;
+  env.tick(70.3);
+  CHECK_EQ(env.hub.writes.size(), 2);
+  CHECK(env.hub.writes.back() == std::make_pair(75, 79));
+  CHECK(env.hub.armed);
+  CHECK_EQ(env.hub.wall.heat_f, 71);
+  env.tick(70.3);  // verification still armed: the hub owns the retry
+  CHECK_EQ(env.hub.writes.size(), 2);
+  env.hub.drop();  // the drain dropped the call frame, verification disarmed
+  env.tick(70.3);  // optimistic cache still shows the call pair: no new write yet
+  CHECK_EQ(env.hub.writes.size(), 2);
+  env.hub.poll(71, 83);  // the real poll: the wall still holds the parked pair — the call never landed
+  env.tick(70.3);  // the pending-settle invalidated `written`: the call is re-issued
+  CHECK_EQ(env.hub.writes.size(), 3);
+  CHECK(env.hub.writes.back() == std::make_pair(75, 79));
+  env.hub.defer = false;
+  env.hub.confirm();
+  env.tick(70.3);
+  CHECK_EQ(env.hub.writes.size(), 3);
+  CHECK_EQ(env.hub.wall.heat_f, 75);
+}
 TEST(steering_yaml_dropped_stop_retries_after_real_poll) {
   Controller env;
   env.tick(70.3);

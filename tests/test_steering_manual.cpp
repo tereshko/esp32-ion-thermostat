@@ -521,6 +521,29 @@ TEST(manual_pair_decision_no_adopt_while_write_in_flight) {
   CHECK_EQ(d.cool_f, 80);
 }
 
+TEST(manual_pair_decision_retry_after_reset_or_boot) {
+  // BUILD 60 (block 4.2 / block 5 B1 — R3 used to shadow R4,
+  // four-agent review): the switch-off reset invalidates
+  // `written` to (-1, -1) unconditionally, and a fresh boot
+  // starts there too. With the wall holding the manual pair
+  // and the sensor in the deadband, the tick must RETRY the
+  // parked write — not wait forever on a pair it never wrote.
+  // The build-58 reorder (retry before the manual-pair rule)
+  // covers all three variants of this shape; this test pins
+  // them: (a) a refused reset write + re-enable with the
+  // sensor in the deadband; (b) B1 — the reset pair EQUALS
+  // the manual pair (target 75 = H, C 79 = target+4, so the
+  // reset wrote (75, 79) = the manual pair) and the law must
+  // still park on re-enable; (c) the first write after a boot.
+  // Idle/Idle, desired the parked pair (71, 83), nothing
+  // written, the wall on the manual pair (75, 79).
+  auto d = steer_pair_decision(kSteerIdle, kSteerIdle, false, {71, 83}, {-1, -1}, {75, 79}, {75, 79},
+                               75.0f, 79.0f, {71, 83}, false);
+  CHECK_EQ((int) d.action, (int) SteerPairAction::kWrite);
+  CHECK_EQ(d.heat_f, 71);
+  CHECK_EQ(d.cool_f, 83);
+}
+
 TEST(manual_pair_decision_adopted_edit_is_preserved_while_idle) {
   // BUILD 59 (Codex, merged as PR #67 — preserve wall
   // edits): the owner sets 76/80 on the wall while the law
