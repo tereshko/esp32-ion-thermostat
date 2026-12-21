@@ -145,6 +145,17 @@ header). On the live installation those IDs do not all exist — see
 the mismatch section below. Installing it as-is on the live HA would
 reference non-existent entities; adapt the prefix first.
 
+## Optional burner-start counter
+
+Install `home-assistant/ha-burner-starts.yaml` as a separate HA package.
+The automation increments a restored counter only when the physical Burner
+Active binary sensor changes from `off` to `on`; attribute updates, reconnects
+from `unknown`/`unavailable`, and a burner already on at midnight do not count.
+The daily utility meter resets at local midnight and the lifetime total
+persists across HA restarts. Counting starts when the package is installed;
+ignitions while Home Assistant is disconnected cannot be reconstructed.
+The Mushroom dashboard shows both counts under the furnace section.
+
 ## The Mushroom dashboard (`home-assistant/ha-dashboard-mushroom.yaml`)
 
 A single-view dashboard ("Термостат", view "Дом", sections layout,
