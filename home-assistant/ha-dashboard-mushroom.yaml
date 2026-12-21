@@ -108,6 +108,14 @@ views:
             name: Горелка
             icon: mdi:fire
           - type: custom:mushroom-entity-card
+            entity: sensor.ion_burner_starts_today
+            name: Включения за сегодня
+            icon: mdi:counter
+          - type: custom:mushroom-entity-card
+            entity: sensor.ion_burner_starts_total
+            name: Всего включений
+            icon: mdi:counter
+          - type: custom:mushroom-entity-card
             entity: sensor.diy_thermostat_idu_heat_stage
             name: Ступень нагрева
             icon: mdi:thermometer

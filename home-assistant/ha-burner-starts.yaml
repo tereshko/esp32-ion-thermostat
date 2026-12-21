@@ -1,0 +1,41 @@
+# Install as a Home Assistant package. Counts observed physical ignitions.
+counter:
+  ion_burner_starts_total:
+    name: Ion Burner Starts Total
+    initial: 0
+    step: 1
+    restore: true
+    icon: mdi:fire
+
+automation:
+  - id: ion_count_burner_ignitions
+    alias: "Ion: count actual burner ignition"
+    mode: queued
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.korridor_diy_thermostat_burner_active
+        from: "off"
+        to: "on"
+    actions:
+      - action: counter.increment
+        target:
+          entity_id: counter.ion_burner_starts_total
+
+template:
+  - sensor:
+      - name: Ion Burner Starts Total
+        unique_id: ion_burner_starts_total
+        icon: mdi:fire
+        state_class: total_increasing
+        unit_of_measurement: starts
+        availability: "{{ is_number(states('counter.ion_burner_starts_total')) }}"
+        state: "{{ states('counter.ion_burner_starts_total') | int(0) }}"
+
+utility_meter:
+  ion_burner_starts_today:
+    name: Ion Burner Starts Today
+    unique_id: ion_burner_starts_today
+    source: sensor.ion_burner_starts_total
+    cycle: daily
+    periodically_resetting: false
+    always_available: true
