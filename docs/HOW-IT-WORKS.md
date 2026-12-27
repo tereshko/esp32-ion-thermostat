@@ -426,10 +426,10 @@ node build; `firmware/home-assistant.yaml` is its HA package.
   bus health).
 - Control: ten setpoint numbers (heat/cool × 5 activities) through the
   single guarded write-core of §6 — no climate component.
-- Sensor steering (D12, build 62) separates the room's temperature thresholds
+- Sensor steering (D12, build 63) separates the room's temperature thresholds
   from the heat setpoints written to Ion. The default target is 72 °F;
   Nursery Room Heat On is 71.4 °F and Off is 71.6 °F. Ion Heat On is 76 °F
-  and Ion Heat Off is 68 °F (whole degrees). The 30 s tick compares the
+  and Ion Heat Off is 68 °F (whole degrees). The 5 s tick compares the
   fresh BLE room sample to the thresholds, while the wall controls equipment
   using its own temperature. At the defaults:
   - Heat starts at or below 71.4; writes (76, 81).
@@ -450,6 +450,11 @@ node build; `firmware/home-assistant.yaml` is its HA package.
   requests the configured heat-off park. A sensor fault after takeover cancels
   pending steering writes and requests that same park. Switch-off remains
   mode-aware and retries until a fresh wall readback confirms the reset.
+  Heat and Cool allow only their own direction. Auto allows both.
+  Off, Fan Only, an invalid or stale 4605 reply, and an unconfirmed mode
+  change suspend room calls. The queue rechecks the mode before transmission.
+  The node checks for the parked pair and fresh burner feedback separately.
+  If either is missing 60 s after a heat stop, HA raises a warning.
   An accepted wall setpoint is not evidence that the equipment actually
   started or stopped; compare the wall temperature and operating telemetry.
   The wall remains the controller and must

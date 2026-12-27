@@ -47,15 +47,15 @@ The live installation uses different IDs — see
 | `sensor.diy_thermostat_home_fan_mode` / `away` / `sleep` / `wake` / `manual_fan_mode` | Mirror of the 400A fan byte per activity: 0 Auto, 1 Low, 2 Med, 3 High; −1 = row not cached yet. Read-only, update every 60 s. |
 | `sensor.diy_thermostat_bus_reply_age` | Age of the last bus reply, seconds (diagnostic); −1 = none yet. |
 | `text_sensor.diy_thermostat_node_firmware_version` | Node firmware version, e.g. `node-fw build 31` (PR #31; constant `kNodeFwVersion`, bumped per node PR). Diagnostic — proves which build the live node runs. Live ID (confirmed 2026-12-16, HA 2026.8.3): `sensor.korridor_diy_thermostat_node_firmware_version`, state `node-fw build 47`. HA exposes ESPHome text sensors as `sensor` entities, not `text_sensor`. |
-| `text_sensor.diy_thermostat_steering_status` | Steering status (R1): why the nursery law did / did not move the manual pair on the last 30 s tick — `ok` / `off` / `BLE stale N s` / `BLE out of range` / `clock unsynced` / `NaN` / `row cache stale` / `write refused`. Diagnostic, published from the 30 s tick. Live ID (confirmed 2026-12-16): `sensor.korridor_diy_thermostat_steering_status`, state `off` (nursery switch off). |
+| `text_sensor.diy_thermostat_steering_status` | Steering status (R1): why the nursery law did / did not move the manual pair on the last 5 s tick — `ok` / `off` / `BLE stale N s` / `BLE out of range` / `clock unsynced` / `NaN` / `row cache stale` / `write refused`. Diagnostic, published from the 5 s tick. Live ID (confirmed 2026-12-16): `sensor.korridor_diy_thermostat_steering_status`, state `off` (nursery switch off). |
 
 ### Binary sensors
 
 | Entity (repo-predicted) | What it is |
 |---|---|
 | `binary_sensor.diy_thermostat_device_status` | ESPHome status platform: node online. |
-| `binary_sensor.diy_thermostat_bus_healthy` | Bus-health gate input, published every 30 s. |
-| `binary_sensor.diy_thermostat_burner_active` | Burner Active (PR #35, `device_class: heat`), published from the 30 s interval only when known. Furnace reply `0306` bytes [5..6]: `02 A8` burning vs `00 C8` otherwise; forced 0 while the thermostat's `0305` marker byte [11] is `0x00` (commissioning transient). 120 s freshness gate — stale/missing reads unknown, never a frozen ON. Live ID: `binary_sensor.korridor_diy_thermostat_burner_active` (confirmed 2026-12-16, state `off`). Stage (0306/0316), blower RPM and airflow CFM are hub-spawned sensors, see below. |
+| `binary_sensor.diy_thermostat_bus_healthy` | Bus-health gate input, checked every second and published on change. |
+| `binary_sensor.diy_thermostat_burner_active` | Burner Active (PR #35, `device_class: heat`), checked every second and published on change. Furnace reply `0306` bytes [5..6]: `02 A8` burning vs `00 C8` otherwise; forced 0 while the thermostat's `0305` marker byte [11] is `0x00` (commissioning transient). 120 s freshness gate — stale/missing reads unknown, never a frozen ON. Live ID: `binary_sensor.korridor_diy_thermostat_burner_active` (confirmed 2026-12-16, state `off`). Stage (0306/0316), blower RPM and airflow CFM are hub-spawned sensors, see below. |
 
 ### Numbers — the ten setpoint numbers
 
@@ -73,6 +73,12 @@ numbers. Consequence: after the wall re-seeds an entry, or a profile
 is edited at the wall, the numbers converge to the wall's values
 within one poll cycle + one sync tick. The numbers show the node's
 stored bytes, not a live bus re-read on demand.
+
+### Heat stop and reboot diagnostics
+
+The room controller checks the thresholds every 5 s. The 1 s publisher reports the last valid wall mode, burner changes and the stop result. The wall's own polling cadence still affects mode and setpoint confirmation. Node Uptime and Node Reset Reason help distinguish a reboot from an API reconnect.
+
+Heat Stop Status reports the parked pair and fresh burner feedback separately. Heat Stop Warning turns on after 60 s if the park or burner-off response is missing. Install the updated HA package for a persistent notification. Ion still controls the gas valve.
 
 ### Numbers — steering and feature settings (local only, never touch the bus)
 
@@ -93,7 +99,7 @@ stored bytes, not a live bus re-read on demand.
 
 | Entity (repo-predicted) | What it is |
 |---|---|
-| `select.diy_thermostat_hvac_mode` | Wall system mode: Off / Heat / Cool / Auto / Fan Only. One guarded 4605 write (byte 8) per choice; the 30 s publisher mirrors the mode the thermostat actually serves, so a wall-side flip lands here within ~45 s. Fan Only was not separately live-tested. |
+| `select.diy_thermostat_hvac_mode` | Wall system mode: Off / Heat / Cool / Auto / Fan Only. One guarded 4605 write (byte 8) per choice; the 1 s publisher mirrors the mode the thermostat actually serves, so a wall-side flip lands here within ~45 s. Fan Only was not separately live-tested. |
 | `switch.diy_thermostat_nursery_temperature_control` | Nursery Temperature Control (D12). `RESTORE_DEFAULT_OFF` restores the last saved state from flash — a switch left ON comes back ON — and defaults to OFF only when nothing was ever saved (ESPHome 2026.10.0); it does NOT mean "stays off after every reboot" (correction 2026-12-15, proven from ESPHome source). Turning it **off** writes the mode-aware switch-off reset pair once (Heat: heat = target; Cool: cool = target; otherwise target / target+3). One-shot, no retry. |
 | `switch.diy_thermostat_fan_circulation` | Fan circulation gate. Hidden while automations are off. |
 | `switch.diy_thermostat_fan_control_enable` | First-test gate for the 400A fan byte. Hidden while automations are off. |

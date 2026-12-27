@@ -34,7 +34,7 @@ namespace infinitesp_core {
 // text sensor and prints it in the boot log, so the build the
 // live node runs is visible in HA. Pinned by
 // tests/test_node_version.cpp.
-inline constexpr int kNodeFwVersion = 62;
+inline constexpr int kNodeFwVersion = 63;
 
 // ------------------------------------------------------------
 // Frame codec (ABCD bus).
@@ -931,6 +931,8 @@ enum class SteerSensorReason : uint8_t {
   // stays retired: a stale reason must never be reinterpreted.
   kInvalidManualPair = 10,  // manual heat/cool pair fails steer_manual_pair_valid
   kInvalidIonHeatSettings = 11,
+  kModeUnavailable = 12,
+  kModeInactive = 13,
 };
 
 inline SteerSensorReason steer_sensor_reason(float t_c, int ble_age_s, int now_ts) {
@@ -971,6 +973,10 @@ inline const char *steer_sensor_reason_name(SteerSensorReason r) {
       return "invalid manual pair";
     case SteerSensorReason::kInvalidIonHeatSettings:
       return "invalid Ion heat settings";
+    case SteerSensorReason::kModeUnavailable:
+      return "waiting for confirmed mode";
+    case SteerSensorReason::kModeInactive:
+      return "wall mode inactive";
   }
   return "unknown";
 }
@@ -1115,10 +1121,48 @@ inline int steer_next_state(int state, float sensor_f, float target, float heat_
 // In a single-direction mode, the other direction must not replace the
 // parked pair even if its mirrored room threshold is crossed.
 inline int steer_state_for_mode(int state, int mode) {
-  if ((mode == kModeHeat && state == kSteerCool) || (mode == kModeCool && state == kSteerHeat))
-    return kSteerIdle;
-  return state;
+  if (mode == kModeAuto || (mode == kModeHeat && state == kSteerHeat) ||
+      (mode == kModeCool && state == kSteerCool))
+    return state;
+  return kSteerIdle;
 }
+
+// Only a fresh, validated reply authorizes a call. A pending mode
+// change can invalidate the decision before the queued frame leaves.
+inline int steering_mode(int confirmed, uint32_t age_ms, bool pending) {
+  if (pending || age_ms > 120000 || confirmed < kModeAuto || confirmed > kModeFanOnly)
+    return -1;
+  return confirmed;
+}
+
+// Observe a stop independently of the steering tick. A repeated write
+// must never restart the deadline. A 400A echo proves only the setpoints.
+struct HeatStopMonitor {
+  uint64_t started_ms = 0;
+  bool confirmed = false;
+  bool stopped = false;
+  bool warning = false;
+  void begin(uint64_t now) {
+    if (started_ms && !(confirmed && stopped)) return;
+    *this = {};
+    started_ms = now;
+  }
+  const char *update(uint64_t now, bool pair_confirmed, int burner, bool fresh_status) {
+    if (!started_ms) return "Idle";
+    confirmed = confirmed || pair_confirmed;
+    if (fresh_status && burner == 0) stopped = true;
+    if (confirmed && stopped) {
+      warning = false;
+      return "Park confirmed, burner off";
+    }
+    warning = now - started_ms >= 60000;
+    if (!confirmed && stopped) return "Burner off, waiting for wall confirmation";
+    if (!confirmed && fresh_status && burner == 1) return "Burner on, waiting for wall confirmation";
+    if (!confirmed) return "Waiting for wall confirmation";
+    if (!fresh_status || burner < 0) return "Waiting for burner feedback";
+    return "Park confirmed, burner still on";
+  }
+};
 
 // Recovery completes only from a fresh actual wall row. An armed retry
 // must finish before another write is attempted; partial resets compare
