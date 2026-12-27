@@ -471,6 +471,9 @@ void InfinitESPComponent::loop() {
                    verdict == infinitesp_core::WriteTxVerdict::kDropStale ? "queued too long, row snapshot stale"
                                                                            : "bus unhealthy",
                    (unsigned) (queued_age_ms / 1000), (unsigned) (reply_age_ms / 1000));
+        } else if (r.steering_owned && r.steering_mode != get_system_mode()) {
+          drop_write = true;
+          ESP_LOGW("InfinitESP", "TX steering dropped: wall mode changed or unavailable");
         } else if (r.deferred_setpoint_offset >= 0) {
           // The preceding 3B03 deliberately regenerates the manual entry.
           // Reapply just the half-degree byte to the wall's latest row.
@@ -3289,6 +3292,10 @@ bool InfinitESPComponent::write_comfort_bytes_(uint8_t activity, int heat_f, int
   send_write_frame_(ADDR_THERMOSTAT, 0x01, payload);
   auto &queued = pending_retransmits_.back();
   queued.steering_owned = steering_owned;
+  if (steering_owned) {
+    steering_mode_at_write_ = get_system_mode();
+    queued.steering_mode = steering_mode_at_write_;
+  }
   queued.comfort_activity = activity;
   queued.comfort_mask = verify_mask;
   queued.comfort_deadband_exempt = deadband_exempt;
@@ -3409,10 +3416,16 @@ bool InfinitESPComponent::write_sysctrl_mode_(uint8_t mode) {
 bool InfinitESPComponent::set_sysctrl_mode(uint8_t mode) { return write_sysctrl_mode_(mode); }
 
 int InfinitESPComponent::get_system_mode() const {
-  auto *row = get_register(ADDR_THERMOSTAT, REG_TSTAT_SYSCTRL);
-  if (!row)
+  return infinitesp_core::steering_mode(confirmed_system_mode(), get_sysctrl_cache_age_ms(),
+                                        sysctrl_verify_pending_);
+}
+
+int InfinitESPComponent::confirmed_system_mode() const {
+  const auto it = guarded_write_bases_.find(REG_TSTAT_SYSCTRL);
+  if (it == guarded_write_bases_.end() || get_sysctrl_cache_age_ms() > 120000 ||
+      infinitesp_core::sysctrl_row_valid_for_rmw(it->second.row) != infinitesp_core::RowValidation::kOk)
     return -1;
-  return infinitesp_core::sysctrl_mode(*row);
+  return infinitesp_core::sysctrl_mode(it->second.row);
 }
 
 uint32_t InfinitESPComponent::get_sysctrl_cache_age_ms() const {
@@ -3583,6 +3596,7 @@ bool InfinitESPComponent::queue_verify_repeat_(uint16_t reg_key, const std::vect
   if (reg_key == comfort_reg_for_zone(1)) {
     auto &queued = pending_retransmits_.back();
     queued.steering_owned = comfort_verify_steering_owned_;
+    queued.steering_mode = steering_mode_at_write_;
     queued.comfort_activity = comfort_verify_activity_;
     queued.comfort_mask = comfort_verify_mask_;
     queued.comfort_deadband_exempt = comfort_verify_deadband_exempt_;
@@ -3704,6 +3718,35 @@ int InfinitESPComponent::get_idu_heat_stage() const {
       return infinitesp_core::idu_heat_stage(*data);
   }
   return -1;
+}
+
+const char *InfinitESPComponent::heat_stop_status(bool heat_call, int park_heat, int park_cool) {
+  if (heat_call) {
+    heat_stop_ = {};
+    stop_reply_ = comfort_readback_.reply_generation();
+  } else if (heat_call_observed_) {
+    heat_stop_.begin(now64_());
+    stop_heat_ = park_heat;
+    stop_cool_ = park_cool;
+  }
+  heat_call_observed_ = heat_call;
+  if (!heat_stop_.started_ms) return "Idle";
+  const bool confirmed = get_comfort_cache_age_ms() <= MANUAL_WRITE_MAX_CACHE_AGE_MS &&
+                         comfort_readback_.reply_generation() != stop_reply_ &&
+                         comfort_readback_.heat(4) == stop_heat_ && comfort_readback_.cool(4) == stop_cool_;
+  bool fresh_status = false;
+  for (const auto &device : register_last_ms_) {
+    if (!is_idu_addr_(device.first)) continue;
+    const auto it = device.second.find(REG_IDU_STATUS);
+    if (it != device.second.end() && it->second > heat_stop_.started_ms &&
+        register_fresh_(device.first, REG_IDU_STATUS, EQUIP_STATE_MAX_AGE_MS))
+      fresh_status = true;
+  }
+  const bool warned = heat_stop_.warning;
+  const char *status = heat_stop_.update(now64_(), confirmed, get_burner_active(), fresh_status);
+  if (!warned && heat_stop_.warning)
+    ESP_LOGW("steering", "Heat stop unconfirmed after 60 s: %s", status);
+  return status;
 }
 
 int InfinitESPComponent::get_burner_active() const {

@@ -53,7 +53,7 @@ refresh the ESPHome device. Verify these seven settings after discovery. Build 6
   `sensor.korridor_diy_thermostat_airflow_cfm` (PR #35)
 - `text_sensor.korridor_diy_thermostat_steering_status` (R1) —
   why the nursery law did / did not move the manual pair on the
-  last 30 s tick
+  last 5 s tick
 - `button.korridor_diy_thermostat_dump_log` (R7) — replays the
   last ~100 `steering` / `InfinitESP` log lines to the ESPHome
   log
@@ -85,16 +85,20 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
 ## 4. Verify after flashing
 
 1. **Version:** `sensor.korridor_diy_thermostat_node_firmware_version`
-   reads `node-fw build 62`. If it reads an older build, the flash
+   reads `node-fw build 63`. If it reads an older build, the flash
    did not land — do not trust the new entities yet.
 2. **Independent heat settings:** set Target 72, Room Heat On 71.4,
    Room Heat Off 71.6, Ion Heat On 76 and Ion Heat Off 68. The room
    heat call starts at 71.4 and stops at 71.6; wall pair 76/81 then 68/73.
-3. **Burner:** during a heat call, "Горелка" flips on. Expect a
+3. **Burner:** check Node Uptime and Node Reset Reason. With steering
+   enabled, verify that Off leaves the manual pair unchanged and Heat
+   never requests cooling. During a heat call, "Горелка" flips on. Expect a
    delay: the stage shows 1/2 during the ~61–83 s ignition window
    while the burner is still off; the burner flips when the furnace
    CFM jumps to heat airflow. Burner off 2–4 s after the demand
-   drops, while the blower keeps its ~2 min rundown.
+   drops, while the blower keeps its ~2 min rundown. Check Heat Stop Status
+   after a room stop. A missing park confirmation or burner-off reading
+   after 60 s should raise Heat Stop Warning and a persistent HA notification.
 4. **Stage / RPM / CFM live:** during heating, stage reads 1 or 2,
    blower RPM > 0, airflow CFM > 0. Stage is the stage the furnace
    accepted, not flame proof (see `docs/HOW-IT-WORKS.md` §5).

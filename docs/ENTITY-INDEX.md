@@ -84,10 +84,13 @@ Entity ids the package expects on the node side (check at install):
   "Device Status" (ESPHome status platform).
 - Text sensors (diagnostic): "Steering Status"
   (`text_sensor.diy_thermostat_steering_status`, R1) — why the
-  nursery law did / did not move the manual pair on the last 30 s
+  nursery law did / did not move the manual pair on the last 5 s
   tick (`ok` / `off` / `NaN` / `clock unsynced` /
   `BLE stale N s` / `BLE out of range` / `row cache stale` /
-  `write refused`); "Node Firmware Version"
+  `write refused` / `waiting for confirmed mode` / `wall mode inactive`);
+  "Heat Stop Status" tracks the wall pair and burner feedback. "Heat Stop
+  Warning" is a problem binary sensor. "Node Uptime" and "Node Reset Reason"
+  diagnose restarts. "Node Firmware Version"
   (`text_sensor.diy_thermostat_node_firmware_version`, PR #31) —
   `node-fw build N`. Live HA (2026.8.3) exposes ESPHome text
   sensors as `sensor` entities: live IDs are

@@ -957,6 +957,7 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // Cached mode byte from the 4605 poll cache; -1 while the row
   // is not cached yet.
   int get_system_mode() const;
+  int confirmed_system_mode() const;
   uint32_t get_sysctrl_cache_age_ms() const;
   // Bus health: age of the last thermostat reply to one of our polls
   // (UINT32_MAX when none yet), and the gate predicate itself.
@@ -985,6 +986,8 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // steady-state 0305 marker — see the core's section comment).
   int get_idu_heat_stage() const;
   int get_burner_active() const;
+  const char *heat_stop_status(bool heat_call, int park_heat, int park_cool);
+  bool heat_stop_warning() const { return heat_stop_.warning; }
   void set_zone_fan(uint8_t zone, uint8_t fan_mode);
   void set_zone_hold(uint8_t zone, uint16_t duration_minutes, const char *source);
   void set_system_mode(uint8_t mode);
@@ -1419,6 +1422,11 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // normal path applied at enqueue (off-reset in Heat/Cool is exempt).
   bool comfort_verify_steering_owned_{false};
   bool steering_outstanding_{false};
+  infinitesp_core::HeatStopMonitor heat_stop_;
+  bool heat_call_observed_ = false;
+  int stop_heat_ = -1, stop_cool_ = -1;
+  uint32_t stop_reply_ = 0;
+  int steering_mode_at_write_ = -1;
   bool comfort_verify_pending_{false};
   bool comfort_verify_sent_{false};  // PR #50 (issue 1): the armed row was transmitted
   uint32_t comfort_verify_tx_seq_{};
@@ -2039,6 +2047,7 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
     uint32_t base_revision = 0;
     int8_t deferred_setpoint_offset = -1;
     bool steering_owned = false;
+    int steering_mode = -1;
     int comfort_activity = -1;
     uint8_t comfort_mask = 0;
     bool comfort_deadband_exempt = false;

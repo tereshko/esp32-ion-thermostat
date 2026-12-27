@@ -289,7 +289,7 @@ globals:
     initial_value: '0'
   # Steering fault-WARN throttle (RAM only): the reason of the
   # last WARN written (-1 none) and when (millis()). A fault
-  # repeats every 30 s tick, so the same reason is logged at most
+  # repeats every 5 s tick, so the same reason is logged at most
   # once per 10 min (a reason change always logs at once);
   # otherwise one fault would fill the 100-line log ring.
   - id: steer_last_logged_reason
@@ -461,6 +461,10 @@ infinitesp:
 esp32_ble_tracker:
 
 sensor:
+  - platform: uptime
+    name: "Node Uptime"
+    update_interval: 30s
+    entity_category: diagnostic
   - platform: atc_mithermometer
     mac_address: "AA:BB:CC:00:00:01"  # Room 1 sensor (LYWSD03MMC, ATC v5.9, advertising type must be ATC1441 — ESPHome cannot parse PVVX Custom)
     temperature:
@@ -554,15 +558,20 @@ binary_sensor:
   - platform: status
     name: "Device Status"
 
-  # Driven by publish_state from the 30 s interval at the bottom
+  # Driven by publish_state from the 1 s interval at the bottom
   # (no lambda here on purpose — the manual template pattern).
   - platform: template
     name: "Bus Healthy"
     id: bus_healthy_bs
 
+  - platform: template
+    name: "Heat Stop Warning"
+    id: heat_stop_warning
+    device_class: problem
+
   # Furnace burner (gas heat) active — whether gas is actually
   # burning, not just the blower blowing. Driven by publish_state
-  # from the 30 s interval at the bottom (no lambda here on
+  # from the 1 s interval at the bottom (no lambda here on
   # purpose — the manual template pattern): the sensor stays
   # unknown until the hub has fresh 0306 + 0305 rows, and a dead
   # bus leaves it unknown, never a frozen ON. Source: hub
@@ -587,6 +596,24 @@ binary_sensor:
 # PR); the boot log prints the same string.
 text_sensor:
   - platform: template
+    name: "Heat Stop Status"
+    id: heat_stop_status
+    entity_category: diagnostic
+  - platform: template
+    name: "Node Reset Reason"
+    entity_category: diagnostic
+    lambda: |-
+      switch (esp_reset_reason()) {
+        case ESP_RST_POWERON: return std::string("Power on");
+        case ESP_RST_SW: return std::string("Software reset");
+        case ESP_RST_PANIC: return std::string("Panic");
+        case ESP_RST_INT_WDT: return std::string("Interrupt watchdog");
+        case ESP_RST_TASK_WDT: return std::string("Task watchdog");
+        case ESP_RST_WDT: return std::string("Watchdog");
+        case ESP_RST_BROWNOUT: return std::string("Brownout");
+        default: return std::string("Reset code ") + std::to_string(esp_reset_reason());
+      }
+  - platform: template
     name: "Node Firmware Version"
     id: node_fw_version
     entity_category: diagnostic
@@ -594,10 +621,10 @@ text_sensor:
       return std::string("node-fw build ") + std::to_string(infinitesp_core::kNodeFwVersion);
 
   # Steering status (R1, 2026-12-15): why the nursery law did /
-  # did not move the manual pair on the last 30 s tick. Before
+  # did not move the manual pair on the last 5 s tick. Before
   # R1 the law was silent on every early return, so the 2026-12-12
   # 03:47 no-heat (C1) could not be diagnosed from HA at all —
-  # the pair just sat there with no record of why. The 30 s
+  # the pair just sat there with no record of why. The 5 s
   # steering tick publishes this entity from the reason it
   # recorded (see the steer_sensor_reason global): ok, off,
   # BLE stale N s, BLE out of range, clock unsynced, NaN, row
@@ -1138,7 +1165,7 @@ number:
 # Auto / Fan Only) as an HA select. Choosing an option runs
 # set_action ONCE: a guarded 4605 write through the hub
 # (set_sysctrl_mode — SAM on, fresh row cache, bus health, rate
-# limit, byte-8 verification). The 30 s publisher at the bottom
+# limit, byte-8 verification). The 1 s publisher at the bottom
 # keeps the select showing the mode the thermostat actually
 # serves, so a mode flipped at the wall itself lands here
 # within one poll cycle (~45 s). Manual only: no interval, no
@@ -1163,11 +1190,6 @@ select:
           else if (x == "Auto") code = 0;
           else if (x == "Fan Only") code = 4;
           if (code >= 0) id(infinitesp_hub).set_sysctrl_mode((uint8_t) code);
-          int cur = id(infinitesp_hub).get_system_mode();
-          if (cur >= 0 && cur <= 4) {
-            static const char *const NAMES[5] = {"Auto", "Heat", "Cool", "Off", "Fan Only"};
-            id(hvac_mode_select).publish_state(NAMES[cur]);
-          }
 
 # ============================================================
 # FEATURE SWITCHES — optimistic template switches. Flipping one
@@ -1351,13 +1373,13 @@ interval:
               std::string("Recovery pending") : std::string("Recovery confirmed"));
 
 # ============================================================
-# NURSERY TEMPERATURE CONTROL (30 s tick). Absolute room heat-on/off
+# NURSERY TEMPERATURE CONTROL (5 s tick). Absolute room heat-on/off
 # thresholds drive hysteresis; the independent Ion heat-on/off settings
 # drive the wall heat byte. Cooling remains mirrored about the target.
 # Actual readback, write retry and wall-edit adoption are retained.
 # The wall remains in charge of equipment; we only write Manual 400A.
 # ============================================================
-  - interval: 30s
+  - interval: 5s
     then:
       - lambda: |-
           const char *TAG = "steering";
@@ -1366,7 +1388,7 @@ interval:
           // reason this tick records (R1). The sensor's own
           // lambda derives the same string from the same
           // globals; this publish is what keeps the entity on
-          // the 30 s tick instead of the template's 60 s
+          // the 5 s tick instead of the template's 60 s
           // update interval. Called on EVERY exit path below,
           // so the entity never shows a reason from a previous
           // tick while the law is doing something else.
@@ -1487,9 +1509,6 @@ interval:
           // the write-core would refuse it anyway, and the
           // status must say which side refused — the stale base
           // here, a guard refusal at the write itself.
-          // (Only the 400A row gates the law: it never writes
-          // the 4605 mode row. The 4605 staleness check lives
-          // in the switch-off reset, not here.)
           if (stored_heat < 0 || stored_cool < 0) {
             id(steer_sensor_reason) = (int) infinitesp_core::SteerSensorReason::kRowCacheStale;
             if (warn_due(infinitesp_core::SteerSensorReason::kRowCacheStale))
@@ -1503,6 +1522,17 @@ interval:
             if (warn_due(infinitesp_core::SteerSensorReason::kRowCacheStale))
               ESP_LOGW(TAG, "400A manual row cache age %u ms > %u ms - no steering",
                        (unsigned) row_age_ms, (unsigned) id(infinitesp_hub).MANUAL_WRITE_MAX_CACHE_AGE_MS);
+            publish_status();
+            return;
+          }
+          const int mode = hub->get_sysctrl_cache_age_ms() <= 120000 ? hub->get_system_mode() : -1;
+          if (mode < 0 || mode == infinitesp_core::kModeOff || mode == infinitesp_core::kModeFanOnly) {
+            if (id(steer_write_pending)) hub->cancel_steering_writes();
+            id(steer_write_pending) = false;
+            id(steer_state) = infinitesp_core::kSteerIdle;
+            id(steer_prev_state) = -1;
+            id(steer_sensor_reason) = (int) (mode < 0 ? infinitesp_core::SteerSensorReason::kModeUnavailable
+                                                     : infinitesp_core::SteerSensorReason::kModeInactive);
             publish_status();
             return;
           }
@@ -1533,8 +1563,7 @@ interval:
               (previous_intent != parked || id(steer_write_pending));
           int state = infinitesp_core::steer_next_state(id(steer_state), t_s_f, target, on, off,
                                             comp, rpm, stored_heat, (int) ion_on, (int) ion_off, !awaiting_park);
-          if (hub->get_sysctrl_cache_age_ms() <= 120000)
-            state = infinitesp_core::steer_state_for_mode(state, hub->get_system_mode());
+          state = infinitesp_core::steer_state_for_mode(state, mode);
           const auto desired = infinitesp_core::steer_configured_pair(state, target, ion_on, ion_off, idle_cool, call_cool);
           if (desired.first < 0 || desired.second < 0) {
             id(steer_sensor_reason) = (int) infinitesp_core::SteerSensorReason::kInvalidThresholds;
@@ -1929,22 +1958,37 @@ interval:
           }
 
 # ============================================================
-# BUS HEALTH PUBLISHER (30 s) — drives the "Bus Healthy"
+# BUS HEALTH PUBLISHER (1 s) — drives the "Bus Healthy"
 # template binary sensor. Publish-only, like the read-back
 # sync: publish_state() has no path to the bus.
 # ============================================================
-  - interval: 30s
+  - interval: 1s
     then:
       - lambda: |-
-          id(bus_healthy_bs).publish_state(id(infinitesp_hub).bus_healthy());
+          auto *hub = id(infinitesp_hub);
+          const bool healthy = hub->bus_healthy();
+          if (!id(bus_healthy_bs).has_state() || id(bus_healthy_bs).state != healthy)
+            id(bus_healthy_bs).publish_state(healthy);
           // Clear a previously published value when either input row goes stale.
           auto *burner_sensor = id(burner_active_bs);
-          infinitesp_core::publish_burner_readback(*burner_sensor, id(infinitesp_hub).get_burner_active());
+          const int burner = hub->get_burner_active();
+          if (!burner_sensor->has_state() || burner < 0 || burner_sensor->state != (burner == 1))
+            infinitesp_core::publish_burner_readback(*burner_sensor, burner);
+          const auto park = infinitesp_core::steer_configured_pair(
+              infinitesp_core::kSteerIdle, id(room_target).state, id(ion_heat_on_f).state,
+              id(ion_heat_off_f).state, id(ion_idle_cool_f).state, id(ion_call_cool_f).state);
+          const bool heat_call = id(steering_switch).state && id(steer_state) == infinitesp_core::kSteerHeat;
+          const char *stop = hub->heat_stop_status(heat_call, park.first, park.second);
+          if (id(heat_stop_status).state != stop) id(heat_stop_status).publish_state(stop);
+          const bool warning = hub->heat_stop_warning();
+          if (!id(heat_stop_warning).has_state() || id(heat_stop_warning).state != warning)
+            id(heat_stop_warning).publish_state(warning);
           // HVAC Mode select mirror: show the mode the thermostat
           // actually serves (4605 byte 8), so wall-side flips land
           // here too. Publish-only — no path to the bus.
-          int mode_now = id(infinitesp_hub).get_system_mode();
+          int mode_now = hub->confirmed_system_mode();
           if (mode_now >= 0 && mode_now <= 4) {
             static const char *const MODE_NAMES[5] = {"Auto", "Heat", "Cool", "Off", "Fan Only"};
-            id(hvac_mode_select).publish_state(MODE_NAMES[mode_now]);
+            if (!id(hvac_mode_select).has_state() || id(hvac_mode_select).current_option() != MODE_NAMES[mode_now])
+              id(hvac_mode_select).publish_state(MODE_NAMES[mode_now]);
           }

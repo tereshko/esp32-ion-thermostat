@@ -361,6 +361,21 @@ automation:
         data:
           value: "{{ as_timestamp(now()) | int }}"
 
+  - id: hvac_heat_stop_warning
+    alias: "HVAC: heat stop needs attention"
+    triggers:
+      - platform: state
+        entity_id:
+          - binary_sensor.diy_thermostat_heat_stop_warning
+          - binary_sensor.korridor_diy_thermostat_heat_stop_warning
+        to: "on"
+    actions:
+      - action: persistent_notification.create
+        data:
+          notification_id: hvac_heat_stop_warning
+          title: "Проверьте остановку отопления"
+          message: "За 60 секунд не получено подтверждение остановки. Проверьте Ion и состояние горелки. {{ states('sensor.korridor_diy_thermostat_heat_stop_status') if has_value('sensor.korridor_diy_thermostat_heat_stop_status') else states('sensor.diy_thermostat_heat_stop_status') }}"
+
   # The node itself went silent for an hour.
   - id: hvac_node_offline_alert
     alias: "HVAC: node offline alert"
