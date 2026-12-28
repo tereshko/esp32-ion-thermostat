@@ -85,7 +85,7 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
 ## 4. Verify after flashing
 
 1. **Version:** `sensor.korridor_diy_thermostat_node_firmware_version`
-   reads `node-fw build 65`. If it reads an older build, the flash
+   reads `node-fw build 67`. If it reads an older build, the flash
    did not land — do not trust the new entities yet.
    Check the ESPHome API log stream and the four Node Heap / Loop Time
    diagnostics. After a panic, capture the `esp32.crash` report before

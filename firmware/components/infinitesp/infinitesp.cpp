@@ -8,6 +8,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
 
 namespace esphome {
@@ -192,6 +193,9 @@ void InfinitESPComponent::setup() {
 
   initialize_defaults_();
   rx_buffer_.reserve(FRAME_MAX_SIZE);
+  current_frame_.reserve_payload();
+  reply_data_.reserve(UINT8_MAX);
+  pending_polls_.reserve(PENDING_POLLS_RESERVE);
 
   // Push initialized register defaults to all sub-platforms
   // so they don't sit in "unknown" until the first bus reply
@@ -613,8 +617,7 @@ void InfinitESPComponent::loop() {
       pending_polls_.push_back(spp);
       diag_reply_expected_++;
 
-      std::vector<uint8_t> spayload = {0x00, (uint8_t) (sreg_key >> 8), (uint8_t) (sreg_key & 0xFF)};
-      send_frame_(ADDR_THERMOSTAT, 0x01, FUNC_READ, spayload);
+      send_read_(ADDR_THERMOSTAT, sam_address_, sreg_key);
       pending_polls_.back().tx_seq = diag_tx_seq_;
       last_slow_poll_time_ = now;
       tstat_slow_sent = true;
@@ -640,8 +643,7 @@ void InfinitESPComponent::loop() {
     cpp.reg_key = creg;
     pending_polls_.push_back(cpp);
     diag_reply_expected_++;
-    std::vector<uint8_t> cpayload = {0x00, (uint8_t) (creg >> 8), (uint8_t) (creg & 0xFF)};
-    send_frame_(ADDR_THERMOSTAT, 0x01, FUNC_READ, cpayload);
+    send_read_(ADDR_THERMOSTAT, sam_address_, creg);
     pending_polls_.back().tx_seq = diag_tx_seq_;
     last_comfort_poll_ms_ = now;
     tstat_slow_sent = true;  // one thermostat TX per iteration, as with the slow poll
@@ -663,9 +665,7 @@ void InfinitESPComponent::loop() {
     spp2.reg_key = REG_TSTAT_SYSCTRL;
     pending_polls_.push_back(spp2);
     diag_reply_expected_++;
-    std::vector<uint8_t> mpayload = {0x00, (uint8_t) (REG_TSTAT_SYSCTRL >> 8),
-                                     (uint8_t) (REG_TSTAT_SYSCTRL & 0xFF)};
-    send_frame_(ADDR_THERMOSTAT, 0x01, FUNC_READ, mpayload);
+    send_read_(ADDR_THERMOSTAT, sam_address_, REG_TSTAT_SYSCTRL);
     pending_polls_.back().tx_seq = diag_tx_seq_;
     last_sysctrl_poll_ms_ = now;
     tstat_slow_sent = true;  // one thermostat TX per iteration, as with the polls above
@@ -891,17 +891,8 @@ void InfinitESPComponent::dispatch_frame_(uint16_t frame_len) {
   // inside the NEXT frame and splices its leading bytes into this
   // frame's payload - a CRC-passing frame with a corrupt payload,
   // issue #56).
-  infinitesp_core::BusFrame parsed;
-  infinitesp_core::parse_frame(rx_buffer_.data(), frame_len, parsed);
-  current_frame_.dst = parsed.dst;
-  current_frame_.dst_bus = parsed.dst_bus;
-  current_frame_.src = parsed.src;
-  current_frame_.src_bus = parsed.src_bus;
-  current_frame_.length = parsed.length;
-  current_frame_.pid = parsed.pid;
-  current_frame_.ext = parsed.ext;
-  current_frame_.func = parsed.func;
-  current_frame_.payload = parsed.payload;
+  if (!infinitesp_core::parse_frame(rx_buffer_.data(), frame_len, current_frame_))
+    return;
 
   // Log all RX frames to traffic capture. Before the handlers: a handler may
   // synchronously transmit a reply (transmit_frame_ blocks in flush() for its
@@ -1079,7 +1070,8 @@ void InfinitESPComponent::handle_passive_frame_() {
       uint8_t table = current_frame_.payload[1];
       uint8_t row = current_frame_.payload[2];
       uint16_t reg_key = (table << 8) | row;
-      std::vector<uint8_t> data(current_frame_.payload.begin() + 3, current_frame_.payload.end());
+      reply_data_.assign(current_frame_.payload.begin() + 3, current_frame_.payload.end());
+      const auto &data = reply_data_;
       store_register_(current_frame_.src, reg_key, data);
 
       // Log decoded IDU data via accessors (single source of truth for offsets)
@@ -1181,7 +1173,8 @@ void InfinitESPComponent::handle_passive_frame_() {
     if (reg_key == REG_SAM_ACTIVITY) {
       ESP_LOGD("InfinitESP", "Activity notification from %02X", current_frame_.src);
       if (current_frame_.payload.size() > 3) {
-        std::vector<uint8_t> data(current_frame_.payload.begin() + 3, current_frame_.payload.end());
+        reply_data_.assign(current_frame_.payload.begin() + 3, current_frame_.payload.end());
+        const auto &data = reply_data_;
         store_register_(current_frame_.src, reg_key, data);
         notify_entities_(current_frame_.src, reg_key);
       }
@@ -1254,7 +1247,8 @@ void InfinitESPComponent::handle_passive_frame_() {
     // Mirror the data to SAM address so climate/sensor entities get current values.
     if (sam_enabled() && reg_key == REG_SAM_STATE && current_frame_.src == ADDR_THERMOSTAT) {
       if (current_frame_.payload.size() > 3) {
-        std::vector<uint8_t> data(current_frame_.payload.begin() + 3, current_frame_.payload.end());
+        reply_data_.assign(current_frame_.payload.begin() + 3, current_frame_.payload.end());
+        const auto &data = reply_data_;
         ESP_LOGD("InfinitESP", "Broadcast 3B02 state update (%u bytes)", (unsigned) data.size());
         mirror_to_sam_(reg_key, data);
         notify_entities_(sam_address_, reg_key);
@@ -1296,7 +1290,7 @@ void InfinitESPComponent::handle_passive_frame_() {
 // --- Shared frame transmission ---
 
 void InfinitESPComponent::transmit_frame_(uint8_t dst, uint8_t dst_bus, uint8_t src, uint8_t src_bus, uint8_t func,
-                                          const std::vector<uint8_t> &payload) {
+                                          std::span<const uint8_t> payload) {
   // The length byte is 8 bits: a longer payload would put a truncated length
   // on the wire followed by the full body, which desyncs every device on the bus.
   if (payload.size() > 255) {
@@ -1305,10 +1299,11 @@ void InfinitESPComponent::transmit_frame_(uint8_t dst, uint8_t dst_bus, uint8_t 
     return;
   }
   // Byte layout and CRC are the pure core's job (infinitesp_core.h).
-  std::vector<uint8_t> frame = infinitesp_core::build_frame(dst, dst_bus, src, src_bus, func, payload);
+  const size_t frame_len = infinitesp_core::build_frame_into(tx_frame_, dst, dst_bus, src, src_bus, func,
+                                                             payload.data(), payload.size());
 
   diag_tx_seq_++;
-  diag_total_tx_bytes_ += frame.size();
+  diag_total_tx_bytes_ += frame_len;
 
   // Log TX frames to traffic capture
   if (payload.size() >= 3) {
@@ -1320,7 +1315,7 @@ void InfinitESPComponent::transmit_frame_(uint8_t dst, uint8_t dst_bus, uint8_t 
   if (flow_control_pin_ != nullptr)
     flow_control_pin_->digital_write(true);
 #endif
-  write_array(frame);
+  write_array(tx_frame_, frame_len);
   flush();
 #ifdef USE_INFINITESP_FLOW_CONTROL_PIN
   if (flow_control_pin_ != nullptr)
@@ -1335,14 +1330,19 @@ void InfinitESPComponent::transmit_frame_(uint8_t dst, uint8_t dst_bus, uint8_t 
     diag_tx_flush_max_ms_ = flush_ms;
   if (flush_ms > 5)
     ESP_LOGW("InfinitESP", "SLOW FLUSH: %" PRIu32 "ms for %zu bytes func=%02X to %02X",
-             flush_ms, frame.size(), func, dst);
+             flush_ms, frame_len, func, dst);
 }
 
 void InfinitESPComponent::send_frame_(uint8_t dst, uint8_t dst_bus, uint8_t func,
-                                      const std::vector<uint8_t> &payload) {
+                                      std::span<const uint8_t> payload) {
   ESP_LOGV("InfinitESP", "TX#%u %02X->%02X func=%02X len=%d uart_avail=%d",
            diag_tx_seq_ + 1, sam_address_, dst, func, payload.size(), available());
   transmit_frame_(dst, dst_bus, sam_address_, 0x01, func, payload);
+}
+
+void InfinitESPComponent::send_read_(uint8_t dst, uint8_t src, uint16_t reg_key) {
+  const uint8_t payload[] = {0x00, (uint8_t) (reg_key >> 8), (uint8_t) (reg_key & 0xFF)};
+  transmit_frame_(dst, 0x01, src, 0x01, FUNC_READ, payload);
 }
 
 // A 3B03 write echoes the cached hold countdowns. The Touch appears to apply the
@@ -1399,7 +1399,7 @@ void InfinitESPComponent::send_write_frame_(uint8_t dst, uint8_t dst_bus,
 }
 
 void InfinitESPComponent::send_reply_(uint8_t dst, uint8_t dst_bus, uint8_t src, uint8_t src_bus,
-                                      const std::vector<uint8_t> &payload) {
+                                      std::span<const uint8_t> payload) {
   ESP_LOGV("InfinitESP", "TX#%u REPLY %02X->%02X uart_avail=%d",
            diag_tx_seq_ + 1, src, dst, available());
   transmit_frame_(dst, dst_bus, src, src_bus, FUNC_REPLY, payload);
@@ -1407,7 +1407,7 @@ void InfinitESPComponent::send_reply_(uint8_t dst, uint8_t dst_bus, uint8_t src,
 
 void InfinitESPComponent::send_exception_(uint8_t dst, uint8_t dst_bus, uint8_t src, uint8_t src_bus,
                                            uint8_t table, uint8_t row, uint8_t code) {
-  std::vector<uint8_t> payload = {0x00, table, row, code};
+  const uint8_t payload[] = {0x00, table, row, code};
   transmit_frame_(dst, dst_bus, src, src_bus, FUNC_EXCEPTION, payload);
 }
 
@@ -1440,7 +1440,8 @@ void InfinitESPComponent::handle_read_request_() {
   const std::vector<uint8_t> *reg_data = get_register(dest, reg_key);
   if (reg_data != nullptr) {
     // Build reply payload: [0x00, table, row] + register data
-    std::vector<uint8_t> reply_payload = {0x00, table, row};
+    auto &reply_payload = reply_data_;
+    reply_payload.assign({0x00, table, row});
     reply_payload.insert(reply_payload.end(), reg_data->begin(), reg_data->end());
 
     // Debug: log model/serial fields from 0104 to verify register data before TX
@@ -1457,6 +1458,8 @@ void InfinitESPComponent::handle_read_request_() {
   }
 }
 
+
+static const uint8_t ZC_ACK[] = {0x00};
 
 void InfinitESPComponent::handle_write_request_() {
   if (current_frame_.payload.size() < 3)
@@ -1516,17 +1519,18 @@ void InfinitESPComponent::handle_write_request_() {
         notify_entities_(dest, REG_ZC_ZONE_CONFIG);
       }
       // 1-byte ACK (matches real ZC behavior)
-      send_reply_(current_frame_.src, current_frame_.src_bus, dest, current_frame_.dst_bus, {0x00});
+      send_reply_(current_frame_.src, current_frame_.src_bus, dest, current_frame_.dst_bus, ZC_ACK);
       return;
     }
 
     // 3404: heartbeat — 1-byte ACK
     if (reg_key == REG_ZC_HEARTBEAT) {
       if (current_frame_.payload.size() > 3) {
-        std::vector<uint8_t> data(current_frame_.payload.begin() + 3, current_frame_.payload.end());
+        reply_data_.assign(current_frame_.payload.begin() + 3, current_frame_.payload.end());
+        const auto &data = reply_data_;
         store_register_(dest, reg_key, data);
       }
-      send_reply_(current_frame_.src, current_frame_.src_bus, dest, current_frame_.dst_bus, {0x00});
+      send_reply_(current_frame_.src, current_frame_.src_bus, dest, current_frame_.dst_bus, ZC_ACK);
       notify_entities_(dest, reg_key);
       return;
     }
@@ -1539,7 +1543,8 @@ void InfinitESPComponent::handle_write_request_() {
 
   // Generic write handling (SAM writes and unhandled ZC writes)
   if (current_frame_.payload.size() > 3) {
-    std::vector<uint8_t> data(current_frame_.payload.begin() + 3, current_frame_.payload.end());
+    reply_data_.assign(current_frame_.payload.begin() + 3, current_frame_.payload.end());
+    const auto &data = reply_data_;
     // Protect device identity from being overwritten
     if (reg_key != REG_DEVICE_INFO) {
       store_register_(dest, reg_key, data);
@@ -1583,7 +1588,8 @@ void InfinitESPComponent::handle_reply_(bool own_poll_matched, uint32_t poll_tx_
 
   // Store under the source device's address and notify
   if (current_frame_.payload.size() > 3) {
-    std::vector<uint8_t> data(current_frame_.payload.begin() + 3, current_frame_.payload.end());
+    reply_data_.assign(current_frame_.payload.begin() + 3, current_frame_.payload.end());
+    const auto &data = reply_data_;
     store_register_(current_frame_.src, reg_key, data);
     if (current_frame_.src == ADDR_THERMOSTAT && guarded_row(reg_key))
       guarded_write_bases_[reg_key].observe(data);
@@ -1887,21 +1893,20 @@ bool InfinitESPComponent::pending_guarded_poll_(uint16_t reg) const {
 void InfinitESPComponent::poll_thermostat_() {
   const auto &reg = POLL_REGS[poll_index_ % POLL_REG_COUNT];
   uint16_t reg_key = (reg[0] << 8) | reg[1];
-  std::vector<uint8_t> payload = {0x00, reg[0], reg[1]};
   ESP_LOGI("InfinitESP", "POLL thermostat for %02X%02X (pending=%zu)", reg[0], reg[1], pending_polls_.size());
 
   // Register the pending poll before sending (so reply matching works)
   PendingPoll pp;
-  pp.tx_seq = diag_tx_seq_ + 1;  // will be assigned in send_frame_
+  pp.tx_seq = diag_tx_seq_ + 1;  // will be assigned in send_read_
   pp.sent_ms = millis();
   pp.dest = ADDR_THERMOSTAT;
   pp.reg_key = reg_key;
   pending_polls_.push_back(pp);
   diag_reply_expected_++;
 
-  send_frame_(ADDR_THERMOSTAT, 0x01, FUNC_READ, payload);
+  send_read_(ADDR_THERMOSTAT, sam_address_, reg_key);
 
-  // Update the tx_seq since send_frame_ just incremented it
+  // Update the tx_seq since send_read_ just incremented it
   pending_polls_.back().tx_seq = diag_tx_seq_;
   poll_index_++;
 }
@@ -1916,21 +1921,22 @@ void InfinitESPComponent::poll_odu_slow_() {
   // picked up and vanished ones drop out. If every non-blacklisted slot is
   // skipped, the loop just advances the index with no TX (on a variable-speed
   // unit this settles to 0304-only, i.e. one frame per 31s).
-  std::vector<uint8_t> odus;
+  std::array<uint8_t, 16> odus;  // class 5 spans 0x50-0x5F
+  size_t odu_count = 0;
   if (odu_address_ != 0) {
     // Hub-pinned ODU: poll exactly the configured node. A user assertion —
     // polled even before the node is observed, unlike the discovered path.
-    odus.push_back(odu_address_);
+    odus[odu_count++] = odu_address_;
   } else {
     for (const auto &akv : device_registers_) {
       if ((akv.first >> 4) == CLASS_OUTDOOR_UNIT && akv.first != sam_address_)
-        odus.push_back(akv.first);
+        odus[odu_count++] = akv.first;
     }
   }
-  if (odus.empty())
+  if (odu_count == 0)
     return;  // no ODU observed yet; retry next cycle
-  std::sort(odus.begin(), odus.end());
-  size_t total = odus.size() * ODU_SLOW_POLL_REG_COUNT;
+  std::sort(odus.begin(), odus.begin() + odu_count);
+  size_t total = odu_count * ODU_SLOW_POLL_REG_COUNT;
   for (size_t attempt = 0; attempt < total; attempt++) {
     size_t slot = odu_slow_poll_index_++ % total;
     uint8_t addr = odus[slot / ODU_SLOW_POLL_REG_COUNT];
@@ -1944,8 +1950,7 @@ void InfinitESPComponent::poll_odu_slow_() {
     pp.reg_key = reg;
     pending_polls_.push_back(pp);
     diag_reply_expected_++;
-    std::vector<uint8_t> payload = {0x00, (uint8_t) (reg >> 8), (uint8_t) (reg & 0xFF)};
-    send_frame_(addr, 0x01, FUNC_READ, payload);
+    send_read_(addr, sam_address_, reg);
     pending_polls_.back().tx_seq = diag_tx_seq_;
     return;
   }
@@ -2089,8 +2094,7 @@ void InfinitESPComponent::poll_discovery_() {
       return;
     }
   }
-  std::vector<uint8_t> payload = {0x00, best.second, TABLEDEF_ROW};
-  transmit_frame_(best.first, 0x01, ADDR_FAKESAM, 0x01, FUNC_READ, payload);
+  send_read_(best.first, ADDR_FAKESAM, (uint16_t) ((best.second << 8) | TABLEDEF_ROW));
   discovery_query_ms_[best] = millis();
   ESP_LOGD("InfinitESP", "DISCOVERY probe %02X for table %02X%02X (as %02X)",
            best.first, best.second, TABLEDEF_ROW, ADDR_FAKESAM);
@@ -2108,7 +2112,8 @@ void InfinitESPComponent::handle_discovery_reply_() {
   uint16_t reg_key = (table << 8) | row;
   if (current_frame_.payload.size() <= 3)
     return;
-  std::vector<uint8_t> data(current_frame_.payload.begin() + 3, current_frame_.payload.end());
+  reply_data_.assign(current_frame_.payload.begin() + 3, current_frame_.payload.end());
+  const auto &data = reply_data_;
   store_register_(current_frame_.src, reg_key, data);
 
   // Any reply is proof of life: clear the pair's misses, even if it yields
@@ -2193,8 +2198,7 @@ void InfinitESPComponent::poll_metric_units_() {
   // its 3B05 (accessories — intrinsic config, independent of SAM presence) as
   // FakeSAM (0x93). Reply routes to handle_discovery_reply_ → handle_metric_units_reply_.
   // Polled on startup and when the cached value is stale (>5 min).
-  std::vector<uint8_t> payload = {0x00, 0x3B, 0x05};
-  transmit_frame_(ADDR_THERMOSTAT, 0x01, ADDR_FAKESAM, 0x01, FUNC_READ, payload);
+  send_read_(ADDR_THERMOSTAT, ADDR_FAKESAM, 0x3B05);
   ESP_LOGD("InfinitESP", "Polling thermostat 3B05 for metric-units (as %02X)", ADDR_FAKESAM);
 }
 
@@ -2581,8 +2585,7 @@ void InfinitESPComponent::poll_register(uint8_t table, uint8_t row) {
   pending_polls_.push_back(pp);
   diag_reply_expected_++;
 
-  std::vector<uint8_t> payload = {0x00, table, row};
-  send_frame_(ADDR_THERMOSTAT, 0x01, FUNC_READ, payload);
+  send_read_(ADDR_THERMOSTAT, sam_address_, reg_key);
   pending_polls_.back().tx_seq = diag_tx_seq_;
 }
 
@@ -2689,8 +2692,7 @@ void InfinitESPComponent::diag_scan_finish_device_(bool absent) {
 void InfinitESPComponent::diag_service_(uint32_t now, bool tx_ok) {
   // REG? mailbox: send the requested read once, then age it out.
   if (diag_read_.phase == DiagReadState::REQUESTED && tx_ok) {
-    std::vector<uint8_t> payload = {0x00, (uint8_t) (diag_read_.reg >> 8), (uint8_t) diag_read_.reg};
-    transmit_frame_(diag_read_.dest, 0x01, ADDR_FAKESAM, 0x01, FUNC_READ, payload);
+    send_read_(diag_read_.dest, ADDR_FAKESAM, diag_read_.reg);
     diag_read_.phase = DiagReadState::SENT;
     diag_read_.deadline_ms = now + POLL_REPLY_TIMEOUT_MS;
   } else if (diag_read_.phase == DiagReadState::SENT && !diag_read_.ready) {
@@ -2792,8 +2794,7 @@ void InfinitESPComponent::diag_service_(uint32_t now, bool tx_ok) {
   if (!diag_scan_.outstanding && diag_scan_.next_table <= 0xFF &&
       (now - diag_scan_.last_probe_ms) >= DIAG_SCAN_PROBE_INTERVAL_MS && tx_ok) {
     uint8_t table = (uint8_t) diag_scan_.next_table++;
-    std::vector<uint8_t> payload = {0x00, table, TABLEDEF_ROW};
-    transmit_frame_(diag_scan_.cur_addr, 0x01, ADDR_FAKESAM, 0x01, FUNC_READ, payload);
+    send_read_(diag_scan_.cur_addr, ADDR_FAKESAM, (uint16_t) ((table << 8) | TABLEDEF_ROW));
     diag_scan_.outstanding = true;
     diag_scan_.outstanding_table = table;
     diag_scan_.sent_ms = now;
@@ -4965,7 +4966,7 @@ static void redact_serial_(char *s) {
 }
 
 void InfinitESPComponent::log_traffic_(uint8_t src, uint8_t dst, uint8_t func, uint16_t reg_key,
-                                         const std::vector<uint8_t> &payload) {
+                                         std::span<const uint8_t> payload) {
   const uint32_t now_ms = millis();
   TrafficKey key{src, dst, func, reg_key};
   auto it = traffic_log_.find(key);
@@ -4985,7 +4986,7 @@ void InfinitESPComponent::log_traffic_(uint8_t src, uint8_t dst, uint8_t func, u
   if (frame_sink_ != nullptr && payload.size() >= 3 && !register_is_dropped_(reg_key)) {
     const uint8_t *data = payload.data() + 3;
     size_t dlen = payload.size() - 3;
-    uint8_t masked[128];
+    uint8_t masked[UINT8_MAX];
     if (register_has_serials_(reg_key) && dlen > 0) {
       dlen = std::min(dlen, sizeof(masked));
       memcpy(masked, payload.data() + 3, dlen);
@@ -4995,12 +4996,10 @@ void InfinitESPComponent::log_traffic_(uint8_t src, uint8_t dst, uint8_t func, u
     frame_sink_->offer_frame(now_ms, src, dst, func, reg_key, data, dlen);
   }
 
-  // Capture write frames for protocol analysis
-  if (func == FUNC_WRITE) {
-    write_captures_.push_back({src, dst, reg_key, payload});
-    if (write_captures_.size() > WRITE_CAPTURE_MAX)
-      write_captures_.pop_front();
-  }
+  // Capture write frames for protocol analysis. REPORT? never shows the
+  // dropped registers, so they take no room in the ring either.
+  if (func == FUNC_WRITE && !register_is_dropped_(reg_key))
+    write_captures_.push(src, dst, reg_key, payload.data(), (uint8_t) payload.size());
 }
 
 // Emit a JSON string literal (with surrounding quotes) via write_fn, escaping every byte
@@ -5040,222 +5039,320 @@ static void emit_json_string_(void (*write_fn)(const uint8_t *, size_t, void *),
   write_fn((const uint8_t *) "\"", 1, ctx);
 }
 
-void InfinitESPComponent::stream_bus_report_(void (*write_fn)(const uint8_t *, size_t, void *), void *ctx) {
-  // Stream a JSON diagnostic report via a write callback (UART/TCP socket).
-  // Uses only a 512-byte stack buffer — no heap allocation regardless of report size.
-  // Full register hex dumps, no truncation.
-  auto emit = [&](const char *s) { write_fn((const uint8_t *)s, strlen(s), ctx); };
-  // The metadata line grows with the counters and exceeded the old 256-byte
-  // buffer; snprintf returns the untruncated length, so clamp what is written.
+// Collects the report's many short pieces so each TCP write carries a
+// useful amount, and counts what this pass has produced.
+struct ReportWriter {
+  void (*write_fn)(const uint8_t *, size_t, void *);
+  void *ctx;
+  size_t total{0};
+  size_t used{0};
+  uint8_t buf[256];
+
+  void put(const uint8_t *data, size_t len) {
+    total += len;
+    while (len > 0) {
+      if (used == sizeof(buf))
+        flush();
+      size_t n = std::min(len, sizeof(buf) - used);
+      memcpy(buf + used, data, n);
+      used += n;
+      data += n;
+      len -= n;
+    }
+  }
+  void put(const char *s) { put((const uint8_t *) s, strlen(s)); }
+  void hex(const uint8_t *data, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+      const uint8_t pair[2] = {(uint8_t) "0123456789ABCDEF"[data[i] >> 4],
+                               (uint8_t) "0123456789ABCDEF"[data[i] & 0x0F]};
+      put(pair, 2);
+    }
+  }
+  void flush() {
+    if (used > 0)
+      write_fn(buf, used, ctx);
+    used = 0;
+  }
+};
+
+bool InfinitESPComponent::stream_bus_report_(BusReportCursor &cursor, size_t room,
+                                             void (*write_fn)(const uint8_t *, size_t, void *), void *ctx) {
+  // Stream a JSON diagnostic report via a write callback (UART/TCP socket),
+  // at most `room` bytes per call. Whole rows only; the cursor remembers the
+  // next one. Returns true once the report is complete. Stack buffers only,
+  // no heap allocation regardless of report size. Full register hex dumps.
+  // writes[] resumes by sequence number, the rest by position: a change
+  // between calls can repeat or skip a row there; the JSON stays valid.
+  ReportWriter out{write_fn, ctx};
+  auto put_json_string = [&](const char *s) {
+    emit_json_string_([](const uint8_t *data, size_t len, void *w) { static_cast<ReportWriter *>(w)->put(data, len); },
+                      &out, s);
+  };
   char buf[512];
   int n;
 
+  auto fits = [&]() { return out.total + BusReportCursor::ROW_MAX <= room; };
+  auto pause = [&]() {
+    out.flush();
+    return false;
+  };
+  uint8_t section = 0;
+  uint16_t position = 0;
+  // True while the numbered section still has output; writes its header once.
+  auto open = [&](const char *header) {
+    position = 0;
+    if (cursor.section != ++section)
+      return false;
+    if (!cursor.opened)
+      out.put(header);
+    cursor.opened = true;
+    return true;
+  };
+  auto close = [&]() {
+    out.put("]");
+    cursor.section++;
+    cursor.row = 0;
+    cursor.opened = false;
+  };
+  // Runs emit_row for a row not sent yet. False when there is no room left.
+  auto row = [&](auto &&emit_row) {
+    if (position++ < cursor.row)
+      return true;
+    if (!fits())
+      return false;
+    if (cursor.row > 0)
+      out.put(",");
+    emit_row();
+    cursor.row++;
+    return true;
+  };
+
+  if (!fits())
+    return false;
+
   // Report metadata
-  n = snprintf(buf, sizeof(buf),
-    "{\"fw\":\"InfinitESP 0.1\",\"ver\":\"%s\",\"up\":%u,\"bus\":\"%s\","
-    "\"sam\":\"%02X\",\"zc\":\"%02X\","
-    "\"temp_unit\":\"%s\",\"temp_cfg\":\"%s\","
-    "\"rx\":%u,\"tx\":%u,\"crc\":%u,\"ing\":%u,\"rsync\":%u,\"exp\":%u,\"got\":%u,\"to\":%u,\"ack\":%u,"
-    "\"hwm\":%u,\"ovf\":%u,\"prg\":%u,\"pp\":%u",
-    INFINITESP_VERSION, (unsigned)(millis()/1000), bus_online_?"on":"off",
-    sam_address_, zc_address_,
-    bus_uses_celsius() ? "C" : "F",
-    temperature_unit_ == TemperatureUnit::AUTO ? "auto" : temperature_unit_ == TemperatureUnit::CELSIUS ? "C" : "F",
-    (unsigned)diag_frames_parsed_, (unsigned)diag_tx_seq_,
-    (unsigned)diag_crc_fail_, (unsigned)diag_ingress_drop_, (unsigned)diag_resync_,
-    (unsigned)diag_reply_expected_,
-    (unsigned)diag_reply_received_, (unsigned)diag_reply_timeout_, (unsigned)diag_ack_consumed_,
-    (unsigned)diag_uart_hwm_, (unsigned)diag_uart_overflow_events_,
-    (unsigned)diag_poll_purged_, (unsigned)pending_polls_.size());
-  write_fn((const uint8_t *)buf, std::min((size_t) n, sizeof(buf) - 1), ctx);
+  if (cursor.section == 0) {
+    // snprintf returns the untruncated length, so clamp what is written.
+    n = snprintf(buf, sizeof(buf),
+      "{\"fw\":\"InfinitESP 0.1\",\"ver\":\"%s\",\"up\":%u,\"bus\":\"%s\","
+      "\"sam\":\"%02X\",\"zc\":\"%02X\","
+      "\"temp_unit\":\"%s\",\"temp_cfg\":\"%s\","
+      "\"rx\":%u,\"tx\":%u,\"crc\":%u,\"ing\":%u,\"rsync\":%u,\"exp\":%u,\"got\":%u,\"to\":%u,\"ack\":%u,"
+      "\"hwm\":%u,\"ovf\":%u,\"prg\":%u,\"pp\":%u,\"writes_dropped\":%u",
+      INFINITESP_VERSION, (unsigned)(millis()/1000), bus_online_?"on":"off",
+      sam_address_, zc_address_,
+      bus_uses_celsius() ? "C" : "F",
+      temperature_unit_ == TemperatureUnit::AUTO ? "auto" : temperature_unit_ == TemperatureUnit::CELSIUS ? "C" : "F",
+      (unsigned)diag_frames_parsed_, (unsigned)diag_tx_seq_,
+      (unsigned)diag_crc_fail_, (unsigned)diag_ingress_drop_, (unsigned)diag_resync_,
+      (unsigned)diag_reply_expected_,
+      (unsigned)diag_reply_received_, (unsigned)diag_reply_timeout_, (unsigned)diag_ack_consumed_,
+      (unsigned)diag_uart_hwm_, (unsigned)diag_uart_overflow_events_,
+      (unsigned)diag_poll_purged_, (unsigned)pending_polls_.size(), (unsigned)write_captures_.dropped());
+    out.put((const uint8_t *)buf, std::min((size_t) n, sizeof(buf) - 1));
+    cursor.section++;
+  }
 
   // Devices
-  emit(",\"dev\":[");
-  bool first = true;
-  for (auto &akv : device_registers_) {
-    auto it = akv.second.find(REG_DEVICE_INFO);
-    if (it == akv.second.end()) {
-      // Identity fallback: some thermostats never poll the ODU's 0104 (issue
-      // #21 — the ODU vanished from REPORT dev); the 3E family serves model
-      // and serial at 3E08/3E09 instead. Synthesize the entry so the ODU is
-      // visible with model+serial. Name "ODU" distinguishes it from 0104
-      // device names (e.g. "VAR SPD COMP VERSION").
-      if ((akv.first >> 4) != CLASS_OUTDOOR_UNIT)
+  if (open(",\"dev\":[")) {
+    for (auto &akv : device_registers_) {
+      auto it = akv.second.find(REG_DEVICE_INFO);
+      if (it == akv.second.end()) {
+        // Identity fallback: some thermostats never poll the ODU's 0104 (issue
+        // #21 — the ODU vanished from REPORT dev); the 3E family serves model
+        // and serial at 3E08/3E09 instead. Synthesize the entry so the ODU is
+        // visible with model+serial. Name "ODU" distinguishes it from 0104
+        // device names (e.g. "VAR SPD COMP VERSION").
+        if ((akv.first >> 4) != CLASS_OUTDOOR_UNIT)
+          continue;
+        auto m = akv.second.find(REG_ODU_3E_MODEL);
+        auto s = akv.second.find(REG_ODU_3E_SERIAL);
+        if (m == akv.second.end() || s == akv.second.end())
+          continue;
+        char model[17] = {}, serial[17] = {};
+        memcpy(model, m->second.data(), std::min((size_t) 16, m->second.size()));
+        memcpy(serial, s->second.data(), std::min((size_t) 16, s->second.size()));
+        for (int i = 15; i >= 0 && (model[i] == ' ' || model[i] == 0); i--) model[i] = 0;
+        for (int i = 15; i >= 0 && (serial[i] == ' ' || serial[i] == 0); i--) serial[i] = 0;
+        redact_serial_(serial);
+        if (!row([&]() {
+              snprintf(buf, sizeof(buf), "{\"address\":\"%02X\",\"name\":\"ODU\",\"model\":", akv.first);
+              out.put(buf);
+              put_json_string(model);
+              out.put(",\"serial\":");
+              put_json_string(serial);
+              out.put("}");
+            }))
+          return pause();
         continue;
-      auto m = akv.second.find(REG_ODU_3E_MODEL);
-      auto s = akv.second.find(REG_ODU_3E_SERIAL);
-      if (m == akv.second.end() || s == akv.second.end())
-        continue;
-      char model[17] = {}, serial[17] = {};
-      memcpy(model, m->second.data(), std::min((size_t) 16, m->second.size()));
-      memcpy(serial, s->second.data(), std::min((size_t) 16, s->second.size()));
-      for (int i = 15; i >= 0 && (model[i] == ' ' || model[i] == 0); i--) model[i] = 0;
-      for (int i = 15; i >= 0 && (serial[i] == ' ' || serial[i] == 0); i--) serial[i] = 0;
+      }
+      auto &d = it->second;
+      char name[25] = {}, model[21] = {}, serial[25] = {};
+      memcpy(name, d.data(), std::min((size_t)24, d.size()));
+      if (d.size() > 64) memcpy(model, d.data()+64, std::min((size_t)20, d.size()-64));
+      if (d.size() > 96) memcpy(serial, d.data()+96, std::min((size_t)24, d.size()-96));
+      for (int i=23; i>=0 && name[i]==' '; i--) name[i]=0;
+      for (int i=19; i>=0 && model[i]==' '; i--) model[i]=0;
+      for (int i=23; i>=0 && serial[i]==' '; i--) serial[i]=0;
       redact_serial_(serial);
-      n = snprintf(buf, sizeof(buf), "%s{\"address\":\"%02X\",\"name\":\"ODU\",\"model\":",
-                   first ? "" : ",", akv.first);
-      write_fn((const uint8_t *) buf, n, ctx);
-      emit_json_string_(write_fn, ctx, model);
-      emit(",\"serial\":");
-      emit_json_string_(write_fn, ctx, serial);
-      emit("}");
-      first = false;
-      continue;
+      if (!row([&]() {
+            snprintf(buf, sizeof(buf), "{\"address\":\"%02X\",\"name\":", akv.first);
+            out.put(buf);
+            put_json_string(name);
+            out.put(",\"model\":");
+            put_json_string(model);
+            out.put(",\"serial\":");
+            put_json_string(serial);
+            out.put("}");
+          }))
+        return pause();
     }
-    auto &d = it->second;
-    char name[25] = {}, model[21] = {}, serial[25] = {};
-    memcpy(name, d.data(), std::min((size_t)24, d.size()));
-    if (d.size() > 64) memcpy(model, d.data()+64, std::min((size_t)20, d.size()-64));
-    if (d.size() > 96) memcpy(serial, d.data()+96, std::min((size_t)24, d.size()-96));
-    for (int i=23; i>=0 && name[i]==' '; i--) name[i]=0;
-    for (int i=19; i>=0 && model[i]==' '; i--) model[i]=0;
-    for (int i=23; i>=0 && serial[i]==' '; i--) serial[i]=0;
-    redact_serial_(serial);
-    n = snprintf(buf, sizeof(buf), "%s{\"address\":\"%02X\",\"name\":", first?"":",", akv.first);
-    write_fn((const uint8_t *)buf, n, ctx);
-    emit_json_string_(write_fn, ctx, name);
-    emit(",\"model\":");
-    emit_json_string_(write_fn, ctx, model);
-    emit(",\"serial\":");
-    emit_json_string_(write_fn, ctx, serial);
-    emit("}");
-    first = false;
+    close();
   }
-  emit("]");
 
   // Traffic summary
-  emit(",\"traffic\":[");
-  first = true;
-  for (auto &kv : traffic_log_) {
-    auto &key = kv.first;
-    auto &entry = kv.second;
-    const char *fn = key.func==FUNC_READ?"R":key.func==FUNC_REPLY?"P":key.func==FUNC_WRITE?"W":"E";
-    n = snprintf(buf, sizeof(buf), "%s\"%02X>%02X %s %04X x%u\"",
-             first?"":",", key.src, key.dst, fn, key.reg_key, (unsigned)entry.count);
-    write_fn((const uint8_t *)buf, n, ctx);
-    first = false;
+  if (open(",\"traffic\":[")) {
+    for (auto &kv : traffic_log_) {
+      auto &key = kv.first;
+      auto &entry = kv.second;
+      const char *fn = key.func==FUNC_READ?"R":key.func==FUNC_REPLY?"P":key.func==FUNC_WRITE?"W":"E";
+      if (!row([&]() {
+            snprintf(buf, sizeof(buf), "\"%02X>%02X %s %04X x%u\"",
+                     key.src, key.dst, fn, key.reg_key, (unsigned)entry.count);
+            out.put(buf);
+          }))
+        return pause();
+    }
+    close();
   }
-  emit("]");
 
   // Learned table names (from 0xNN01 probes as ADDR_FAKESAM)
-  emit(",\"tables\":[");
-  first = true;
-  for (const auto &kv : table_names_) {
-    n = snprintf(buf, sizeof(buf), "%s{\"address\":\"%02X\",\"table\":\"%02X\",\"name\":",
-             first ? "" : ",", kv.first.first, kv.first.second);
-    write_fn((const uint8_t *) buf, n, ctx);
-    emit_json_string_(write_fn, ctx, kv.second.c_str());
-    emit("}");
-    first = false;
+  if (open(",\"tables\":[")) {
+    for (const auto &kv : table_names_) {
+      if (!row([&]() {
+            snprintf(buf, sizeof(buf), "{\"address\":\"%02X\",\"table\":\"%02X\",\"name\":",
+                     kv.first.first, kv.first.second);
+            out.put(buf);
+            put_json_string(kv.second.c_str());
+            out.put("}");
+          }))
+        return pause();
+    }
+    close();
   }
-  emit("]");
 
   // Dropped targets (poll_backoff_): explains why fault/vacation/wifi
   // entities sit at no-data on pre-cloud UIZ/UID installs (they serve no
   // 4xxx tables).
-  emit(",\"dropped\":[");
-  first = true;
-  for (const auto &kv : poll_backoff_) {
-    if (!kv.second.dropped)
-      continue;
-    n = snprintf(buf, sizeof(buf), "%s{\"address\":\"%02X\",\"reg\":\"%04X\"}",
-             first ? "" : ",", kv.first.first, kv.first.second);
-    write_fn((const uint8_t *) buf, n, ctx);
-    first = false;
-  }
-  for (const auto &key : discovery_backoff_) {
-    n = snprintf(buf, sizeof(buf), "%s{\"address\":\"%02X\",\"table\":\"%02X\"}",
-             first ? "" : ",", key.first, key.second);
-    write_fn((const uint8_t *) buf, n, ctx);
-    first = false;
-  }
-  emit("]");
-  emit(",\"writes\":[");
-  first = true;
-  for (auto &wc : write_captures_) {
-    if (register_is_dropped_(wc.reg_key))
-      continue;
-    const uint8_t *hex_src = wc.payload.data();
-    size_t hex_len = wc.payload.size();
-    uint8_t masked[128];
-    if (register_has_serials_(wc.reg_key) && hex_len > 3) {
-      hex_len = std::min(hex_len, sizeof(masked));
-      memcpy(masked, wc.payload.data(), hex_len);
-      // Serial offsets are register-relative; the write payload carries the
-      // [idx, table, row] header first.
-      redact_serial_regions_(wc.reg_key, masked + 3, hex_len - 3);
-      hex_src = masked;
+  if (open(",\"dropped\":[")) {
+    for (const auto &kv : poll_backoff_) {
+      if (!kv.second.dropped)
+        continue;
+      if (!row([&]() {
+            snprintf(buf, sizeof(buf), "{\"address\":\"%02X\",\"reg\":\"%04X\"}", kv.first.first, kv.first.second);
+            out.put(buf);
+          }))
+        return pause();
     }
-    n = snprintf(buf, sizeof(buf), "%s{\"src\":\"%02X\",\"dst\":\"%02X\",\"reg\":\"%04X\",\"hex\":\"",
-             first?"":",", wc.src, wc.dst, wc.reg_key);
-    write_fn((const uint8_t *)buf, n, ctx);
-    for (size_t i = 0; i < hex_len; i++) {
-      n = snprintf(buf, sizeof(buf), "%02X", hex_src[i]);
-      write_fn((const uint8_t *)buf, n, ctx);
+    for (const auto &key : discovery_backoff_) {
+      if (!row([&]() {
+            snprintf(buf, sizeof(buf), "{\"address\":\"%02X\",\"table\":\"%02X\"}", key.first, key.second);
+            out.put(buf);
+          }))
+        return pause();
     }
-    emit("\"}");
-    first = false;
+    close();
   }
-  emit("]");
+
+  // Recent WRITE frames, oldest first. log_traffic_ keeps the dropped
+  // registers out of the ring.
+  if (open(",\"writes\":[")) {
+    WriteCaptureRing::Record wc;
+    uint8_t payload[UINT8_MAX];
+    for (size_t i = 0; write_captures_.get(i, wc, payload); i++) {
+      const uint32_t sequence = write_captures_.first_sequence() + (uint32_t) i;
+      if (sequence < cursor.next_write)
+        continue;
+      position = cursor.row;
+      if (!row([&]() {
+            cursor.next_write = sequence + 1;
+            // Serial offsets are register-relative; the write payload carries
+            // the [idx, table, row] header first.
+            if (wc.length > 3)
+              redact_serial_regions_(wc.reg_key, payload + 3, wc.length - 3);
+            snprintf(buf, sizeof(buf), "{\"src\":\"%02X\",\"dst\":\"%02X\",\"reg\":\"%04X\",\"hex\":\"",
+                     wc.src, wc.dst, wc.reg_key);
+            out.put(buf);
+            out.hex(payload, wc.length);
+            out.put("\"}");
+          }))
+        return pause();
+    }
+    close();
+  }
 
   // Hold-command audit ring (Q13). Oldest first, capped at HOLD_EVENT_MAX.
-  emit(",\"hold_events\":[");
-  first = true;
-  for (auto &he : hold_events_) {
-    n = snprintf(buf, sizeof(buf),
-             "%s{\"ms\":%" PRIu32 ",\"zone\":%u,\"min\":%u,\"src\":\"%s\"}",
-             first ? "" : ",", he.ms, he.zone, he.minutes, he.source);
-    write_fn((const uint8_t *) buf, n, ctx);
-    first = false;
+  if (open(",\"hold_events\":[")) {
+    for (auto &he : hold_events_) {
+      if (!row([&]() {
+            snprintf(buf, sizeof(buf),
+                     "{\"ms\":%" PRIu32 ",\"zone\":%u,\"min\":%u,\"src\":\"%s\"}",
+                     he.ms, he.zone, he.minutes, he.source);
+            out.put(buf);
+          }))
+        return pause();
+    }
+    close();
   }
-  emit("]");
 
   // Diagnostic write audit (REG!). Every accepted arbitrary write, newest
   // last, capped at DIAG_AUDIT_MAX; acked flips when the bare-[00] ACK lands.
-  emit(",\"diag_writes\":[");
-  first = true;
-  for (auto &da : diag_audit_) {
-    n = snprintf(buf, sizeof(buf),
-             "%s{\"ms\":%" PRIu32 ",\"reg\":\"%04X\",\"dst\":\"%02X\",\"from\":\"93\",\"acked\":%s,\"src\":\"REG!\"}",
-             first ? "" : ",", da.ms, da.reg, da.dst, da.acked ? "true" : "false");
-    write_fn((const uint8_t *) buf, n, ctx);
-    first = false;
+  if (open(",\"diag_writes\":[")) {
+    for (auto &da : diag_audit_) {
+      if (!row([&]() {
+            snprintf(buf, sizeof(buf),
+                     "{\"ms\":%" PRIu32 ",\"reg\":\"%04X\",\"dst\":\"%02X\",\"from\":\"93\",\"acked\":%s,\"src\":\"REG!\"}",
+                     da.ms, da.reg, da.dst, da.acked ? "true" : "false");
+            out.put(buf);
+          }))
+        return pause();
+    }
+    close();
   }
-  emit("]");
 
   // Register dump — full hex. Dropped registers emit no row; serial-bearing
   // registers keep their row with serial suffixes starred in the hex
   // (2A2A..., length and layout preserved).
-  emit(",\"regs\":[");
-  first = true;
-  for (auto &akv : device_registers_) {
-    for (auto &rkv : akv.second) {
-      if (register_is_dropped_(rkv.first))
-        continue;
-      const uint8_t *hex_src = rkv.second.data();
-      size_t hex_len = rkv.second.size();
-      uint8_t masked[128];
-      if (register_has_serials_(rkv.first) && hex_len > 0) {
-        hex_len = std::min(hex_len, sizeof(masked));
-        memcpy(masked, rkv.second.data(), hex_len);
-        redact_serial_regions_(rkv.first, masked, hex_len);
-        hex_src = masked;
+  if (open(",\"regs\":[")) {
+    for (auto &akv : device_registers_) {
+      for (auto &rkv : akv.second) {
+        if (register_is_dropped_(rkv.first))
+          continue;
+        if (!row([&]() {
+              const uint8_t *hex_src = rkv.second.data();
+              size_t hex_len = rkv.second.size();
+              uint8_t masked[UINT8_MAX];
+              if (register_has_serials_(rkv.first) && hex_len > 0) {
+                hex_len = std::min(hex_len, sizeof(masked));
+                memcpy(masked, rkv.second.data(), hex_len);
+                redact_serial_regions_(rkv.first, masked, hex_len);
+                hex_src = masked;
+              }
+              snprintf(buf, sizeof(buf),
+                       "{\"address\":\"%02X\",\"register\":\"%04X\",\"length\":%u,\"data\":\"",
+                       akv.first, rkv.first, (unsigned)rkv.second.size());
+              out.put(buf);
+              out.hex(hex_src, hex_len);
+              out.put("\"}");
+            }))
+          return pause();
       }
-      n = snprintf(buf, sizeof(buf),
-               "%s{\"address\":\"%02X\",\"register\":\"%04X\",\"length\":%u,\"data\":\"",
-               first?"":",", akv.first, rkv.first, (unsigned)rkv.second.size());
-      write_fn((const uint8_t *)buf, n, ctx);
-      for (size_t i = 0; i < hex_len; i++) {
-        char hex[3];
-        hex[0] = "0123456789ABCDEF"[hex_src[i] >> 4];
-        hex[1] = "0123456789ABCDEF"[hex_src[i] & 0x0F];
-        write_fn((const uint8_t *)hex, 2, ctx);
-      }
-      emit("\"}");
-      first = false;
     }
+    close();
+    out.put("}\r\n");
   }
-  emit("]}\r\n");
+  out.flush();
+  return true;
 }
 
 // --- NIM Emulation ---

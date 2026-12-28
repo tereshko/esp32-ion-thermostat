@@ -39,6 +39,8 @@ class SamAsciiComponent : public Component, public uart::UARTDevice {
   // Diagnostic workbench (SCAN? / REG? / REG!): drain engine events each
   // loop and render them as response lines.
   void diag_drain_();
+  // Sends the next part of a REPORT? as far as the TX buffer has room.
+  void report_step_();
   void diag_render_scan_event_(const infinitesp::InfinitESPComponent::DiagScanEvent &ev);
   void handle_workbench_(const std::string &body);
   std::string diag_hex_(const uint8_t *data, size_t len);
@@ -72,6 +74,14 @@ class SamAsciiComponent : public Component, public uart::UARTDevice {
   static const size_t MAX_LINE = 352;
   static const uint32_t INTER_CHAR_TIMEOUT_MS = 5000;
   static const uint32_t CONNECTION_IDLE_MS = 10000;  // ≥10s silence = new connection
+
+  // REPORT? is many times larger than the TX buffer, so it goes out over
+  // several loop passes. Input and other output wait until it is done.
+  bool report_active_{false};
+  infinitesp::InfinitESPComponent::BusReportCursor report_cursor_;
+  uint32_t report_progress_ms_{0};
+  static const size_t REPORT_TX_RESERVE = 512;  // left free for the replies that follow
+  static const uint32_t REPORT_STALL_MS = 10000;
 
   // Diagnostic workbench state: per-device refusal/timeout table lists for
   // SCAN device_done arrays, and pending-command markers for the async

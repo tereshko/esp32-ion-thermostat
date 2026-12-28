@@ -11,10 +11,11 @@ namespace bus_jsonl {
 
 // Single producer and consumer in the ESPHome loop. Keep lengths separately
 // so the byte limit counts only payload, just as it did for the string queue.
-class LineQueue {
+template<size_t Capacity> class FixedLineQueue {
  public:
   static constexpr size_t MAX_LINES = 48;
-  static constexpr size_t MAX_BYTES = 8192;
+  static constexpr size_t MAX_BYTES = Capacity;
+  static_assert(Capacity > 0 && Capacity <= UINT16_MAX);
 
   bool empty() const { return count_ == 0; }
   size_t size() const { return count_; }
@@ -62,6 +63,9 @@ class LineQueue {
   std::array<uint16_t, MAX_LINES> lengths_;
   size_t head_{0}, used_{0}, first_line_{0}, count_{0};
 };
+
+using LineQueue = FixedLineQueue<8192>;
+using NodeLineQueue = FixedLineQueue<2048>;
 
 }  // namespace bus_jsonl
 }  // namespace esphome

@@ -13,6 +13,9 @@ mkdir -p build
   -I../firmware/components/infinitesp \
   -I. \
   test_main.cpp \
+  test_node_rx_memory.cpp \
+  test_node_tx_memory.cpp \
+  test_alloc_failure.cpp \
   test_frame.cpp \
   test_comfort.cpp \
   test_sysctrl.cpp \
@@ -52,6 +55,12 @@ mkdir -p build
   -o build/run_tests
 
 ./build/run_tests
+
+# Exercise the actual TCP server with controllable client lifetimes and heap limits.
+"$CXX" -std=c++17 -O1 -Wall -Wextra -Iuart_tcp_fakes \
+  test_main.cpp test_uart_tcp_server.cpp ../firmware/components/uart_tcp_server/uart_tcp_server.cpp \
+  -o build/run_uart_tcp_server
+./build/run_uart_tcp_server
 
 # Compile the real BLE sensor service against host substitutes for the ESP32 APIs.
 "$CXX" -std=c++17 -O1 -Wall -Wextra -Ipanel_ble_fakes \

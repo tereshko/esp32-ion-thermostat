@@ -64,7 +64,8 @@ class BusJsonlComponent : public Component, public uart::UARTDevice,
   // chars plus the ~85-char header with an ISO timestamp. Oversize payloads
   // degrade to "data":null. (Named LINE_BUF_MAX: LINE_MAX is a libc macro.)
   static const size_t LINE_BUF_MAX = 640;
-  LineQueue queue_;
+  // Match the TCP TX buffer and leave 6 KiB more RAM for the ESP32.
+  NodeLineQueue queue_;
   uint32_t dropped_lines_{0};
   uint32_t last_drop_log_ms_{0};
 
