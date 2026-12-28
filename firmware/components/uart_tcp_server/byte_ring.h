@@ -19,7 +19,14 @@ class ByteRing {
 
   bool allocate(size_t size) {
     release();
+#ifdef CONFIG_SPIRAM_USE_MALLOC
+    // TCP queues are copied into lwIP, so neither RX nor TX needs DMA.
+    // Prefer PSRAM even for heap_caps allocations, which bypass malloc's cutoff.
+    buf_ = static_cast<uint8_t *>(heap_caps_malloc_prefer(
+        size, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT));
+#else
     buf_ = static_cast<uint8_t *>(heap_caps_malloc(size, MALLOC_CAP_8BIT));
+#endif
     capacity_ = buf_ != nullptr ? size : 0;
     return buf_ != nullptr;
   }

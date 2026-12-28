@@ -62,6 +62,10 @@ mkdir -p build
   -o build/run_uart_tcp_server
 ./build/run_uart_tcp_server
 
+"$CXX" -std=c++17 -O1 -Wall -Wextra -Iuart_tcp_fakes \
+  test_main.cpp test_s3_tcp_memory.cpp -o build/run_s3_tcp_memory
+./build/run_s3_tcp_memory
+
 # Compile the real BLE sensor service against host substitutes for the ESP32 APIs.
 "$CXX" -std=c++17 -O1 -Wall -Wextra -Ipanel_ble_fakes \
   test_main.cpp test_panel_ble_service.cpp ../panel-fw/src/ble_sensors.cpp \

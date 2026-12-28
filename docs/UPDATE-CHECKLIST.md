@@ -22,7 +22,18 @@ The device flash is Anton's job (OTA); this file is the HA side.
 PRs #50–#54 and #56–#59 add no entities and no dashboard changes — the checks
 below are unchanged except the version number in §4.1.
 
-## 1. Flash the node (OTA)
+## 1. Flash the node
+
+For the first installation on the ESP32-S3 N16R8 use the
+[USB replacement procedure](../firmware/README.md#replacing-the-node-with-an-n16r8).
+Check that HA points at the new board and that the old board is off the
+bus. A new board has no restored preferences. Record Node Uptime,
+Node Usable Heap Free, Node Usable Heap Largest Block and Node Last
+Failed Allocation with the NAS logger stopped. Repeat after enabling
+the logger, comparing at least 15 minutes per interval. Check the
+reset reason and confirm the wall mode and room tracking in HA.
+
+For subsequent updates use OTA only with the matching board profile.
 
 1. ESPHome dashboard → device `diy-thermostat` → OTA update.
    Binary: the OTA build (`firmware.ota.bin`, ~1.33 MB).
@@ -85,7 +96,7 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
 ## 4. Verify after flashing
 
 1. **Version:** `sensor.korridor_diy_thermostat_node_firmware_version`
-   reads `node-fw build 67`. If it reads an older build, the flash
+   reads `node-fw build 68`. If it reads an older build, the flash
    did not land — do not trust the new entities yet.
    Check the ESPHome API log stream and the four Node Heap / Loop Time
    diagnostics. After a panic, capture the `esp32.crash` report before

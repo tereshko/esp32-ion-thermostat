@@ -1,0 +1,29 @@
+# ESP32-S3-DevKitC-1 N16R8. First installation over USB, with the old
+# node disconnected from the Ion bus. Keep the shared control law in one file.
+packages:
+  thermostat: !include thermostat.yaml
+
+esp32:
+  board: esp32-s3-devkitc-1
+  flash_size: 16MB
+  framework:
+    sdkconfig_options:
+      # Let ordinary allocations (including the API batch vector) use PSRAM.
+      # Keep a pool for allocations which require internal RAM or DMA.
+      CONFIG_SPIRAM_USE_CAPS_ALLOC: "n"
+      CONFIG_SPIRAM_USE_MALLOC: "y"
+      # IDF keeps requests <= this size internal. The failed API allocation
+      # in build 67 was 256 bytes, so it must be above the cutoff.
+      CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL: "128"
+      CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL: "32768"
+
+psram:
+  mode: octal
+  speed: 80MHz
+  ignore_not_found: false
+
+# HA, the NAS collector and one diagnostic client. Disconnect a stalled
+# client sooner instead of retaining its outgoing messages in memory.
+api:
+  max_connections: 3
+  max_send_queue: 4

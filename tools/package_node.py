@@ -28,10 +28,12 @@ ESPHome 2026.10.0
 3. В thermostat.yaml замените MAC-заглушки BLE:
    строка {mac_lines['AA:BB:CC:00:00:01']} — датчик детской (Room 1).
    строка {mac_lines['AA:BB:CC:00:00:02']} — второй датчик (Room 2).
-4. Проверьте конфигурацию: esphome config thermostat.yaml
-5. Соберите: esphome compile thermostat.yaml
-6. Для установки на проверяемый узел используйте ESPHome OTA или USB
-   по процедуре firmware/README.md репозитория. На стене выберите Touch-N-Go Manual.
+4. Для ESP32-S3 N16R8 проверьте конфигурацию: esphome config thermostat-s3.yaml
+   Для прежнего ESP32 используйте thermostat.yaml.
+5. Соберите для S3: esphome compile thermostat-s3.yaml
+6. Первый раз прошейте S3 по USB: esphome run thermostat-s3.yaml --device COMx
+   Замените COMx на порт новой платы. Отключите старый узел от шины до
+   подключения нового. На стене выберите Touch-N-Go Manual.
 7. В Home Assistant проверьте Nursery Target (72), Nursery Room Heat On
    (71.4), Nursery Room Heat Off (71.6), Ion Heat On (76), Ion Heat Off (68),
    Ion Cool Off (73), Ion Cool On (81).
@@ -46,7 +48,7 @@ ESPHome 2026.10.0
 """
     target.parent.mkdir(parents=True, exist_ok=True)
     with ZipFile(target, "w", compression=ZIP_DEFLATED) as archive:
-        for name in ("thermostat.yaml", "home-assistant.yaml", "secrets.yaml.example"):
+        for name in ("thermostat.yaml", "thermostat-s3.yaml", "home-assistant.yaml", "secrets.yaml.example"):
             archive.write(FIRMWARE / name, name)
         for path in sorted((FIRMWARE / "components").rglob("*")):
             relative = path.relative_to(FIRMWARE)
