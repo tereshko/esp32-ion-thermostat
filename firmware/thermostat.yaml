@@ -180,6 +180,9 @@ esp32:
 logger:
   baud_rate: 115200
 
+debug:
+  update_interval: 15s
+
 api:
   reboot_timeout: 0s  # never reboot just because Home Assistant is away (long bus captures)
 
@@ -461,6 +464,15 @@ infinitesp:
 esp32_ble_tracker:
 
 sensor:
+  - platform: debug
+    free:
+      name: "Node Heap Free"
+    min_free:
+      name: "Node Heap Minimum"
+    block:
+      name: "Node Heap Largest Block"
+    loop_time:
+      name: "Node Loop Time"
   - platform: uptime
     name: "Node Uptime"
     update_interval: 30s

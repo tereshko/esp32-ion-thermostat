@@ -137,11 +137,8 @@ void InfinitESPComponent::setup() {
   // `InfinitESP` log lines into the RAM ring so the HA "Dump Log"
   // button can replay them after the fact. Registered first so the
   // version lines below are already captured. The callback only
-  // fires when the build defines USE_LOG_LISTENERS — in this
-  // firmware the `api:` component always requests a listener slot,
-  // so it is defined; if `api:` were ever removed, registration
-  // silently becomes a no-op and the ring stays empty (the dump
-  // then says so instead of printing stale lines).
+  // has its own listener slot reserved in __init__.py. The API
+  // needs a separate slot for the ESP32 crash report and live logs.
 #ifdef USE_LOGGER
   if (logger::global_logger != nullptr) {
     logger::global_logger->add_log_callback(

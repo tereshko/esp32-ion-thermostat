@@ -85,8 +85,11 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
 ## 4. Verify after flashing
 
 1. **Version:** `sensor.korridor_diy_thermostat_node_firmware_version`
-   reads `node-fw build 63`. If it reads an older build, the flash
+   reads `node-fw build 64`. If it reads an older build, the flash
    did not land — do not trust the new entities yet.
+   Check the ESPHome API log stream and the four Node Heap / Loop Time
+   diagnostics. After a panic, capture the `esp32.crash` report before
+   the next reboot and decode its addresses against the ELF of that exact build.
 2. **Independent heat settings:** set Target 72, Room Heat On 71.4,
    Room Heat Off 71.6, Ion Heat On 76 and Ion Heat Off 68. The room
    heat call starts at 71.4 and stops at 71.6; wall pair 76/81 then 68/73.

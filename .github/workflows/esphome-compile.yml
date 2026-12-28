@@ -52,6 +52,11 @@ jobs:
         working-directory: firmware
         run: esphome compile thermostat.yaml
 
+      - name: Verify independent log listeners for InfinitESP and the API
+        run: |
+          grep -Fx '#define ESPHOME_LOG_MAX_LISTENERS 2' \
+            firmware/.esphome/build/diy-thermostat/src/esphome/core/defines.h
+
       - name: Package node source and compile clean copy
         run: |
           python tools/package_node.py "${{ runner.temp }}/node-fw.zip"

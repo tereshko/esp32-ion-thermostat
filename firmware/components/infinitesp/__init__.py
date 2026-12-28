@@ -2,7 +2,7 @@ import esphome.codegen as cg
 import esphome.config_validation as cv
 import logging
 from esphome import pins
-from esphome.components import uart
+from esphome.components import logger, uart
 from esphome.components import time
 from esphome.const import CONF_ID
 from esphome.core import CORE
@@ -342,6 +342,10 @@ async def register_infinitesp_entity(var, config):
 
 
 async def to_code(config):
+    # Logger stores callbacks in a fixed-capacity vector sized at codegen.
+    # Reserve this hub's own slot so the API can also subscribe to logs.
+    if "logger" in CORE.config:
+        logger.request_log_listener()
     var = cg.new_Pvariable(config[CONF_ID])
     cg.add(var.set_sam_address(config[CONF_SAM_ADDRESS]))
     # Time source for TIME!NOW (phase 2): explicit time_id: wins, else the
