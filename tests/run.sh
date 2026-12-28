@@ -31,6 +31,7 @@ mkdir -p build
   test_regression.cpp \
   test_node_version.cpp \
   test_heat_stop.cpp \
+  test_bus_jsonl_queue.cpp \
   test_furnace_state.cpp \
   test_cache.cpp \
   test_circulation.cpp \

@@ -34,7 +34,7 @@ namespace infinitesp_core {
 // text sensor and prints it in the boot log, so the build the
 // live node runs is visible in HA. Pinned by
 // tests/test_node_version.cpp.
-inline constexpr int kNodeFwVersion = 64;
+inline constexpr int kNodeFwVersion = 65;
 
 // ------------------------------------------------------------
 // Frame codec (ABCD bus).
