@@ -21,7 +21,7 @@ void BusJsonlComponent::setup() {
     return;
   }
   ESP_LOGI(TAG, "JSONL bus stream ready (queue %u lines / %u bytes, %s timestamps)",
-           (unsigned) MAX_QUEUED_LINES, (unsigned) MAX_QUEUED_BYTES,
+           (unsigned) LineQueue::MAX_LINES, (unsigned) LineQueue::MAX_BYTES,
            epoch_provider_ ? "ISO8601" : "boot-ms");
 }
 
@@ -102,15 +102,7 @@ void BusJsonlComponent::offer_frame(uint32_t ms, uint8_t src, uint8_t dst, uint8
   buf[pos++] = '}';
   // '\n' terminates the JSONL line; plain LF (not CRLF) for jsonl tooling.
 
-  // Make room: drop oldest lines until the new one fits both caps.
-  while (!queue_.empty() &&
-         (queue_.size() >= MAX_QUEUED_LINES || queued_bytes_ + pos > MAX_QUEUED_BYTES)) {
-    queued_bytes_ -= queue_.front().size();
-    queue_.pop_front();
-    dropped_lines_++;
-  }
-  queue_.emplace_back(buf, pos);
-  queued_bytes_ += pos;
+  dropped_lines_ += queue_.push(buf, pos);
 
   if (dropped_lines_ > 0 && millis() - last_drop_log_ms_ > 60000) {
     ESP_LOGW(TAG, "queue overflow: %u lines dropped total (drain slower than dispatch)",
@@ -138,14 +130,10 @@ void BusJsonlComponent::loop() {
     }
   }
 
-  if (queue_.empty())
+  if (!queue_.drain_one([this](const uint8_t *data, size_t size) { write_array(data, size); }))
     return;
-  const std::string &line = queue_.front();
-  write_array(reinterpret_cast<const uint8_t *> (line.data()), line.size());
   static const uint8_t NEWLINE[] = {'\n'};
   write_array(NEWLINE, 1);
-  queued_bytes_ -= line.size();
-  queue_.pop_front();
 }
 
 }  // namespace bus_jsonl

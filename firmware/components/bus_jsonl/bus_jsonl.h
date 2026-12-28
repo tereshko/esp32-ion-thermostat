@@ -3,12 +3,11 @@
 #include "esphome/core/component.h"
 #include "esphome/components/uart/uart.h"
 #include "esphome/components/infinitesp/infinitesp.h"
+#include "line_queue.h"
 
 #include <cstdint>
 #include <ctime>
-#include <deque>
 #include <functional>
-#include <string>
 
 namespace esphome {
 namespace bus_jsonl {
@@ -61,14 +60,11 @@ class BusJsonlComponent : public Component, public uart::UARTDevice,
   // Burst absorber between dispatch and the loop() drain. Caps are counts
   // AND bytes; overflow drops the oldest lines (a live stream should show
   // recent activity) with a counter and a throttled warning.
-  static const size_t MAX_QUEUED_LINES = 48;
-  static const size_t MAX_QUEUED_BYTES = 8192;
   // Largest non-dropped register observed is 3B03 at 150 bytes -> 300 hex
   // chars plus the ~85-char header with an ISO timestamp. Oversize payloads
   // degrade to "data":null. (Named LINE_BUF_MAX: LINE_MAX is a libc macro.)
   static const size_t LINE_BUF_MAX = 640;
-  std::deque<std::string> queue_;
-  size_t queued_bytes_{0};
+  LineQueue queue_;
   uint32_t dropped_lines_{0};
   uint32_t last_drop_log_ms_{0};
 
