@@ -21,7 +21,7 @@ void BusJsonlComponent::setup() {
     return;
   }
   ESP_LOGI(TAG, "JSONL bus stream ready (queue %u lines / %u bytes, %s timestamps)",
-           (unsigned) LineQueue::MAX_LINES, (unsigned) LineQueue::MAX_BYTES,
+           (unsigned) NodeLineQueue::MAX_LINES, (unsigned) NodeLineQueue::MAX_BYTES,
            epoch_provider_ ? "ISO8601" : "boot-ms");
 }
 
@@ -130,10 +130,17 @@ void BusJsonlComponent::loop() {
     }
   }
 
-  if (!queue_.drain_one([this](const uint8_t *data, size_t size) { write_array(data, size); }))
+  // One write per line, newline included: the TCP server accepts or drops
+  // each write as a whole, so a slow client never gets a partial line.
+  uint8_t line[LINE_BUF_MAX + 1];
+  size_t length = 0;
+  if (!queue_.drain_one([&](const uint8_t *data, size_t size) {
+        std::memcpy(line + length, data, size);
+        length += size;
+      }))
     return;
-  static const uint8_t NEWLINE[] = {'\n'};
-  write_array(NEWLINE, 1);
+  line[length++] = '\n';
+  write_array(line, length);
 }
 
 }  // namespace bus_jsonl

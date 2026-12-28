@@ -36,6 +36,12 @@ void SamAsciiComponent::loop() {
 
   const uint32_t now = millis();
 
+  if (report_active_) {
+    last_activity_time_ = now;
+    report_step_();
+    return;
+  }
+
   // Drain diagnostic engine events (SCAN? results, REG?/REG! completions)
   // whether or not input arrived this pass.
   diag_drain_();
@@ -96,6 +102,8 @@ void SamAsciiComponent::loop() {
         process_line_(line_buf_);
       }
       line_buf_.clear();
+      if (report_active_)
+        return;
       continue;
     }
 
@@ -230,6 +238,25 @@ bool SamAsciiComponent::parse_clock_value_(const std::string &val, uint8_t &week
   return true;
 }
 
+void SamAsciiComponent::report_step_() {
+  auto write_cb = [](const uint8_t *data, size_t len, void *ctx) {
+    auto *self = static_cast<SamAsciiComponent *>(ctx);
+    self->write_array(data, len);
+    self->report_progress_ms_ = millis();
+  };
+  // parent_ is the hub here; the UART is the base class member.
+  const size_t room = uart::UARTDevice::parent_->available_for_write();
+  if (room > REPORT_TX_RESERVE &&
+      parent_->stream_bus_report_(report_cursor_, room - REPORT_TX_RESERVE, write_cb, this)) {
+    flush();
+    report_active_ = false;
+  } else if (millis() - report_progress_ms_ > REPORT_STALL_MS) {
+    ESP_LOGW(TAG, "REPORT stopped: the client is not reading");
+    write_str("\r\n");  // keep the next reply off the unfinished line
+    report_active_ = false;
+  }
+}
+
 void SamAsciiComponent::process_line_(const std::string &line) {
   ESP_LOGD(TAG, "RX: '%s'", line.c_str());
 
@@ -263,12 +290,10 @@ void SamAsciiComponent::process_line_(const std::string &line) {
 
   // REPORT? streams full JSON bus diagnostic (works even when bus offline)
   if (cmd.find("REPORT") != std::string::npos) {
-    auto write_cb = [](const uint8_t *data, size_t len, void *ctx) {
-      auto *self = static_cast<SamAsciiComponent *>(ctx);
-      self->write_array(data, len);
-    };
-    parent_->stream_bus_report_(write_cb, this);
-    flush();
+    report_active_ = true;
+    report_cursor_ = {};
+    report_progress_ms_ = millis();
+    report_step_();
     return;
   }
 

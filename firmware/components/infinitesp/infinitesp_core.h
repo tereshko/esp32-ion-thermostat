@@ -34,7 +34,7 @@ namespace infinitesp_core {
 // text sensor and prints it in the boot log, so the build the
 // live node runs is visible in HA. Pinned by
 // tests/test_node_version.cpp.
-inline constexpr int kNodeFwVersion = 65;
+inline constexpr int kNodeFwVersion = 67;
 
 // ------------------------------------------------------------
 // Frame codec (ABCD bus).
@@ -48,6 +48,7 @@ inline constexpr int kNodeFwVersion = 65;
 constexpr size_t kFrameHeaderSize = 8;
 constexpr size_t kFrameCrcSize = 2;
 constexpr size_t kFrameMinSize = kFrameHeaderSize + kFrameCrcSize;  // 10
+constexpr size_t kFrameMaxSize = kFrameMinSize + UINT8_MAX;           // 265
 
 inline uint16_t bus_crc16(const uint8_t *data, size_t len) {
   uint16_t crc = 0x0000;
@@ -69,26 +70,32 @@ struct BusFrame {
   uint8_t ext{0};
   uint8_t func{0};
   std::vector<uint8_t> payload;
+
+  // The wire length is a single byte. Reserve once at setup and reuse
+  // the allocation across short, long and empty frames.
+  void reserve_payload() { payload.reserve(UINT8_MAX); }
 };
 
-// Build a complete wire frame exactly as transmit_frame_ does:
-// pid and ext are always 0x00 on transmit.
+// Write a complete wire frame into out, which must hold
+// kFrameMinSize + len bytes. Returns the frame size. pid and ext are
+// always 0x00 on transmit.
+inline size_t build_frame_into(uint8_t *out, uint8_t dst, uint8_t dst_bus, uint8_t src, uint8_t src_bus,
+                               uint8_t func, const uint8_t *payload, size_t len) {
+  const uint8_t header[kFrameHeaderSize] = {dst, dst_bus, src, src_bus, (uint8_t) len, 0x00, 0x00, func};
+  std::copy_n(header, kFrameHeaderSize, out);
+  std::copy_n(payload, len, out + kFrameHeaderSize);
+  const size_t body = kFrameHeaderSize + len;
+  const uint16_t crc = bus_crc16(out, body);
+  out[body] = (uint8_t) (crc & 0xFF);
+  out[body + 1] = (uint8_t) ((crc >> 8) & 0xFF);
+  return body + kFrameCrcSize;
+}
+
+// Build a complete wire frame exactly as transmit_frame_ does.
 inline std::vector<uint8_t> build_frame(uint8_t dst, uint8_t dst_bus, uint8_t src, uint8_t src_bus,
                                         uint8_t func, const std::vector<uint8_t> &payload) {
-  std::vector<uint8_t> frame;
-  frame.reserve(kFrameHeaderSize + payload.size() + kFrameCrcSize);
-  frame.push_back(dst);
-  frame.push_back(dst_bus);
-  frame.push_back(src);
-  frame.push_back(src_bus);
-  frame.push_back((uint8_t) payload.size());
-  frame.push_back(0x00);  // pid
-  frame.push_back(0x00);  // ext
-  frame.push_back(func);
-  frame.insert(frame.end(), payload.begin(), payload.end());
-  uint16_t crc = bus_crc16(frame.data(), frame.size());
-  frame.push_back((uint8_t) (crc & 0xFF));
-  frame.push_back((uint8_t) ((crc >> 8) & 0xFF));
+  std::vector<uint8_t> frame(kFrameMinSize + payload.size());
+  build_frame_into(frame.data(), dst, dst_bus, src, src_bus, func, payload.data(), payload.size());
   return frame;
 }
 

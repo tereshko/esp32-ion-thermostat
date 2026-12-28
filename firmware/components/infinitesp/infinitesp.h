@@ -19,6 +19,7 @@
 #include <string>
 #include <map>
 #include <set>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -33,6 +34,7 @@
 // `steering` / `InfinitESP` log lines, replayed by dump_log_ring().
 // Pure C++, pinned by tests/test_log_ring.cpp (see log_ring.h).
 #include "log_ring.h"
+#include "write_capture.h"
 
 namespace esphome {
 namespace sensor {
@@ -541,18 +543,7 @@ static const uint8_t FRAME_CRC_SIZE = 2;
 static const uint16_t FRAME_MIN_SIZE = 10;
 static const uint16_t FRAME_MAX_SIZE = 266;
 
-struct InfinitESPFrame {
-  uint8_t dst;
-  uint8_t dst_bus;
-  uint8_t src;
-  uint8_t src_bus;
-  uint8_t length;
-  uint8_t pid;
-  uint8_t ext;
-  uint8_t func;
-  std::vector<uint8_t> payload;
-  uint16_t checksum;
-};
+using InfinitESPFrame = infinitesp_core::BusFrame;
 
 // Extract a null-terminated C string from a byte vector at the given offset
 static inline std::string extract_cstr(const std::vector<uint8_t> &data, size_t offset) {
@@ -1284,8 +1275,20 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // plus hold_minutes. Returns empty string if the bus clock isn't available yet.
   std::string format_hold_end(uint16_t hold_minutes) const;
 
-  // Bus diagnostic report — streams directly via callback (no heap allocation)
-  void stream_bus_report_(void (*write_fn)(const uint8_t *, size_t, void *), void *ctx);
+  // Where a REPORT? in progress continues. Start each report with a new one.
+  struct BusReportCursor {
+    // Room one call needs to make progress: the longest row (a 255-byte
+    // register in hex) plus every section header.
+    static constexpr size_t ROW_MAX = 768;
+    uint8_t section{0};
+    uint16_t row{0};
+    bool opened{false};
+    uint32_t next_write{0};  // sequence number, as the write ring may roll meanwhile
+  };
+  // Bus diagnostic report — streams directly via callback (no heap allocation).
+  // Writes up to `room` bytes and returns true when the report is complete.
+  bool stream_bus_report_(BusReportCursor &cursor, size_t room,
+                          void (*write_fn)(const uint8_t *, size_t, void *), void *ctx);
   // Direct register manipulation (used by button platform for virtual registers).
   // from_response == false is a write-through update: the data is stored (the
   // next read-modify-write builds on it) but the freshness stamp
@@ -1692,8 +1695,10 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   void handle_passive_frame_();
 
   void transmit_frame_(uint8_t dst, uint8_t dst_bus, uint8_t src, uint8_t src_bus, uint8_t func,
-                       const std::vector<uint8_t> &payload);
-  void send_frame_(uint8_t dst, uint8_t dst_bus, uint8_t func, const std::vector<uint8_t> &payload);
+                       std::span<const uint8_t> payload);
+  void send_frame_(uint8_t dst, uint8_t dst_bus, uint8_t func, std::span<const uint8_t> payload);
+  // FUNC_READ for one register, sent as src.
+  void send_read_(uint8_t dst, uint8_t src, uint16_t reg_key);
   // Queue a WRITE frame for transmission from loop(). Entries drain FIFO,
   // bus-idle gated, with up to WRITE_ATTEMPTS sends per frame. Callers write
   // idempotent values (setpoints/fan/mode/holds). A 3B03 write also echoes the cached
@@ -1707,7 +1712,7 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // (InfinitESPClimate) so a retry always lands inside the newest change's
   // overlay window and cannot cause UI snapback.
   void send_write_frame_(uint8_t dst, uint8_t dst_bus, const std::vector<uint8_t> &payload);
-  void send_reply_(uint8_t dst, uint8_t dst_bus, uint8_t src, uint8_t src_bus, const std::vector<uint8_t> &payload);
+  void send_reply_(uint8_t dst, uint8_t dst_bus, uint8_t src, uint8_t src_bus, std::span<const uint8_t> payload);
   void send_exception_(uint8_t dst, uint8_t dst_bus, uint8_t src, uint8_t src_bus, uint8_t table, uint8_t row, uint8_t code);
 
   void handle_read_request_();
@@ -1787,17 +1792,10 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   time::RealTimeClock *time_source_{nullptr};  // TIME!NOW source; null = refuse (see set_time_source)
   std::string last_clock_sync_result_{"never"};  // last sync_clock_from_source() outcome
   void log_traffic_(uint8_t src, uint8_t dst, uint8_t func, uint16_t reg_key,
-                     const std::vector<uint8_t> &payload);
+                     std::span<const uint8_t> payload);
 
   // Recent write frame capture (for protocol reverse engineering via REPORT)
-  static const size_t WRITE_CAPTURE_MAX = 32;
-  struct WriteCapture {
-    uint8_t src;
-    uint8_t dst;
-    uint16_t reg_key;
-    std::vector<uint8_t> payload;
-  };
-  std::deque<WriteCapture> write_captures_;
+  WriteCaptureRing write_captures_;
 
   // Hold-command audit ring (Q13: the 2026-10-27 spontaneous hold-cancel
   // had no log listener attached, so its caller went unidentified). Every
@@ -1872,6 +1870,11 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
 
   std::vector<uint8_t> rx_buffer_;
   InfinitESPFrame current_frame_;
+  // One frame is dispatched at a time on the main loop. Cache entries
+  // copy their own bytes and never retain a pointer to this scratch row.
+  std::vector<uint8_t> reply_data_;
+  // transmit_frame_ builds every outgoing frame here.
+  uint8_t tx_frame_[infinitesp_core::kFrameMaxSize];
   std::vector<InfinitESPEntity *> entities_;
   text_sensor::TextSensor *version_text_sensor_{nullptr};
   bool version_published_{false};
@@ -1960,6 +1963,7 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
     uint8_t dest;
     uint16_t reg_key;
   };
+  static const size_t PENDING_POLLS_RESERVE = 16;
   std::vector<PendingPoll> pending_polls_;
 
   // --- Diagnostic workbench state (SCAN? / REG? / REG!) ---

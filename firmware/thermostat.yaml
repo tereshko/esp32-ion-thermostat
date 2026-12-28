@@ -385,15 +385,10 @@ globals:
     restore_value: false
     initial_value: '-1'
 
-# InfinitESP components: uart-link from git (TCP servers), the
-# rest local from the components/ folder (hardened copy).
+# All components are local, from the components/ folder (hardened
+# copies). uart_tcp_server used to come from git; the local copy
+# fixes a memory leak on every client connect, see its README.md.
 external_components:
-  - source:
-      type: git
-      url: https://github.com/nebulous/esphome-uart-link
-      # Pinned (A2): the commit our builds use (repo HEAD as of
-      # 2026-12-07; the project publishes no tags). Bump deliberately.
-      ref: 9c45e71b2f80982463045a089f944617f835a49b
   - source:
       type: local
       path: components
@@ -420,6 +415,8 @@ uart_tcp_server:
     max_clients: 4
     client_mode: fanout
     idle_timeout: 300s
+    rx_buffer_size: 512
+    tx_buffer_size: 2048
   # Bus capture stream (scrubbed: credential frames 4608-460C dropped,
   # equipment serials masked to their WWYY date prefixes), port 2373.
   - id: jsonl_uart
@@ -427,7 +424,7 @@ uart_tcp_server:
     max_clients: 4
     client_mode: fanout
     idle_timeout: 300s
-    rx_buffer_size: 1024
+    rx_buffer_size: 256  # output-only stream; input is discarded
     tx_buffer_size: 2048
 
 sam_ascii:
@@ -462,6 +459,21 @@ infinitesp:
 
 # --- BLE: Xiaomi LYWSD03MMC with ATC firmware ---
 esp32_ble_tracker:
+  on_scan_end:
+    - lambda: 'id(node_heap).snapshot("BLE scan end");'
+
+# Memory that ordinary allocations can use. The debug sensors below
+# also count spare IRAM and read about 20 KB higher.
+heap_watch:
+  id: node_heap
+  usable_free:
+    name: "Node Usable Heap Free"
+  usable_minimum:
+    name: "Node Usable Heap Minimum"
+  usable_largest_block:
+    name: "Node Usable Heap Largest Block"
+  failed_allocation:
+    name: "Node Last Failed Allocation"
 
 sensor:
   - platform: debug
