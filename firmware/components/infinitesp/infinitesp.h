@@ -30,10 +30,8 @@
 // ESPHome shell over it — do not re-implement core logic here.
 #include "infinitesp_core.h"
 
-// Recent-log ring (R7): fixed-capacity RAM store for the last 100
-// `steering` / `InfinitESP` log lines, replayed by dump_log_ring().
-// Pure C++, pinned by tests/test_log_ring.cpp (see log_ring.h).
-#include "log_ring.h"
+#include "register_cache.h"
+#include "traffic_table.h"
 #include "write_capture.h"
 
 namespace esphome {
@@ -1013,14 +1011,6 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   bool sync_clock_from_source(std::string &detail);
   const std::string &get_last_clock_sync_result() const { return last_clock_sync_result_; }
 
-  // Log ring (R7, 2026-12-15): replay the kept log lines to the
-  // ESPHome log, oldest first, for the HA "Dump Log" button — the
-  // 2026-12-12 03:47 no-heat could not be diagnosed because the
-  // lines were gone by morning. The dump's own tag ("log_ring") is
-  // deliberately NOT a captured tag, so the dump never feeds itself.
-  // Pressing the button when the ring is empty prints that fact.
-  void dump_log_ring();
-
   // --- Vacation (SAM 3B04) domain methods ---
   // Each setter updates the vacation_* member (the source of truth for entity
   // and sam_ascii reads) AND pushes a SAM.0x3B04 change-frame to the thermostat
@@ -1292,7 +1282,7 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   // Direct register manipulation (used by button platform for virtual registers).
   // from_response == false is a write-through update: the data is stored (the
   // next read-modify-write builds on it) but the freshness stamp
-  // (register_last_ms_) is NOT advanced — only data that arrived in a real
+  // (CachedRegister::last_ms) is NOT advanced — only data that arrived in a real
   // bus frame proves the wall holds these bytes.
   void store_register_(uint8_t addr, uint16_t key, const std::vector<uint8_t> &data,
                        bool from_response = true);
@@ -1771,22 +1761,7 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
 
   // Bus traffic capture for diagnostics / protocol reverse engineering:
   // per-(src,dst,func,reg) frame counts for REPORT?.
-  struct TrafficEntry {
-    uint32_t count{0};
-  };
-  // Cap on distinct keys so a noisy or hostile bus cannot grow the map without bound.
-  static constexpr size_t TRAFFIC_LOG_MAX = 256;
-  struct TrafficKey {
-    uint8_t src, dst, func;
-    uint16_t reg_key;
-    bool operator<(const TrafficKey &o) const {
-      if (src != o.src) return src < o.src;
-      if (dst != o.dst) return dst < o.dst;
-      if (func != o.func) return func < o.func;
-      return reg_key < o.reg_key;
-    }
-  };
-  std::map<TrafficKey, TrafficEntry> traffic_log_;
+  TrafficTable traffic_log_;
   // Optional bus_jsonl stream sink (set_bus_jsonl).
   BusFrameSink *frame_sink_{nullptr};
   time::RealTimeClock *time_source_{nullptr};  // TIME!NOW source; null = refuse (see set_time_source)
@@ -1811,25 +1786,11 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
   };
   std::deque<HoldEvent> hold_events_;
 
-  // Recent-log ring (R7, 2026-12-15): the last 100 `steering` /
-  // `InfinitESP` log lines, RAM-only (12,008 bytes worst case, see
-  // log_ring.h). Kept so a silent steering exit can be read after
-  // the fact — the 2026-12-12 03:47 no-heat had no log left by
-  // morning. setup() feeds it from the logger callback; the HA
-  // "Dump Log" button replays it via dump_log_ring(). Lines logged
-  // before setup() runs are not captured.
-  infinitesp_core::LogRing log_ring_;
-  // Logger-callback sink for the ring: forwards wanted lines only.
-  // Runs inside the log call — never log from here (recursion) and
-  // never allocate; LogRing::push does neither.
-  void on_log_ring_(uint8_t level, const char *tag, const char *message, size_t message_len);
-
-  // Per-device register storage: address → (register_key → data)
-  std::map<uint8_t, std::map<uint16_t, std::vector<uint8_t>>> device_registers_;
-  // millis() stamp of the last store_register_() from a real bus frame per
-  // (addr, register_key), for freshness-gated sources (outdoor temperature
-  // repoint, issue #53). Write-through updates never advance this stamp.
-  std::map<uint8_t, std::map<uint16_t, uint64_t>> register_last_ms_;
+  // Per-device register storage. Each record carries the now64_() stamp of
+  // its last store_register_() from a real bus frame, for freshness-gated
+  // sources (outdoor temperature repoint, issue #53). Write-through updates
+  // never advance the stamp.
+  RegisterCache device_registers_;
 
   // Monotonic 64-bit clock over millis() (N6): the freshness stamps and
   // the thermostat reply stamp must not look young after a 49.7-day wrap.

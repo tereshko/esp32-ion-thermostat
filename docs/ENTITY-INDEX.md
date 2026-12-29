@@ -98,10 +98,6 @@ Entity ids the package expects on the node side (check at install):
   2026-12-16) and
   `sensor.korridor_diy_thermostat_node_firmware_version` (state
   `node-fw build 47`, 2026-12-16).
-- Buttons (diagnostic): "Dump Log"
-  (`button.diy_thermostat_dump_log`, R7) — replays the last ~100
-  `steering` / `InfinitESP` log lines from the RAM ring buffer
-  to the ESPHome log, oldest first.
 - Hub-spawned telemetry (defined by the `infinitesp` component, not
   the YAML): furnace/ODU registers — blower RPM, airflow, stages,
   runtimes, ODU temperatures/pressures — and accessory-life sensors.

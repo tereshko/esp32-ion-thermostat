@@ -21,9 +21,3 @@ psram:
   mode: octal
   speed: 80MHz
   ignore_not_found: false
-
-# HA, the NAS collector and one diagnostic client. Disconnect a stalled
-# client sooner instead of retaining its outgoing messages in memory.
-api:
-  max_connections: 3
-  max_send_queue: 4

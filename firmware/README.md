@@ -49,7 +49,12 @@ The S3 profile requires PSRAM. ESP-IDF prefers external memory for
 ordinary allocations above 128 bytes, reserves 32 KiB of internal memory
 for internal-only requests and prefers PSRAM for the TCP queues. The API
 allows three clients and a send queue of four messages per connection.
-This limit does not cap the API's separate deferred batch.
+This limit does not cap the API’s separate deferred batch.
+
+Build 69 uses INFO logging and limits JSONL capture to two TCP clients.
+The NAS collector reads firmware logs on API port 6053 and bus frames
+on port 2373. With the local Dump Log ring removed, a collector outage
+leaves a gap in the firmware log.
 
 ## Operating contract (do not relax)
 

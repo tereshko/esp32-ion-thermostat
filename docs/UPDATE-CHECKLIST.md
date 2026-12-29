@@ -65,10 +65,6 @@ refresh the ESPHome device. Verify these seven settings after discovery. Build 6
 - `text_sensor.korridor_diy_thermostat_steering_status` (R1) —
   why the nursery law did / did not move the manual pair on the
   last 5 s tick
-- `button.korridor_diy_thermostat_dump_log` (R7) — replays the
-  last ~100 `steering` / `InfinitESP` log lines to the ESPHome
-  log
-
 Check they exist: Settings → Devices & Services → ESPHome →
 DIY Thermostat → entities. The IDs above are the expected live IDs
 (`korridor_` prefix, current slugify suffix) — they were not yet
@@ -96,8 +92,10 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
 ## 4. Verify after flashing
 
 1. **Version:** `sensor.korridor_diy_thermostat_node_firmware_version`
-   reads `node-fw build 68`. If it reads an older build, the flash
+   reads `node-fw build 69`. If it reads an older build, the flash
    did not land — do not trust the new entities yet.
+   Remove the obsolete Dump Log card from any saved HA dashboard.
+   Verify that the NAS receives firmware.jsonl and bus.jsonl.
    Check the ESPHome API log stream and the four Node Heap / Loop Time
    diagnostics. After a panic, capture the `esp32.crash` report before
    the next reboot and decode its addresses against the ELF of that exact build.
@@ -128,8 +126,9 @@ New cards in this update: "Включение (сдвиг)" and "Выключе�
    console: it shows the reason on the last tick (`ok` / `off` /
    `BLE stale N s` / `BLE out of range` / `clock unsynced` / `NaN` /
    `row cache stale` / `write refused`). If the reason is not
-   enough, press "Dump Log" and read the replayed ring in the
-   ESPHome log.
+   enough, check the NAS daily firmware.jsonl for the steering and
+   InfinitESP messages at the time of the event. Build 69 removes the
+   local log ring. A disconnected collector leaves a gap in the log.
 6. **Steering status values:** with steering on and a fresh Room 1
    reading, the status reads `ok` while the law is driving, and
    `off` with steering off. Turn steering off and on — the boot

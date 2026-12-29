@@ -3,10 +3,6 @@
 #include "esphome/components/sensor/sensor.h"
 #include "esphome/components/time/real_time_clock.h"
 #include "esphome/components/binary_sensor/binary_sensor.h"
-#ifdef USE_LOGGER
-#include "esphome/components/logger/logger.h"
-#endif
-
 #include <algorithm>
 #include <array>
 #include <cinttypes>
@@ -134,20 +130,6 @@ static const uint8_t WRITE_ATTEMPTS = 3;
 static const uint32_t MODE_ADOPT_VERIFY_MS = 10000;
 
 void InfinitESPComponent::setup() {
-  // Log ring (R7, 2026-12-15): capture the recent `steering` /
-  // `InfinitESP` log lines into the RAM ring so the HA "Dump Log"
-  // button can replay them after the fact. Registered first so the
-  // version lines below are already captured. The callback only
-  // has its own listener slot reserved in __init__.py. The API
-  // needs a separate slot for the ESP32 crash report and live logs.
-#ifdef USE_LOGGER
-  if (logger::global_logger != nullptr) {
-    logger::global_logger->add_log_callback(
-        this, [](void *self, uint8_t level, const char *tag, const char *message, size_t message_len) {
-          static_cast<InfinitESPComponent *>(self)->on_log_ring_(level, tag, message, message_len);
-        });
-  }
-#endif
   ESP_LOGI("InfinitESP", "InfinitESP v%s build %s %s", INFINITESP_VERSION, __DATE__, __TIME__);
   ESP_LOGI("InfinitESP", "SAM Address=0x%02X", sam_address_);
   if (zc_enabled())
@@ -229,41 +211,6 @@ void InfinitESPComponent::setup() {
              status_light_->get_name().c_str(), status_light_has_rgb_ ? "yes" : "no");
   }
 #endif
-}
-
-void InfinitESPComponent::on_log_ring_(uint8_t level, const char *tag, const char *message,
-                                      size_t message_len) {
-  // Runs inside the logger's log call: never log from here (it would
-  // recurse into this same callback) and never allocate. The tag
-  // filter lives in LogRing::push, so nothing here can forget it; the
-  // level gate keeps per-frame DEBUG chatter from evicting steering lines.
-  if (!infinitesp_core::log_ring_wants_level(level))
-    return;
-  log_ring_.push(level, tag, message, message_len);
-}
-
-void InfinitESPComponent::dump_log_ring() {
-  // R7: the dump is the whole point of the ring — the 2026-12-12
-  // 03:47 no-heat incident could not be diagnosed because the log
-  // lines that explain a silent steering exit were gone by morning.
-  // Pressing the HA "Dump Log" button replays the ring to the
-  // console, oldest first, so the lines can be copied out. The
-  // dump's own lines carry tag "log_ring", which the ring does not
-  // capture, so the dump never feeds itself. A push landing
-  // mid-dump (a log line from another task) can at worst duplicate
-  // or skip one line — see LogRing::oldest — never corrupt memory.
-  const size_t n = log_ring_.size();
-  ESP_LOGI("log_ring", "--- log dump: %u of last %u steering/InfinitESP lines, oldest first ---",
-           (unsigned) n, (unsigned) infinitesp_core::kLogRingCapacity);
-  if (n == 0) {
-    ESP_LOGI("log_ring", "(ring empty — nothing captured since boot; lines before setup are not kept)");
-  }
-  for (size_t i = 0; i < n; i++) {
-    const char *line = log_ring_.oldest(i);
-    if (line != nullptr)
-      ESP_LOGI("log_ring", "%s", line);
-  }
-  ESP_LOGI("log_ring", "--- end of log dump ---");
 }
 
 void InfinitESPComponent::loop() {
@@ -608,7 +555,7 @@ void InfinitESPComponent::loop() {
     }
     if (n_cand > 0) {
       uint16_t sreg_key = cand[slow_poll_index_++ % n_cand];
-      ESP_LOGI("InfinitESP", "SLOW POLL thermostat for %04X", sreg_key);
+      ESP_LOGD("InfinitESP", "SLOW POLL thermostat for %04X", sreg_key);
 
       PendingPoll spp;
       spp.sent_ms = millis();
@@ -1141,8 +1088,8 @@ void InfinitESPComponent::handle_passive_frame_() {
       uint8_t table = current_frame_.payload[1];
       uint8_t row = current_frame_.payload[2];
       uint16_t zc_key = (table << 8) | row;
-      std::vector<uint8_t> zc_data(current_frame_.payload.begin() + 3,
-                                    current_frame_.payload.end());
+      reply_data_.assign(current_frame_.payload.begin() + 3, current_frame_.payload.end());
+      const auto &zc_data = reply_data_;
       uint8_t zc_src = current_frame_.src;  // 0x60 or 0x61
       store_register_(zc_src, zc_key, zc_data);
       ESP_LOGD("InfinitESP", "ZC %02X %04X reply captured (%u bytes)", zc_src, zc_key,
@@ -1159,8 +1106,8 @@ void InfinitESPComponent::handle_passive_frame_() {
       uint8_t table = current_frame_.payload[1];
       uint8_t row = current_frame_.payload[2];
       uint16_t nim_key = (table << 8) | row;
-      std::vector<uint8_t> nim_data(current_frame_.payload.begin() + 3,
-                                     current_frame_.payload.end());
+      reply_data_.assign(current_frame_.payload.begin() + 3, current_frame_.payload.end());
+      const auto &nim_data = reply_data_;
       observe_nim_frame_(current_frame_.src, nim_key, nim_data);
     }
   }
@@ -1190,8 +1137,8 @@ void InfinitESPComponent::handle_passive_frame_() {
     // remain uncaptured — same reply-key conflict class, no consumer yet.
     if (is_idu_addr_(current_frame_.dst) && current_frame_.src == ADDR_THERMOSTAT &&
         reg_key == REG_IDU_AIRFLOW_CMD && current_frame_.payload.size() > 3 + 6) {
-      std::vector<uint8_t> idu_data(current_frame_.payload.begin() + 3,
-                                    current_frame_.payload.end());
+      reply_data_.assign(current_frame_.payload.begin() + 3, current_frame_.payload.end());
+      const auto &idu_data = reply_data_;
       store_register_(current_frame_.dst, reg_key, idu_data);
       notify_entities_(current_frame_.dst, reg_key);
     }
@@ -1216,8 +1163,8 @@ void InfinitESPComponent::handle_passive_frame_() {
     if (!zc_enabled() && (current_frame_.dst >> 4) == CLASS_ZONE_CTRL &&
         reg_key == REG_ZC_DAMPER_CMD) {
       if (current_frame_.payload.size() > 3) {
-        std::vector<uint8_t> damper(current_frame_.payload.begin() + 3,
-                                     current_frame_.payload.end());
+        reply_data_.assign(current_frame_.payload.begin() + 3, current_frame_.payload.end());
+        const auto &damper = reply_data_;
         uint8_t zc_dst = current_frame_.dst;  // 0x60 or 0x61
         store_register_(zc_dst, REG_ZC_DAMPER_CMD, damper);
         ESP_LOGD("InfinitESP", "ZC %02X damper cmd (0308) captured (%u bytes)",
@@ -1236,8 +1183,8 @@ void InfinitESPComponent::handle_passive_frame_() {
       uint8_t nim_table = current_frame_.payload[1];
       uint8_t nim_row = current_frame_.payload[2];
       uint16_t nim_key = (nim_table << 8) | nim_row;
-      std::vector<uint8_t> nim_data(current_frame_.payload.begin() + 3,
-                                     current_frame_.payload.end());
+      reply_data_.assign(current_frame_.payload.begin() + 3, current_frame_.payload.end());
+      const auto &nim_data = reply_data_;
       observe_nim_frame_(current_frame_.dst, nim_key, nim_data);
     }
 
@@ -1271,7 +1218,8 @@ void InfinitESPComponent::handle_passive_frame_() {
     // board out of the register store's ODU namespace).
     if (is_odu_addr_(current_frame_.dst) && current_frame_.src == ADDR_THERMOSTAT &&
         current_frame_.payload.size() > 3) {
-      std::vector<uint8_t> odu_data(current_frame_.payload.begin() + 3, current_frame_.payload.end());
+      reply_data_.assign(current_frame_.payload.begin() + 3, current_frame_.payload.end());
+      const auto &odu_data = reply_data_;
       if (reg_key == REG_ODU_3E_STAGE) {
         ESP_LOGD("InfinitESP", "ODU 3E02 write seen (stage cmd, not stored): %02X",
                  odu_data.empty() ? 0 : odu_data[0]);
@@ -1481,8 +1429,8 @@ void InfinitESPComponent::handle_write_request_() {
              reg_key, current_frame_.src, (int) current_frame_.payload.size() - 3);
 
     if (current_frame_.payload.size() > 3 && reg_key != REG_DEVICE_INFO) {
-      std::vector<uint8_t> data(current_frame_.payload.begin() + 3,
-                                 current_frame_.payload.end());
+      reply_data_.assign(current_frame_.payload.begin() + 3, current_frame_.payload.end());
+      const auto &data = reply_data_;
       store_register_(dest, reg_key, data);
 
       if (reg_key == REG_NIM_DEMAND) {
@@ -1505,8 +1453,8 @@ void InfinitESPComponent::handle_write_request_() {
     // Store the full payload and mirror to 0319 for the thermostat's duct-eval.
     if (reg_key == REG_ZC_DAMPER_CMD) {
       if (current_frame_.payload.size() > 3) {
-        std::vector<uint8_t> damper(current_frame_.payload.begin() + 3,
-                                     current_frame_.payload.end());
+        reply_data_.assign(current_frame_.payload.begin() + 3, current_frame_.payload.end());
+        const auto &damper = reply_data_;
         store_register_(dest, REG_ZC_DAMPER_CMD, damper);
 
         // Mirror damper positions to 0319 (no delay)
@@ -1893,7 +1841,7 @@ bool InfinitESPComponent::pending_guarded_poll_(uint16_t reg) const {
 void InfinitESPComponent::poll_thermostat_() {
   const auto &reg = POLL_REGS[poll_index_ % POLL_REG_COUNT];
   uint16_t reg_key = (reg[0] << 8) | reg[1];
-  ESP_LOGI("InfinitESP", "POLL thermostat for %02X%02X (pending=%zu)", reg[0], reg[1], pending_polls_.size());
+  ESP_LOGD("InfinitESP", "POLL thermostat for %02X%02X (pending=%zu)", reg[0], reg[1], pending_polls_.size());
 
   // Register the pending poll before sending (so reply matching works)
   PendingPoll pp;
@@ -1943,7 +1891,7 @@ void InfinitESPComponent::poll_odu_slow_() {
     uint16_t reg = ODU_SLOW_POLL_REGS[slot % ODU_SLOW_POLL_REG_COUNT];
     if (poll_target_dropped_(addr, reg))
       continue;  // refused (FUNC 0x15) or unanswered (misses) earlier this session
-    ESP_LOGI("InfinitESP", "SLOW POLL ODU %02X for %04X", addr, reg);
+    ESP_LOGD("InfinitESP", "SLOW POLL ODU %02X for %04X", addr, reg);
     PendingPoll pp;
     pp.sent_ms = millis();
     pp.dest = addr;
@@ -2206,7 +2154,8 @@ void InfinitESPComponent::poll_metric_units_() {
 
 void InfinitESPComponent::store_register_(uint8_t addr, uint16_t key, const std::vector<uint8_t> &data,
                                           bool from_response) {
-  device_registers_[addr][key] = data;
+  CachedRegister &reg = device_registers_[addr][key];
+  reg.data = data;
   // Freshness is proof the wall holds these bytes, so only a store of data
   // that arrived in a real bus frame may stamp it. A write-through update
   // (from_response == false) refreshes the data — the next read-modify-write
@@ -2216,7 +2165,7 @@ void InfinitESPComponent::store_register_(uint8_t addr, uint16_t key, const std:
   // schedule instead of writing from an aging row forever. (The decision
   // itself is the pure core's: infinitesp_core::cache_stamp_on_store.)
   if (infinitesp_core::cache_stamp_on_store(from_response))
-    register_last_ms_[addr][key] = now64_();
+    reg.stamp(now64_());
 }
 
 void InfinitESPComponent::notify_entities_(uint8_t device_addr, uint16_t register_key) {
@@ -2318,25 +2267,15 @@ void InfinitESPComponent::drop_poll_target_(uint8_t dest, uint16_t reg, const ch
 }
 
 const std::vector<uint8_t> *InfinitESPComponent::get_register(uint8_t addr, uint16_t key) const {
-  auto dev_it = device_registers_.find(addr);
-  if (dev_it == device_registers_.end())
-    return nullptr;
-  auto reg_it = dev_it->second.find(key);
-  if (reg_it != dev_it->second.end())
-    return &reg_it->second;
-  return nullptr;
+  const CachedRegister *reg = find_register(device_registers_, addr, key);
+  return reg != nullptr ? &reg->data : nullptr;
 }
 
 bool InfinitESPComponent::register_fresh_(uint8_t addr, uint16_t key, uint32_t max_age_ms) const {
   // The age decision is the pure core's (infinitesp_core::cache_is_fresh);
-  // this shell only looks the stamp up.
-  auto dev_it = register_last_ms_.find(addr);
-  if (dev_it == register_last_ms_.end())
-    return infinitesp_core::cache_is_fresh(false, now64_(), (uint64_t) 0, max_age_ms);
-  auto reg_it = dev_it->second.find(key);
-  if (reg_it == dev_it->second.end())
-    return infinitesp_core::cache_is_fresh(false, now64_(), (uint64_t) 0, max_age_ms);
-  return infinitesp_core::cache_is_fresh(true, now64_(), reg_it->second, max_age_ms);
+  // this shell only looks the record up.
+  const CachedRegister *reg = find_register(device_registers_, addr, key);
+  return reg != nullptr && reg->fresh(now64_(), max_age_ms);
 }
 
 const std::vector<uint8_t> *InfinitESPComponent::freshest_register_(
@@ -2408,9 +2347,9 @@ bool InfinitESPComponent::idu_blower_commanded_() const {
     if (!is_idu_addr_(dev.first))
       continue;
     auto it = dev.second.find(REG_IDU_AIRFLOW_CMD);
-    if (it == dev.second.end() || it->second.size() < 6)
+    if (it == dev.second.end() || it->second.data.size() < 6)
       continue;
-    return (((uint16_t) it->second[4] << 8) | it->second[5]) != 0;
+    return (((uint16_t) it->second.data[4] << 8) | it->second.data[5]) != 0;
   }
   return false;
 }
@@ -2421,7 +2360,7 @@ const std::vector<uint8_t> *InfinitESPComponent::get_idu_register(uint16_t key) 
       continue;
     auto it = dev.second.find(key);
     if (it != dev.second.end())
-      return &it->second;
+      return &it->second.data;
   }
   return nullptr;
 }
@@ -2440,15 +2379,10 @@ bool InfinitESPComponent::idu_humidifier_call(bool &fresh) const {
     if (!is_idu_addr_(dev.first))
       continue;
     auto it = dev.second.find(REG_IDU_HUMID);
-    if (it != dev.second.end() && !it->second.empty() &&
-        register_fresh_(dev.first, REG_IDU_HUMID, IDU_HUMID_STALE_MS)) {
-      reply_call = it->second[0] != 0;
-      auto last_it = register_last_ms_.find(dev.first);
-      if (last_it != register_last_ms_.end()) {
-        auto ts_it = last_it->second.find(REG_IDU_HUMID);
-        if (ts_it != last_it->second.end())
-          reply_age = infinitesp_core::age_ms_sat(now64_(), ts_it->second);
-      }
+    if (it != dev.second.end() && !it->second.data.empty() &&
+        it->second.fresh(now64_(), IDU_HUMID_STALE_MS)) {
+      reply_call = it->second.data[0] != 0;
+      reply_age = it->second.age_ms(now64_());
       break;
     }
   }
@@ -2472,7 +2406,7 @@ const std::vector<uint8_t> *InfinitESPComponent::get_odu_register(uint16_t key) 
       continue;
     auto it = dev.second.find(key);
     if (it != dev.second.end())
-      return &it->second;
+      return &it->second.data;
   }
   return nullptr;
 }
@@ -3427,23 +3361,13 @@ int InfinitESPComponent::confirmed_system_mode() const {
 }
 
 uint32_t InfinitESPComponent::get_sysctrl_cache_age_ms() const {
-  auto dev_it = register_last_ms_.find(ADDR_THERMOSTAT);
-  if (dev_it == register_last_ms_.end())
-    return UINT32_MAX;
-  auto reg_it = dev_it->second.find(REG_TSTAT_SYSCTRL);
-  if (reg_it == dev_it->second.end())
-    return UINT32_MAX;
-  return infinitesp_core::age_ms_sat(now64_(), reg_it->second);
+  const CachedRegister *reg = find_register(device_registers_, ADDR_THERMOSTAT, REG_TSTAT_SYSCTRL);
+  return reg != nullptr ? reg->age_ms(now64_()) : UINT32_MAX;
 }
 
 uint32_t InfinitESPComponent::get_comfort_cache_age_ms() const {
-  auto dev_it = register_last_ms_.find(ADDR_THERMOSTAT);
-  if (dev_it == register_last_ms_.end())
-    return UINT32_MAX;
-  auto reg_it = dev_it->second.find(comfort_reg_for_zone(1));
-  if (reg_it == dev_it->second.end())
-    return UINT32_MAX;
-  return infinitesp_core::age_ms_sat(now64_(), reg_it->second);
+  const CachedRegister *reg = find_register(device_registers_, ADDR_THERMOSTAT, comfort_reg_for_zone(1));
+  return reg != nullptr ? reg->age_ms(now64_()) : UINT32_MAX;
 }
 
 // ============================================================
@@ -3733,11 +3657,11 @@ const char *InfinitESPComponent::heat_stop_status(bool heat_call, int park_heat,
                          comfort_readback_.reply_generation() != stop_reply_ &&
                          comfort_readback_.heat(4) == stop_heat_ && comfort_readback_.cool(4) == stop_cool_;
   bool fresh_status = false;
-  for (const auto &device : register_last_ms_) {
+  for (const auto &device : device_registers_) {
     if (!is_idu_addr_(device.first)) continue;
     const auto it = device.second.find(REG_IDU_STATUS);
-    if (it != device.second.end() && it->second > heat_stop_.started_ms &&
-        register_fresh_(device.first, REG_IDU_STATUS, EQUIP_STATE_MAX_AGE_MS))
+    if (it != device.second.end() && it->second.stamped && it->second.last_ms > heat_stop_.started_ms &&
+        it->second.fresh(now64_(), EQUIP_STATE_MAX_AGE_MS))
       fresh_status = true;
   }
   const bool warned = heat_stop_.warning;
@@ -4968,13 +4892,7 @@ static void redact_serial_(char *s) {
 void InfinitESPComponent::log_traffic_(uint8_t src, uint8_t dst, uint8_t func, uint16_t reg_key,
                                          std::span<const uint8_t> payload) {
   const uint32_t now_ms = millis();
-  TrafficKey key{src, dst, func, reg_key};
-  auto it = traffic_log_.find(key);
-  if (it != traffic_log_.end()) {
-    it->second.count++;
-  } else if (traffic_log_.size() < TRAFFIC_LOG_MAX) {
-    traffic_log_[key].count = 1;
-  }
+  traffic_log_.record(src, dst, func, reg_key);
   // At the cap, new (src,dst,func,reg) keys are not tracked in the REPORT
   // summary; known keys keep counting. The JSONL sink below is unaffected.
 
@@ -5170,8 +5088,8 @@ bool InfinitESPComponent::stream_bus_report_(BusReportCursor &cursor, size_t roo
         if (m == akv.second.end() || s == akv.second.end())
           continue;
         char model[17] = {}, serial[17] = {};
-        memcpy(model, m->second.data(), std::min((size_t) 16, m->second.size()));
-        memcpy(serial, s->second.data(), std::min((size_t) 16, s->second.size()));
+        memcpy(model, m->second.data.data(), std::min((size_t) 16, m->second.data.size()));
+        memcpy(serial, s->second.data.data(), std::min((size_t) 16, s->second.data.size()));
         for (int i = 15; i >= 0 && (model[i] == ' ' || model[i] == 0); i--) model[i] = 0;
         for (int i = 15; i >= 0 && (serial[i] == ' ' || serial[i] == 0); i--) serial[i] = 0;
         redact_serial_(serial);
@@ -5186,7 +5104,7 @@ bool InfinitESPComponent::stream_bus_report_(BusReportCursor &cursor, size_t roo
           return pause();
         continue;
       }
-      auto &d = it->second;
+      auto &d = it->second.data;
       char name[25] = {}, model[21] = {}, serial[25] = {};
       memcpy(name, d.data(), std::min((size_t)24, d.size()));
       if (d.size() > 64) memcpy(model, d.data()+64, std::min((size_t)20, d.size()-64));
@@ -5212,13 +5130,11 @@ bool InfinitESPComponent::stream_bus_report_(BusReportCursor &cursor, size_t roo
 
   // Traffic summary
   if (open(",\"traffic\":[")) {
-    for (auto &kv : traffic_log_) {
-      auto &key = kv.first;
-      auto &entry = kv.second;
-      const char *fn = key.func==FUNC_READ?"R":key.func==FUNC_REPLY?"P":key.func==FUNC_WRITE?"W":"E";
+    for (const auto &entry : traffic_log_) {
+      const char *fn = entry.func==FUNC_READ?"R":entry.func==FUNC_REPLY?"P":entry.func==FUNC_WRITE?"W":"E";
       if (!row([&]() {
             snprintf(buf, sizeof(buf), "\"%02X>%02X %s %04X x%u\"",
-                     key.src, key.dst, fn, key.reg_key, (unsigned)entry.count);
+                     entry.src, entry.dst, fn, entry.reg_key, (unsigned)entry.count);
             out.put(buf);
           }))
         return pause();
@@ -5328,19 +5244,20 @@ bool InfinitESPComponent::stream_bus_report_(BusReportCursor &cursor, size_t roo
       for (auto &rkv : akv.second) {
         if (register_is_dropped_(rkv.first))
           continue;
+        const auto &data = rkv.second.data;
         if (!row([&]() {
-              const uint8_t *hex_src = rkv.second.data();
-              size_t hex_len = rkv.second.size();
+              const uint8_t *hex_src = data.data();
+              size_t hex_len = data.size();
               uint8_t masked[UINT8_MAX];
               if (register_has_serials_(rkv.first) && hex_len > 0) {
                 hex_len = std::min(hex_len, sizeof(masked));
-                memcpy(masked, rkv.second.data(), hex_len);
+                memcpy(masked, data.data(), hex_len);
                 redact_serial_regions_(rkv.first, masked, hex_len);
                 hex_src = masked;
               }
               snprintf(buf, sizeof(buf),
                        "{\"address\":\"%02X\",\"register\":\"%04X\",\"length\":%u,\"data\":\"",
-                       akv.first, rkv.first, (unsigned)rkv.second.size());
+                       akv.first, rkv.first, (unsigned)data.size());
               out.put(buf);
               out.hex(hex_src, hex_len);
               out.put("\"}");
