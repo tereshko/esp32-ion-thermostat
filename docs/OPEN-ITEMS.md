@@ -107,8 +107,8 @@ what.
   write refused by a hub guard`. The combined node release
   (2026-12-15) adds the deciding evidence: the "Steering Status"
   text sensor (reason on the last tick), the boot line
-  `steering = ON/OFF (restore)`, and the "Dump Log" button for
-  the last ~100 `steering` / `InfinitESP` lines. Closes only
+  `steering = ON/OFF (restore)`, and the NAS firmware log for
+  `steering` / `InfinitESP` lines. Closes only
   when the owner flashes the combined release and confirms a
   heat call.
   `STATUS-AND-PLAN.md` addendum 2026-12-10 → 2026-12-12, and

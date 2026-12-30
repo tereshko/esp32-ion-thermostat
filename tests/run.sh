@@ -14,6 +14,7 @@ mkdir -p build
   -I. \
   test_main.cpp \
   test_node_rx_memory.cpp \
+  test_node_logger_memory.cpp \
   test_node_tx_memory.cpp \
   test_alloc_failure.cpp \
   test_frame.cpp \

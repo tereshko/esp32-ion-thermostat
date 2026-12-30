@@ -104,9 +104,8 @@ Four statements in the 2026-11-26 text below are superseded:
   release (2026-12-15) adds the deciding evidence instead of
   another hypothesis: the "Steering Status" text sensor shows
   the reason on the last tick, the boot log states
-  `steering = ON/OFF (restore)`, and the "Dump Log" button
-  replays the last ~100 `steering` / `InfinitESP` lines after
-  the fact. Stays open in `OPEN-ITEMS.md` until the owner
+  `steering = ON/OFF (restore)`, and the NAS collector stores
+  `steering` / `InfinitESP` lines while connected. Stays open in `OPEN-ITEMS.md` until the owner
   flashes the combined release and confirms a heat call.
   Detail: `OPEN-ITEMS.md`.
 - **Unified nursery steering — PROPOSAL, awaiting the owner's
@@ -260,18 +259,9 @@ been flashed with it yet.
   and the `regr_deadman_steering_*` model tests.
 - **R4 RMW validation:** see the validation addendum in §6
   (D12). Pinned by `tests/test_rmw_validation.cpp`.
-- **R7 log ring buffer + "Dump log":** the last 100
-  `steering` / `InfinitESP` log lines sit in a fixed RAM ring
-  (100 × 120 bytes, worst case 12,008 bytes ≈ 11.7 KiB — RAM
-  86.0% at PR #46, up from 66.7%; the ring was the whole delta.
-  Halved from 200 lines to 100 on the owner's word, 2026-12-15,
-  after RAM hit 86.1%; RAM 76.5% after the halving.) The diagnostic button "Dump Log"
-  (`button.diy_thermostat_dump_log`, live `korridor_…`)
-  replays the ring to the ESPHome log, oldest first. Lines
-  logged before `setup()` runs are not captured; the dump
-  never feeds itself. Pinned by `tests/test_log_ring.cpp`.
-  Live proof still owed: press the button on the flashed node
-  and read the dump in the console.
+- **R7 diagnostic history:** build 69 removes the on-device log ring
+  and Dump Log button. Check the NAS daily firmware.jsonl for logged
+  steering decisions. Captures require an active API connection.
 - **R8 PTY/replay shell tests:** `tests/host/run_host_tests_r8.py`
   + `tests/host/run_r8.sh` drive the unmodified component over
   a PTY against the JSONL corpus: row writes go out exactly

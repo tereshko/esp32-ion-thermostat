@@ -109,7 +109,7 @@ Heat Stop Status reports the parked pair and fresh burner feedback separately. H
 
 | Entity (repo-predicted) | What it is |
 |---|---|
-| `button.diy_thermostat_dump_log` | "Dump Log" (R7). Replays the last ~100 `steering` / `InfinitESP` log lines (RAM ring, ~11.7 KiB worst case, no SD/Flash) to the ESPHome log, oldest first, so a silent steering exit — like the 2026-12-12 03:47 no-heat — can be read after the fact. Diagnostic; writes nothing to the bus and changes no state. |
+| NAS firmware.jsonl | Build 69 streams steering and InfinitESP messages through the API. The local Dump Log button and history buffer were removed. |
 
 ### Hub-spawned telemetry (not in the YAML)
 
@@ -202,8 +202,6 @@ max 2 columns) built on
   `BLE stale N s` / `BLE out of range` / `clock unsynced` / `NaN` /
   `row cache stale` / `write refused` / `invalid thresholds` /
   `invalid Ion heat settings`); icon green when `ok`, grey when `off`, red otherwise.
-  \"Dump Log\" — template card whose tap presses
-  `button.*_dump_log` (R7, replays the last ~100 log lines).
   \"Прошивка узла\" — node firmware version entity card (PR #31,
   moved here from the Rooms chips, e.g. `node-fw build 47`).
 - **Управление (Control) grid**:
@@ -287,7 +285,7 @@ Rules for future edits:
 
 1. Dashboard edits use the **live** IDs: `korridor_` for the YAML
    template entities (control numbers, mode select, switch, burner,
-   version, steering status, Dump Log), `_degf` for the °F numbers
+   version, steering status), `_degf` for the °F numbers
    (stop drop, on/off offsets), `diy_` for the hub-spawned sensors
    (stage, blower RPM, airflow CFM, Room 1, outdoor), and the
    `sensor` domain (not `text_sensor`) for the version and
