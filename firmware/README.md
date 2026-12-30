@@ -6,7 +6,9 @@ Home Assistant package. Background and protocol details:
 
 ## Files
 
-- `thermostat.yaml` — the node firmware (ESP32 / ESP32-S3).
+- `thermostat.yaml` — shared node firmware and classic ESP32 profile.
+- `thermostat-s3.yaml` — ESP32-S3-DevKitC-1 N16R8 profile (16 MB flash,
+  8 MB octal PSRAM). It includes the same control logic and UART mapping.
 - `components/` — the local ESPHome components: the hardened
   InfinitESP-derived bus component (telemetry + the single guarded
   400A write-core), the bus JSONL capture streamer, the ASCII console,
@@ -21,11 +23,33 @@ Home Assistant package. Background and protocol details:
 1. Copy `secrets.yaml.example` to `secrets.yaml`; set Wi-Fi and the
    BLE sensor MAC addresses (the ones in the configs are
    placeholders).
-2. `esphome run thermostat.yaml`
+2. For the classic ESP32 use `esphome run thermostat.yaml`. For a new
+   N16R8 use `esphome run thermostat-s3.yaml --device COMx` with the
+   new board's USB serial port. Verify the module marking first. Never
+   send an S3 binary to the classic ESP32 by OTA.
 3. In Home Assistant, include `home-assistant.yaml` as a package and
    check the two entity ids the package references against your own:
    `binary_sensor.diy_thermostat_compressor_running` and
    `sensor.diy_thermostat_blower_rpm`.
+
+### Replacing the node with an N16R8
+
+Keep the RS-485 adapter disconnected during the first USB flash. Verify
+the boot log reports 8 MB PSRAM. Power down before moving the adapter.
+The old node must be disconnected before the new node joins the bus.
+Both use the same SAM address (0x92). Connect the adapter's TXD to
+GPIO16, RXD to GPIO17, VCC to 3V3 and GND to GND. Check the pin labels
+on the new board before connecting it.
+
+The new board starts with fresh preferences. Check the HA integration
+for the new MAC, confirm the saved settings and enable room tracking
+only after the room sensor and wall mode are confirmed.
+
+The S3 profile requires PSRAM. ESP-IDF prefers external memory for
+ordinary allocations above 128 bytes, reserves 32 KiB of internal memory
+for internal-only requests and prefers PSRAM for the TCP queues. The API
+allows three clients and a send queue of four messages per connection.
+This limit does not cap the API's separate deferred batch.
 
 ## Operating contract (do not relax)
 

@@ -38,7 +38,7 @@ jobs:
         uses: ./.github/actions/setup-ccache
         with:
           namespace: node-${{ hashFiles('.github/ci/requirements-esphome.txt') }}
-          source-hash: ${{ hashFiles('firmware/thermostat.yaml', 'firmware/components/**') }}
+          source-hash: ${{ hashFiles('firmware/thermostat*.yaml', 'firmware/components/**') }}
           max-size: 512M
       - name: Install ESPHome (pinned, same version as local builds)
         run: python -m pip install -r .github/ci/requirements-esphome.txt
@@ -64,6 +64,21 @@ jobs:
           cp firmware/secrets.yaml "${{ runner.temp }}/node-clean/secrets.yaml"
           cd "${{ runner.temp }}/node-clean"
           esphome compile thermostat.yaml
+      - name: Compile the packaged S3 profile and check the effective IDF settings
+        run: |
+          python -m zipfile -e "${{ runner.temp }}/node-fw.zip" "${{ runner.temp }}/node-s3"
+          cp firmware/secrets.yaml "${{ runner.temp }}/node-s3/secrets.yaml"
+          cd "${{ runner.temp }}/node-s3"
+          esphome compile thermostat-s3.yaml
+          build=.esphome/build/diy-thermostat
+          config="$build/build/config/sdkconfig.h"
+          grep -Fx '#define CONFIG_IDF_TARGET_ESP32S3 1' "$config"
+          grep -Fx '#define CONFIG_ESPTOOLPY_FLASHSIZE_16MB 1' "$config"
+          grep -Fx '#define CONFIG_SPIRAM_MODE_OCT 1' "$config"
+          grep -Fx '#define CONFIG_SPIRAM_USE_MALLOC 1' "$config"
+          grep -Fx '#define CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL 128' "$config"
+          grep -Fx '#define CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL 32768' "$config"
+          grep -Fx '#define ESPHOME_LOG_MAX_LISTENERS 2' "$build/src/esphome/core/defines.h"
       - name: Show compiler cache statistics
         if: always()
         run: ccache --show-stats
